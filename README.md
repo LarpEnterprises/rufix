@@ -6,7 +6,7 @@ Rufix is a USB creation tool that aims to match [Rufus](https://rufus.ie) featur
 [Schneegans unattend generator](https://schneegans.de/windows/unattend-generator/). Pick an ISO, pick a drive, answer a few plain-language questions, and Rufix writes the
 USB with a ready-made `autounattend.xml` on it. Then you plug it in, boot, and walk away.
 
-> **Status:** early planning. Nothing here works yet. This README is the design brief.
+> **Status:** early Linux prototype on the `dev` branch (Rust CLI + unattended XML studio + Linux USB write planner/executor). See [docs/rufus-architecture.md](docs/rufus-architecture.md) for the Rufus-to-Linux architectural analysis.
 
 ---
 
@@ -156,9 +156,34 @@ Each item maps to a section of the generator:
 
 ---
 
-## Building
+## Building (Linux prototype on `dev`)
 
-_Not yet. Instructions will be added once the first code lands._
+Requires Rust (`cargo`), `lsblk` (`util-linux`), `sfdisk`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, and `7z`.
+
+```bash
+cargo build --release
+cargo test
+```
+
+### Quick start
+
+```bash
+# List candidate USB drives (system disks are protected and hidden by default)
+cargo run -- devices
+
+# Inspect a Windows ISO (checks bootloaders, >4 GiB install.wim, recommended GPT/NTFS + UEFI:NTFS)
+cargo run -- inspect /path/to/Win11.iso --hash
+
+# List built-in presets or run the interactive plain-language wizard
+cargo run -- presets
+cargo run -- wizard --save-profile my.rufix.json --output-xml autounattend.xml
+
+# Generate autounattend.xml directly from a preset with a plain-English summary
+cargo run -- generate --preset clean-private --username Alex --summary -o autounattend.xml
+
+# Preview a full Rufus-style USB write plan without touching the disk
+cargo run -- write --iso /path/to/Win11.iso --device /dev/sdX --preset clean-private --dry-run
+```
 
 ## Contributing
 

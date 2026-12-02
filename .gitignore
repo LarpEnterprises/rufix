@@ -1,0 +1,12 @@
+# Reference clone (GPLv3 — not part of Rufix)
+/rufus/
+
+# Rust build artifacts
+/target/
+
+# Editor / OS clutter
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
