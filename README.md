@@ -6,7 +6,7 @@ Rufix is a USB creation tool that aims to match [Rufus](https://rufus.ie) featur
 [Schneegans unattend generator](https://schneegans.de/windows/unattend-generator/). Pick an ISO, pick a drive, answer a few plain-language questions, and Rufix writes the
 USB with a ready-made `autounattend.xml` on it. Then you plug it in, boot, and walk away.
 
-> **Status:** early Linux prototype on the `dev` branch (Rust CLI + unattended XML studio + Linux USB write planner/executor). See [docs/rufus-architecture.md](docs/rufus-architecture.md) for the Rufus-to-Linux architectural analysis.
+> **Status:** early Linux prototype on the `dev` branch — Rust core & CLI (`rufix`), verification tools, hardware USB tests, and initial GPUI desktop app (`crates/rufix-gui`). See [docs/rufus-architecture.md](docs/rufus-architecture.md) for the Rufus-to-Linux architectural analysis.
 
 ---
 
@@ -158,14 +158,24 @@ Each item maps to a section of the generator:
 
 ## Building (Linux prototype on `dev`)
 
-Requires Rust (`cargo`), `lsblk` (`util-linux`), `sfdisk`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, and `7z`.
+Cargo workspace layout:
+- `.` (`rufix`) — core library, Linux USB formatter/writer, integrity verification, and CLI
+- `crates/rufix-gui` (`rufix-gui`) — clean minimal desktop GUI built with [GPUI](https://gpui.rs) (`0.2.2`)
+
+Requires Rust (`cargo`), Linux disk/ISO utilities (`lsblk`, `sfdisk`, `wipefs`, `partprobe`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, `mkfs.ext4`, `fsck.fat`, `ntfsfix`, `fsck.exfat`, `e2fsck`, `7z`), and Wayland/X11 + Vulkan/Fontconfig libraries for the GPUI frontend.
 
 ```bash
-cargo build --release
-cargo test
+# Build both CLI and GPUI desktop app
+cargo build --workspace
+
+# Run unit & integration tests
+cargo test --workspace
+
+# Launch the GPUI desktop app
+cargo run -p rufix-gui
 ```
 
-### Quick start
+### Quick start (CLI)
 
 ```bash
 # List candidate USB drives (system disks are protected and hidden by default)
@@ -181,8 +191,25 @@ cargo run -- wizard --save-profile my.rufix.json --output-xml autounattend.xml
 # Generate autounattend.xml directly from a preset with a plain-English summary
 cargo run -- generate --preset clean-private --username Alex --summary -o autounattend.xml
 
+# Format a USB drive (FAT32 / NTFS / exFAT / ext4) and run a filesystem check
+cargo run -- format --device /dev/sdX --fs fat32 --scheme gpt --label RUFIX --dry-run
+sudo ./target/debug/rufix format --device /dev/sdX --fs ntfs --scheme gpt --label RUFIX_WIN --verify
+
+# Verify filesystem integrity or raw DD-mode SHA-256 prefix
+sudo ./target/debug/rufix verify --part /dev/sdX1 --fs fat32
+sudo ./target/debug/rufix verify --device /dev/sdX --bytes 16777216 --expected-sha256 <hex>
+
 # Preview a full Rufus-style USB write plan without touching the disk
 cargo run -- write --iso /path/to/Win11.iso --device /dev/sdX --preset clean-private --dry-run
+```
+
+### Hardware USB test suite (destructive — opt-in)
+
+`tests/usb_hardware_tests.rs` formats and writes test payloads/images across GPT/MBR, FAT32, NTFS (+ UEFI:NTFS), exFAT, ext4, and DD raw mode, verifying filesystem health (`fsck.*`/`ntfsfix`/`e2fsck`) and SHA-256 integrity. It is `#[ignore]`d by default and refuses non-USB or system-mounted drives:
+
+```bash
+cargo test --test usb_hardware_tests --no-run
+sudo RUFIX_TEST_USB_DEVICE=/dev/sdX ./target/debug/deps/usb_hardware_tests-* --ignored --nocapture --test-threads=1
 ```
 
 ## Contributing

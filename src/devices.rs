@@ -54,7 +54,7 @@ const SYSTEM_MOUNTS: &[&str] = &["/", "/boot", "/boot/efi", "/home", "/var", "/u
 /// Discover physical block devices on Linux using `lsblk --json -b`.
 /// By default returns only safe USB/removable target drives unless `include_fixed` is true.
 pub fn list_devices(include_fixed: bool) -> Result<Vec<BlockDevice>> {
-    let output = Command::new("lsblk")
+    let output = Command::new(crate::writer::find_binary("lsblk"))
         .args([
             "--json",
             "--bytes",

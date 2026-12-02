@@ -21,6 +21,7 @@ pub enum TargetFilesystem {
     Fat32,
     Ntfs,
     Exfat,
+    Ext4,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,7 +54,7 @@ pub fn inspect_iso(path: &Path, compute_hash: bool) -> Result<IsoReport> {
         .with_context(|| format!("cannot read ISO metadata: {}", path.display()))?;
     let size_bytes = meta.len();
 
-    let output = Command::new("7z")
+    let output = Command::new(crate::writer::find_binary("7z"))
         .args(["l", "-slt", "--"])
         .arg(path)
         .output()

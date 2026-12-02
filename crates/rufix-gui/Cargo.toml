@@ -1,0 +1,15 @@
+[package]
+name = "rufix-gui"
+version = "0.1.0-dev"
+edition = "2021"
+description = "Clean minimal GPUI desktop application for Rufix"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+gpui = "0.2.2"
+rufix = { path = "../.." }
+serde_json = "1"
+# Transitive `xattr 0.2.3` (via gpui's HTTP client) fails to build against
+# newer libc releases that removed `ENOATTR`. Pin the known-good libc.
+libc = "=0.2.174"
