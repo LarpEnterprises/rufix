@@ -2,13 +2,19 @@
 members = [".", "crates/rufix-gui"]
 resolver = "2"
 
-[package]
-name = "rufix"
-version = "0.1.0-dev"
+[workspace.package]
+version = "0.1.0-dev.1"
 edition = "2021"
-description = "Linux Rufus-like bootable Windows USB creator with built-in unattended setup generator"
 license = "MIT"
 repository = "https://github.com/LarpEnterprises/rufix"
+
+[package]
+name = "rufix"
+version.workspace = true
+edition.workspace = true
+description = "Linux Rufus-like bootable Windows USB creator with built-in unattended setup generator"
+license.workspace = true
+repository.workspace = true
 
 [lib]
 name = "rufix"

@@ -1444,9 +1444,42 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-fn rufix_bin() -> String {
-    std::env::current_exe()
-        .ok()
+fn resolve_rufix_bin(env_override: Option<&str>, current_exe: Option<&std::path::Path>) -> String {
+    if let Some(override_path) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return override_path.to_string();
+    }
+    current_exe
         .map(|exe| exe.with_file_name("rufix").to_string_lossy().into_owned())
         .unwrap_or_else(|| "rufix".to_string())
+}
+
+fn rufix_bin() -> String {
+    let env_override = std::env::var("RUFIX_CLI_BIN").ok();
+    let current_exe = std::env::current_exe().ok();
+    resolve_rufix_bin(env_override.as_deref(), current_exe.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_rufix_bin;
+    use std::path::Path;
+
+    #[test]
+    fn resolve_rufix_bin_prefers_env_override_for_appimage() {
+        assert_eq!(
+            resolve_rufix_bin(
+                Some("/tmp/rufix-cli.12345"),
+                Some(Path::new("/tmp/.mount_Rufix/usr/bin/rufix-gui")),
+            ),
+            "/tmp/rufix-cli.12345"
+        );
+        assert_eq!(
+            resolve_rufix_bin(
+                Some("   "),
+                Some(Path::new("/usr/local/bin/rufix-gui")),
+            ),
+            "/usr/local/bin/rufix"
+        );
+        assert_eq!(resolve_rufix_bin(None, None), "rufix");
+    }
 }

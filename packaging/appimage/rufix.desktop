@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Rufix
+GenericName=Bootable Windows USB Creator
+Comment=Create bootable Windows USB drives with built-in unattended setup
+Exec=rufix-gui
+Icon=rufix
+Categories=System;Utility;
+Terminal=false
+StartupWMClass=rufix-gui

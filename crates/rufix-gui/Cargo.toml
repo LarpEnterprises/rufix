@@ -1,9 +1,10 @@
 [package]
 name = "rufix-gui"
-version = "0.1.0-dev"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "Clean minimal GPUI desktop application for Rufix"
-license = "MIT"
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 anyhow = "1"

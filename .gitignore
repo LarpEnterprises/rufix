@@ -1,8 +1,9 @@
 # Reference clone (GPLv3 — not part of Rufix)
 /rufus/
 
-# Rust build artifacts
+# Rust & AppImage build artifacts
 /target/
+/dist/
 
 # Editor / OS clutter
 .DS_Store

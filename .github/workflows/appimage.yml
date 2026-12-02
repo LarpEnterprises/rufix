@@ -1,0 +1,149 @@
+name: AppImage Build & Test
+
+on:
+  push:
+    branches:
+      - dev
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - dev
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: rufix-appimage-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Workspace Tests (ubuntu-22.04)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            cmake \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-xkb-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libssl-dev \
+            libzstd-dev \
+            libasound2-dev \
+            libglib2.0-dev \
+            p7zip-full \
+            genisoimage \
+            dosfstools
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace test suite
+        run: cargo test --workspace
+
+  build-appimage:
+    name: Build x86_64 AppImage
+    runs-on: ubuntu-22.04
+    needs: test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & AppImage dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            cmake \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-xkb-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libssl-dev \
+            libzstd-dev \
+            libasound2-dev \
+            libglib2.0-dev \
+            p7zip-full \
+            genisoimage \
+            dosfstools \
+            desktop-file-utils \
+            file \
+            squashfs-tools
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+      - name: Download appimagetool
+        run: |
+          curl -fsSL -o /tmp/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+
+      - name: Package AppImage
+        run: |
+          TAG_VERSION=""
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          APPIMAGETOOL=/tmp/appimagetool ./packaging/appimage/build-appimage.sh "$TAG_VERSION"
+
+      - name: Smoke-test AppImage
+        run: |
+          APPIMAGE="$(ls -1 dist/*.AppImage | head -n 1)"
+          APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE" --cli --version
+          APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE" --cli presets
+          APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE" --cli generate --preset clean-private | grep -q "<unattend"
+          (cd dist && sha256sum -c *.sha256)
+
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rufix-linux-x86_64-appimage
+          path: |
+            dist/*.AppImage
+            dist/*.sha256
+          retention-days: 30
+
+      - name: Publish GitHub Release assets on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.AppImage
+            dist/*.sha256
+          generate_release_notes: true
