@@ -2,77 +2,48 @@
 
 [![AppImage Build & Test](https://github.com/LarpEnterprises/rufix/actions/workflows/appimage.yml/badge.svg?branch=dev)](https://github.com/LarpEnterprises/rufix/actions/workflows/appimage.yml)
 
-**Make a bootable Windows USB on Linux that installs itself exactly the way you want — without writing any XML.**
+**Clean-room Linux bootable USB creator with Rufus 4.17 option parity and a built-in Windows User Experience (WUE) unattended setup studio.**
 
-Rufix is a clean-room Linux USB creation tool inspired by [Rufus](https://rufus.ie) with a built-in, plain-language unattended setup studio inspired by the [Schneegans unattend generator](https://schneegans.de/windows/unattend-generator/). Pick an ISO, pick a USB drive, choose a preset or customize tweaks, and Rufix writes the drive with a ready-made `autounattend.xml`.
+Rufix reproduces the exact **Rufus 4.17** drive, format, write-mode, checksum, bad-blocks, and Windows User Experience controls directly on Linux using an independent MIT-licensed Rust codebase (`rufix` CLI/core + `rufix-gui` GPUI desktop app) — with **zero synthetic presets**. Pick your ISO and USB drive, inspect dynamic partition/filesystem rules, configure any of the 12 explicit WUE checkboxes if installing Windows, review the generated execution plan, and write safely.
 
-> **Current status (`v0.1.0-dev.1` on `dev`):** Working Linux Rust CLI (`rufix`), hardware-verified multi-filesystem USB formatter/writer + integrity checker, unattended XML generator, initial [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
-
----
-
-## Why Rufix?
-
-| Capability | Rufus (Windows) | Schneegans Web Generator | **Rufix (Linux)** |
-|---|---|---|---|
-| Native Linux USB creation (GPT/MBR, FAT32/NTFS/exFAT/ext4) | ❌ (Windows only) | ❌ | ✅ |
-| `UEFI:NTFS` dual-partition support for >4 GiB `install.wim` | ✅ | ❌ | ✅ |
-| DD raw image mode & SHA-256 verification | ✅ | ❌ | ✅ |
-| Windows 11 bypasses (TPM, Secure Boot, RAM, CPU, BypassNRO) | ✅ | ✅ | ✅ |
-| Presets, bloatware removal, privacy & system tweaks | partial | ✅ | ✅ |
-| Writes `autounattend.xml` directly onto USB + safety review | partial | ❌ | ✅ |
-| Reusable `.rufix.json` profiles & `notautounattend.xml` mode | ❌ | bookmark URL | ✅ |
+> **Current status (`v0.2.0-dev.1` on `dev`):** Rufus 4.17 parity option & cascade engine, single-pass MD5/SHA-1/SHA-256/SHA-512 hashing, hardware-tested multi-filesystem Linux writer & verifier, 12-option WUE `autounattend.xml` / `unattend.xml` generator, [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
 
 ---
 
-## Implemented Features (Today)
+## Rufus 4.17 Parity Overview
 
-- **USB Drive Discovery & Protection** (`src/devices.rs`): Enumerates removable USB block devices via `lsblk --json -b`, automatically hiding and refusing writes to mounted system disks (`/`, `/boot`, `/home`, etc.).
-- **ISO Inspection & Hashing** (`src/iso.rs`): Inspects Windows/Linux ISOs with `7z`, detects UEFI/BIOS bootloaders and >4 GiB `install.wim` files, recommends `GPT + NTFS + UEFI:NTFS` or `FAT32`, and computes SHA-256 checksums.
-- **Linux USB Formatter & Writer** (`src/writer.rs`):
-  - Wipes stale signatures (`wipefs -a` + primary/backup GPT/MBR zeroing) and waits reliably for kernel partition nodes (`partprobe` + `udevadm settle`).
-  - Creates 1 MiB-aligned **GPT** or **MBR** layouts supporting **FAT32**, **NTFS** (with optional 1 MiB **UEFI:NTFS** FAT partition), **exFAT**, and **ext4**.
-  - Extracts ISOs, writes `autounattend.xml` (or `notautounattend.xml`), copies `$WinPEDriver$` drivers, or streams raw **DD** images.
-- **Integrity Verification** (`src/verify.rs`): Read-only filesystem health checks (`fsck.fat -n`, `ntfsfix -n`, `fsck.exfat -n`, `e2fsck -fn`), deterministic write/sync/SHA-256 read-back verification, and raw DD prefix SHA-256 verification.
-- **Unattended Setup Studio** (`src/profile.rs`, `src/unattend.rs`, `src/wizard.rs`): Generates valid `windowsPE`, `specialize`, and `oobeSystem` XML from 5 built-in presets (`just-works`, `clean-private`, `gaming-rig`, `virtual-machine`, `hands-off`) or custom `.rufix.json` profiles, with plain-English pre-write summaries.
-- **GPUI Desktop App (`crates/rufix-gui`)**: Clean minimal dark-themed GPU-accelerated UI using `gpui 0.2.2` with Simple/Advanced toggle, native ISO file picker, USB drive cards, presets, live plain-English summary & write plan, XML preview/export, dry-run mode, and a red confirmation modal invoking `pkexec`.
-- **Portable Linux AppImage (`packaging/appimage` + GitHub Actions)**: Single `Rufix-<version>-x86_64.AppImage` bundle containing both `rufix-gui` and `rufix --cli`.
+See [docs/rufus-parity-spec.md](docs/rufus-parity-spec.md) for the complete control-by-control specification and [docs/rufus-architecture.md](docs/rufus-architecture.md) for how Windows/Rufus subsystems map onto Linux.
+
+| Area | Implemented Capabilities |
+|---|---|
+| **Drive Properties** | Removable USB discovery (`lsblk --json -b`), *List USB Hard Drives* toggle, sector-size tracking, automatic system-mount refusal (`/`, `/boot`, `/home`, etc.), *Save Drive to Image* (raw `.img` backup with `fsync`), *Boot selection* (`Non bootable`, `Disk or ISO image`, `MS-DOS`, `FreeDOS`, and advanced `Syslinux 4.x`/`6.x`, `ReactOS`, `Grub 2`, `Grub4DOS`, `UEFI:NTFS`), contextual *Image option* (`Standard Windows installation`, `Windows To Go`, Linux `Persistence` in MB), *Partition scheme* (`MBR`, `GPT`, `Super Floppy Disk`), *Target system* (`BIOS (or UEFI-CSM)`, `UEFI (non CSM)`, `BIOS or UEFI`). |
+| **Advanced Drive Properties** | *List USB Hard Drives*, *Add fixes for old BIOSes*, *Enable UEFI media validation*, *Allow dual UEFI/BIOS (Alt-E)*, *Expert mode* (unlocks S-Mode in WUE), optional `uefi-ntfs.img` override, extra drivers folder (`$WinPEDriver$`). |
+| **Format Options** | *File system* (`FAT16`, `FAT32` / `Large FAT32` >32 GiB, `NTFS`, `UDF`, `exFAT`, `ext2`, `ext3`, `ext4`), Rufus-exact *Cluster size* tables masked by device sector size, FS-aware *Volume label* sanitization, *Quick format*, *Create extended label and icon files* (`autorun.inf`), *Check device for bad blocks* (`badblocks -w -s -v`: 1 pass, 2 passes, 4 passes SLC/MLC/TLC). |
+| **Image Inspection & Checksums (`#`)** | Detects UEFI/BIOS bootability, `ISOHybrid`, raw DD-only `.img`/`.vhd`/`.raw`, Windows install WIM/ESD files `>4 GiB`, Linux `casper`/Debian persistence layouts, architecture (`amd64`/`arm64`/`x86`); computes **MD5**, **SHA-1**, **SHA-256**, and **SHA-512** in a single streaming pass (`src/hash.rs`). |
+| **ISOHybrid Dialog** | Offers *Write in ISO Image mode (Recommended)* vs *Write in DD Image mode* before writing hybrid images (auto-selects DD mode for raw images). |
+| **Windows User Experience (12 Flags)** | 1. Bypass 4 GB+ RAM / Secure Boot / TPM 2.0 (`LabConfig`)<br>2. Bypass Microsoft online account requirement (`BypassNRO`)<br>3. Create local account (sanitized + reserved-name checked)<br>4. Duplicate host timezone / locale / keyboard (plus explicit overrides)<br>5. Disable data collection / skip privacy questions (`ProtectYourPC=3`)<br>6. Disable BitLocker automatic device encryption<br>7. Silent unattended Disk 0 wipe & Edition Index install (guarded by 3 mandatory ack checkboxes in GUI / `--confirm-silent-wipe` in CLI)<br>8. Quality-of-Life enhancements (Copilot, OneDrive, Fast Startup, Teams/Outlook cleanup, classic context menu, etc.)<br>9. Record CA 2023 signed bootloader selection<br>10. Apply `SkuSiPolicy.p7b` (KB5042562)<br>11. Offline internal drives for Windows To Go (`SanPolicy=4`)<br>12. Restrict Windows to S-Mode (Expert mode; mutually exclusive with BypassNRO) |
+| **Integrity Verification** | Read-only filesystem checks (`fsck.fat -n`, `ntfsfix -n`, `fsck.exfat -n`, `e2fsck -fn`, `udfinfo`), raw prefix SHA-256 check, write/sync/re-read payload test, and structural validation of generated XML across `windowsPE`, `specialize`, `oobeSystem`, and `offlineServicing`. |
+
+> **Note:** Boot selections requiring external legacy BIOS bootloader payloads (`MS-DOS`, `FreeDOS`, `Syslinux`, `ReactOS`, `Grub 2`, `Grub4DOS`) and offline `boot.wim`/CA 2023 bootloader extraction are modeled in the option/cascade engine today; binary payload generation/bundling is scheduled for `v0.3.x`.
 
 ---
 
 ## Architecture
 
 ```
-┌────────────────────────────────────────────────────────┐
-│                      Presentation                      │
-│   rufix-gui (GPUI 0.2.2)   ◄──►   rufix (CLI & Wizard) │
-└──────────────┬─────────────────────────────┬───────────┘
-               │ .rufix.json Profile         │ Dry-Run / pkexec
-┌──────────────▼──────────────┐  ┌───────────▼───────────┐
-│      Unattend Engine        │  │  Linux Disk & Verify  │
-│  profile.rs + unattend.rs   │  │  devices.rs, iso.rs,  │
-│  (windowsPE / specialize /  │  │  writer.rs, verify.rs │
-│   oobeSystem XML builder)   │  │  (sfdisk/mkfs/7z/dd)  │
-└──────────────┬──────────────┘  └───────────┬───────────┘
-               └──────────────► USB Drive ◄──┘
+┌──────────────────────────────────────────────────────────┐
+│                       Presentation                       │
+│   rufix-gui (GPUI 0.2.2)   ◄──►   rufix (8-subcmd CLI)   │
+└──────────────┬──────────────────────────────┬────────────┘
+               │ RufusJobConfig + rules.rs    │ Dry-Run / pkexec
+┌──────────────▼──────────────┐  ┌────────────▼────────────┐
+│      Unattend Engine        │  │   Linux Disk & Verify   │
+│         wue.rs              │  │ devices.rs, iso.rs,     │
+│ (windowsPE / specialize /   │  │ hash.rs, badblocks.rs,  │
+│  oobeSystem / offlineServ.) │  │ writer.rs, verify.rs    │
+└──────────────┬──────────────┘  └────────────┬────────────┘
+               └──────────────► USB Drive ◄───┘
 ```
-
-See [docs/rufus-architecture.md](docs/rufus-architecture.md) for a detailed breakdown of how Rufus internals map onto Linux subsystems.
-
----
-
-## User Flow & Built-in Presets
-
-1. **Source** — Pick a Windows (or Linux) ISO; Rufix detects EFI/BIOS bootability and >4 GiB `install.wim` files.
-2. **Drive** — Pick the USB stick; Rufix selects sensible defaults (`GPT + NTFS + UEFI:NTFS` when needed) and protects OS disks.
-3. **Make it yours** — Choose a preset or customize account, debloat level, privacy, auto-wipe safety, and optional extra drivers. Press **Start** after reviewing the plain-English summary.
-
-| Preset | Purpose |
-|---|---|
-| `just-works` | Skips Windows 11 hardware checks (TPM/Secure Boot/RAM/CPU), creates a local account, skips Microsoft Account (`BypassNRO`). Otherwise stock. |
-| `clean-private` | `just-works` + bloatware removal, strict telemetry/ads disabled, File Explorer extensions shown, Widgets & Copilot off. |
-| `gaming-rig` | `clean-private` + Fast Startup off and best-performance visual effects. |
-| `virtual-machine` | Minimal bloatware + Core Isolation (HVCI) off + auto-logon for fast VM testing. |
-| `hands-off` | Fully automatic reinstall: **auto-wipes Disk 0 (GPT)**, sets up local admin with auto-logon, and applies `clean-private` tweaks. |
 
 ---
 
@@ -96,13 +67,13 @@ chmod +x Rufix-*.AppImage
 ### Option 2: Build from Source
 
 Workspace layout:
-- `.` (`rufix`) — core Rust library, USB writer, verification engine, and CLI
-- `crates/rufix-gui` (`rufix-gui`) — GPUI desktop frontend
+- `.` (`rufix`) — core Rust library (`src/{options,rules,devices,iso,hash,wue,badblocks,writer,verify}.rs`) and CLI (`src/main.rs`)
+- `crates/rufix-gui` (`rufix-gui`) — clean dark-neutral GPUI desktop frontend (`src/{app,state,theme,main}.rs`)
 
 Prerequisites:
 - Rust toolchain (`cargo`)
-- Runtime/test tools: `lsblk`, `sfdisk`, `wipefs`, `partprobe`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, `mkfs.ext4`, `fsck.fat`, `ntfsfix`, `fsck.exfat`, `e2fsck`, `7z`, `mkisofs` (or `genisoimage`)
-- Native libs for `gpui`: Wayland/X11 (`libxkbcommon`, `libxcb`, `libwayland`), `vulkan`, `fontconfig`, `freetype`, `openssl`, `zstd`, `alsa`, `glib`
+- Runtime/test tools: `lsblk`, `sfdisk`, `wipefs`, `partprobe`, `udevadm`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, `mkfs.ext4`, `fsck.fat`, `ntfsfix`, `fsck.exfat`, `e2fsck`, `badblocks`, `7z`, `mkisofs` (or `genisoimage`)
+- Native libs for `gpui`: `libxkbcommon`, `libxcb`, `libwayland`, `vulkan`, `fontconfig`, `freetype`, `openssl`, `zstd`, `alsa`, `glib`
 
 ```bash
 # Build CLI and GPUI desktop app
@@ -118,24 +89,44 @@ cargo run -p rufix-gui
 ### CLI Quick Start
 
 ```bash
-# List removable USB drives (system disks are protected and hidden by default)
+# 1. List removable USB drives (add --usb-hard-drives or --all to view fixed/USB HDDs)
 cargo run -- devices
 
-# Inspect an ISO image and compute SHA-256
+# 2. Inspect an ISO/image and optionally compute MD5 / SHA-1 / SHA-256 / SHA-512
 cargo run -- inspect /path/to/Win11.iso --hash
 
-# Run the interactive plain-language wizard
-cargo run -- wizard --save-profile my.rufix.json --output-xml autounattend.xml
+# 3. Compute all four cryptographic hashes in one streaming pass
+cargo run -- hash /path/to/Win11.iso
 
-# Generate autounattend.xml from a preset with a plain-English review
-cargo run -- generate --preset clean-private --username Alex --summary -o autounattend.xml
+# 4. Generate autounattend.xml from explicit WUE flags (no presets)
+cargo run -- wue \
+  --bypass-tpm-secureboot-ram \
+  --bypass-online-account \
+  --create-local-account --username Admin \
+  --disable-data-collection \
+  --summary -o autounattend.xml
 
-# Format a USB drive and verify filesystem integrity
-cargo run -- format --device /dev/sdX --fs fat32 --scheme gpt --label RUFIX --dry-run
-sudo ./target/debug/rufix format --device /dev/sdX --fs ntfs --scheme gpt --label RUFIX_WIN --verify
+# 5. Preview or format a USB drive only (scheme: gpt | mbr | sfd)
+cargo run -- format --device /dev/sdX --scheme gpt --fs fat32 --label RUFIX --dry-run
+sudo ./target/debug/rufix format --device /dev/sdX --scheme gpt --fs ntfs --label RUFIX_WIN --verify
 
-# Preview or execute a full USB write (ISO + autounattend.xml)
-cargo run -- write --iso /path/to/Win11.iso --device /dev/sdX --preset clean-private --dry-run
+# 6. Preview or write an ISO/raw image to USB (write-mode: iso | dd)
+cargo run -- write \
+  --iso /path/to/Win11.iso \
+  --device /dev/sdX \
+  --boot disk-or-iso-image \
+  --scheme gpt \
+  --target uefi-non-csm \
+  --fs ntfs \
+  --bypass-tpm-secureboot-ram \
+  --bypass-online-account \
+  --dry-run
+
+# 7. Verify an existing partition or raw DD prefix SHA-256
+sudo ./target/debug/rufix verify --part /dev/sdX1 --fs fat32
+
+# 8. Save a USB drive to a raw .img backup with fsync
+sudo ./target/debug/rufix save-image --device /dev/sdX --output usb-backup.img
 ```
 
 ### Build an AppImage Locally
@@ -150,7 +141,7 @@ Outputs `dist/Rufix-<version>-x86_64.AppImage` and `.sha256`.
 
 ### Hardware USB Test Suite (Destructive — Opt-In)
 
-`tests/usb_hardware_tests.rs` formats and verifies a real USB drive across GPT+FAT32, GPT+NTFS+UEFI:NTFS, MBR+exFAT, GPT+ext4, and DD raw mode (`fsck.*`/`ntfsfix`/`e2fsck` + SHA-256 verification). It is `#[ignore]`d by default and refuses non-USB or system-mounted drives:
+`tests/usb_hardware_tests.rs` formats and verifies a real USB drive across GPT+FAT32, GPT+NTFS+UEFI:NTFS, MBR+exFAT, GPT+ext4, DD raw mode, and `save-image` round-trips (`fsck.*`/`ntfsfix`/`e2fsck` + SHA-256 verification). It is `#[ignore]`d by default and refuses non-USB or system-mounted drives:
 
 ```bash
 cargo test --test usb_hardware_tests --no-run
@@ -163,14 +154,14 @@ sudo RUFIX_TEST_USB_DEVICE=/dev/sdX ./target/debug/deps/usb_hardware_tests-* --i
 
 Rufix follows SemVer (`0.MINOR.PATCH[-dev.N]`) defined in [AGENTS.md](AGENTS.md):
 
-- **`v0.1` — Core Engine, CLI & XML Studio** ✅
-  - Linux USB discovery with system-disk guards, ISO inspection (`>4 GiB` detection), GPT/MBR formatting (FAT32/NTFS/exFAT/ext4), `UEFI:NTFS` layout, DD mode, filesystem/SHA-256 verification, 5 presets, interactive CLI wizard, hardware USB tests.
-- **`v0.2` — GPUI Desktop App & AppImage Distribution** 🚧 *(in progress on `dev`)*
-  - Minimal two-pane GPUI desktop app (`rufix-gui`), Simple/Advanced switch, live plain-English review & write plan, `pkexec` confirmation modal, portable x86_64 AppImage packaging, GitHub Actions CI & tag-based Releases.
-- **`v0.3` — Full Rufus Feature Parity**
-  - Bundled open-source `uefi-ntfs.img` builder/payload, automatic `install.wim` splitting for FAT32 (`wimlib`), bad-blocks / counterfeit flash detector, Windows ISO downloader (Fido-style), legacy BIOS MBR/Syslinux bootstrapping, Linux persistent partitions, drive-to-image backup.
-- **`v0.4` — Full Schneegans Unattend Parity**
-  - Complete coverage of Schneegans sections (region/keyboards, edition index selection, Wi-Fi profiles, Start/Taskbar layouts, AppLocker, lock keys, custom `System`/`DefaultUser`/`UserOnce` scripts, raw XML escape hatch), Schneegans bookmark URL & XML import, driver-folder UI.
+- **`v0.1` — Core Engine & Initial Hardware Tests** ✅
+  - Linux USB discovery with system-disk guards, GPT/MBR formatting (FAT32/NTFS/exFAT/ext4), DD mode, filesystem/SHA-256 verification, hardware USB test suite.
+- **`v0.2` — Rufus 4.17 Parity Engine, GPUI App & AppImage CI** 🚧 *(in progress on `dev`)*
+  - Rufus 4.17 option model & dynamic cascade rules (`src/options.rs`, `src/rules.rs`, **zero presets**), single-pass 4-hash calculator (`src/hash.rs`), `badblocks` integration, Linux persistence partition formatting, `save-image`, 12-option WUE XML engine (`src/wue.rs`), clean dark-neutral GPUI desktop app (`crates/rufix-gui`) with WUE / Checksums `#` / ISOHybrid / Confirm modals, portable x86_64 AppImage CI.
+- **`v0.3` — Bundled Bootloaders, WIM Splitting & ISO Downloader**
+  - Bundled open-source `uefi-ntfs.img` builder/payload, automatic `install.wim` splitting for FAT32 (`wimlib`), Fido-style Windows ISO downloader + checksum database checks, FreeDOS / Syslinux / GRUB legacy BIOS MBR/PBR bootloader payloads, CA 2023 `boot.wim` patching.
+- **`v0.4` — Extended Unattend Customization & Config Import/Export**
+  - Portable `.rufix.json` config import/export in GUI, extra unattended customization panels, Wi-Fi profiles, custom script hooks, raw XML escape hatch, and hardware-test polish.
 - **`v1.0` — Stable Release**
   - Polished UI, localized strings, signed AppImage & distro packages (Flatpak / AUR / COPR / Nix), end-to-end VM boot verification.
 
@@ -187,7 +178,7 @@ Ideas, bug reports, and pull requests against `dev` are welcome!
 ## Credits & Licensing
 
 - [Rufus](https://github.com/pbatard/rufus) by Pete Batard — Rufix is an independent clean-room implementation inspired by Rufus's feature set and does **not** include Rufus GPLv3 code or binaries.
-- [Unattend generator](https://github.com/cschneegans/unattend-generator) by Christoph Schneegans (MIT licensed).
+- [Unattend generator](https://github.com/cschneegans/unattend-generator) by Christoph Schneegans (MIT licensed) for unattended Windows XML reference concepts.
 - Rufix is licensed under the **MIT License**.
 
-Rufix is not affiliated with Microsoft, Rufus, or schneegans.de.
+Rufix is not affiliated with Microsoft or Rufus.

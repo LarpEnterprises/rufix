@@ -1,0 +1,609 @@
+//! Windows User Experience (WUE) dialog — clean-room implementation of
+//! Rufus 4.17 `CreateUnattendXml`.
+//!
+//! All 12 Rufus options are mapped 1:1 to `unattend.xml`. There are no
+//! presets and no shortcuts that quietly enable options the user did not pick.
+
+use anyhow::Result;
+use std::fmt::Write as _;
+use std::path::Path;
+
+use crate::options::{Architecture, WindowsUserExperience};
+
+const NS_OPEN: &str = "<unattend xmlns=\"urn:schemas-microsoft-com:unattend\" \
+    xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\">\n";
+const PASS_WINPE: &str = "windowsPE";
+const PASS_SPECIALIZE: &str = "specialize";
+const PASS_OOBE: &str = "oobeSystem";
+const PASS_OFFLINE: &str = "offlineServicing";
+
+/// Windows reserves these account names; Rufus rejects them before generating XML.
+const RESERVED_USERNAMES: &[&str] = &[
+    "administrator",
+    "guest",
+    "defaultaccount",
+    "wdagutilityaccount",
+    "helpassistant",
+    "krbtgt",
+    "local",
+    "none",
+    "system",
+    // Localized spellings of "Administrator" used by non-English Windows.
+    "administrateur",
+    "administrador",
+    "amministratore",
+    "administratorisk",
+];
+
+const FORBIDDEN_USERNAME_CHARS: &[char] = &[
+    '/', '\\', '[', ']', ':', ';', '|', '=', ',', '+', '*', '?', '<', '>', '%', '@', '&', '"',
+];
+
+pub fn escape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Trim, reject reserved names and replace characters Windows forbids in a
+/// local account name with `_`.
+pub fn validate_and_sanitize_username(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("a local account username is required when that WUE option is enabled");
+    }
+    if RESERVED_USERNAMES
+        .iter()
+        .any(|name| trimmed.eq_ignore_ascii_case(name))
+    {
+        anyhow::bail!("'{trimmed}' is a reserved Windows account name");
+    }
+    let sanitized: String = trimmed
+        .chars()
+        .map(|c| {
+            if FORBIDDEN_USERNAME_CHARS.contains(&c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    Ok(sanitized)
+}
+
+/// Map common Linux IANA timezone identifiers to Windows TimeZoneKeyName values.
+pub fn iana_to_windows_timezone(iana: &str) -> &'static str {
+    match iana.trim() {
+        "Europe/Rome" | "Europe/Berlin" | "Europe/Amsterdam" | "Europe/Vienna"
+        | "Europe/Zurich" | "Europe/Stockholm" | "Europe/Oslo" => "W. Europe Standard Time",
+        "Europe/Paris" | "Europe/Madrid" | "Europe/Brussels" | "Europe/Copenhagen" => {
+            "Romance Standard Time"
+        }
+        "Europe/Warsaw" | "Europe/Prague" | "Europe/Budapest" => "Central European Standard Time",
+        "Europe/London" | "Europe/Dublin" | "Europe/Lisbon" => "GMT Standard Time",
+        "Europe/Athens" | "Europe/Bucharest" | "Europe/Helsinki" => "GTB Standard Time",
+        "America/New_York" | "America/Toronto" | "America/Detroit" => "Eastern Standard Time",
+        "America/Chicago" | "America/Mexico_City" => "Central Standard Time",
+        "America/Denver" | "America/Phoenix" => "Mountain Standard Time",
+        "America/Los_Angeles" | "America/Vancouver" => "Pacific Standard Time",
+        "America/Sao_Paulo" => "E. South America Standard Time",
+        "Asia/Tokyo" => "Tokyo Standard Time",
+        "Asia/Seoul" => "Korea Standard Time",
+        "Asia/Shanghai" | "Asia/Hong_Kong" | "Asia/Taipei" => "China Standard Time",
+        "Asia/Singapore" => "Singapore Standard Time",
+        "Asia/Kolkata" | "Asia/Calcutta" => "India Standard Time",
+        "Australia/Sydney" | "Australia/Melbourne" => "AUS Eastern Standard Time",
+        _ => "UTC",
+    }
+}
+
+/// Best-effort detection of the host's Windows-compatible timezone, locale and
+/// keyboard layout. Returns `(windows_timezone, locale, keyboard_id)`.
+pub fn detect_host_locale_and_timezone() -> (String, String, String) {
+    let iana_tz = std::env::var("TZ")
+        .ok()
+        .map(|s| s.trim().trim_start_matches(':').to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::fs::read_link("/etc/localtime").ok().and_then(|p| {
+                let s = p.to_string_lossy();
+                s.split("zoneinfo/")
+                    .nth(1)
+                    .map(|z| z.to_string())
+                    .filter(|z| !z.is_empty())
+            })
+        })
+        .unwrap_or_else(|| "UTC".to_string());
+
+    let timezone = iana_to_windows_timezone(&iana_tz).to_string();
+
+    let lang = std::env::var("LANG")
+        .or_else(|_| std::env::var("LC_ALL"))
+        .unwrap_or_default();
+    let locale = lang
+        .split('.')
+        .next()
+        .unwrap_or("en_US")
+        .trim()
+        .replace('_', "-");
+    let locale = if locale.is_empty() || locale.eq_ignore_ascii_case("c") || locale == "POSIX" {
+        "en-US".to_string()
+    } else {
+        locale
+    };
+
+    (timezone, locale, "0409:00000409".to_string())
+}
+
+/// A `windowsPE` pass is required only for the two WUE options that must act
+/// before Windows Setup starts (hardware-check bypass and silent install).
+pub fn needs_winpe_pass(wue: &WindowsUserExperience) -> bool {
+    wue.bypass_tpm_secureboot_ram || wue.silent_install
+}
+
+fn push_component_open(buf: &mut String, name: &str, arch: &str) {
+    let _ = writeln!(
+        buf,
+        "    <component name=\"{name}\" processorArchitecture=\"{arch}\" \
+         publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">"
+    );
+}
+
+const COMPONENT_CLOSE: &str = "    </component>\n";
+
+fn push_run_sync(buf: &mut String, commands: &[String]) {
+    if commands.is_empty() {
+        return;
+    }
+    buf.push_str("      <RunSynchronous>\n");
+    for (i, cmd) in commands.iter().enumerate() {
+        buf.push_str("        <RunSynchronousCommand wcm:action=\"add\">\n");
+        let _ = writeln!(buf, "          <Order>{}</Order>", i + 1);
+        let _ = writeln!(buf, "          <Path>{}</Path>", escape_xml(cmd));
+        buf.push_str("        </RunSynchronousCommand>\n");
+    }
+    buf.push_str("      </RunSynchronous>\n");
+}
+
+fn push_first_logon(buf: &mut String, commands: &[String]) {
+    if commands.is_empty() {
+        return;
+    }
+    buf.push_str("      <FirstLogonCommands>\n");
+    for (i, cmd) in commands.iter().enumerate() {
+        buf.push_str("        <SynchronousCommand wcm:action=\"add\">\n");
+        let _ = writeln!(buf, "          <Order>{}</Order>", i + 1);
+        let _ = writeln!(
+            buf,
+            "          <CommandLine>{}</CommandLine>",
+            escape_xml(cmd)
+        );
+        buf.push_str("        </SynchronousCommand>\n");
+    }
+    buf.push_str("      </FirstLogonCommands>\n");
+}
+
+/// Generate the complete unattended answer file. Returns `Ok(None)` when no
+/// WUE option is active (Rufus does not create an empty answer file).
+pub fn generate_unattend_xml(
+    wue: &WindowsUserExperience,
+    arch: Architecture,
+) -> Result<Option<String>> {
+    if !wue.any_active() {
+        return Ok(None);
+    }
+    if wue.has_s_mode_conflict() {
+        anyhow::bail!(
+            "'Restrict Windows to S-Mode' is incompatible with 'Remove requirement for an online Microsoft account'"
+        );
+    }
+
+    let arch_name = arch.xml_name();
+    let username = if wue.create_local_account {
+        validate_and_sanitize_username(&wue.local_username)?
+    } else {
+        String::new()
+    };
+
+    let (host_tz, host_locale, host_keyboard) = detect_host_locale_and_timezone();
+    let timezone = wue
+        .timezone_override
+        .clone()
+        .unwrap_or(host_tz);
+    let locale = wue.locale_override.clone().unwrap_or(host_locale);
+    let keyboard = wue.keyboard_override.clone().unwrap_or(host_keyboard);
+
+    let mut winpe = String::new();
+    let mut specialize = String::new();
+    let mut oobe = String::new();
+    let mut offline = String::new();
+
+    // ---- windowsPE (only emitted when bypass or silent install is active) ---
+    if needs_winpe_pass(wue) {
+        let mut setup_body = String::with_capacity(2048);
+        setup_body.push_str(
+            "      <UserData>\n\
+             \x20       <AcceptEula>true</AcceptEula>\n\
+             \x20       <ProductKey>\n\
+             \x20         <Key />\n\
+             \x20       </ProductKey>\n\
+             \x20     </UserData>\n",
+        );
+
+        if wue.silent_install {
+            // Safety guard: fail label modification cleanly if another target disk
+            // isn't unambiguously present, and avoid scratching Disk 1 (boot USB).
+            setup_body.push_str("      <DiskConfiguration>\n");
+            setup_body.push_str("        <WillShowUI>OnError</WillShowUI>\n");
+            if wue.disable_bitlocker {
+                setup_body.push_str(
+                    "        <DisableEncryptedDiskProvisioning>true</DisableEncryptedDiskProvisioning>\n",
+                );
+            }
+            setup_body.push_str(
+                "        <Disk wcm:action=\"modify\">\n\
+                 \x20         <DiskID>1</DiskID>\n\
+                 \x20         <ModifyPartitions>\n\
+                 \x20           <ModifyPartition wcm:action=\"modify\">\n\
+                 \x20             <Order>1</Order>\n\
+                 \x20             <PartitionID>2</PartitionID>\n\
+                 \x20             <Label>RUFIX_BOOT</Label>\n\
+                 \x20           </ModifyPartition>\n\
+                 \x20         </ModifyPartitions>\n\
+                 \x20       </Disk>\n",
+            );
+            setup_body.push_str("        <Disk wcm:action=\"add\">\n");
+            setup_body.push_str("          <DiskID>0</DiskID>\n");
+            setup_body.push_str("          <WillWipeDisk>true</WillWipeDisk>\n");
+            setup_body.push_str("          <CreatePartitions>\n");
+            for (order, kind, size) in [("1", "EFI", "260"), ("2", "MSR", "16"), ("3", "Primary", "")] {
+                setup_body.push_str("            <CreatePartition wcm:action=\"add\">\n");
+                let _ = writeln!(setup_body, "              <Order>{order}</Order>");
+                let _ = writeln!(setup_body, "              <Type>{kind}</Type>");
+                if size.is_empty() {
+                    setup_body.push_str("              <Extend>true</Extend>\n");
+                } else {
+                    let _ = writeln!(setup_body, "              <Size>{size}</Size>");
+                }
+                setup_body.push_str("            </CreatePartition>\n");
+            }
+            setup_body.push_str("          </CreatePartitions>\n");
+            setup_body.push_str("          <ModifyPartitions>\n");
+            setup_body.push_str(
+                "            <ModifyPartition wcm:action=\"add\">\n\
+                 \x20             <Order>1</Order>\n\
+                 \x20             <PartitionID>1</PartitionID>\n\
+                 \x20             <Label>EFI</Label>\n\
+                 \x20             <Format>FAT32</Format>\n\
+                 \x20           </ModifyPartition>\n\
+                 \x20           <ModifyPartition wcm:action=\"add\">\n\
+                 \x20             <Order>2</Order>\n\
+                 \x20             <PartitionID>3</PartitionID>\n\
+                 \x20             <Label>Windows</Label>\n\
+                 \x20             <Letter>C</Letter>\n\
+                 \x20             <Format>NTFS</Format>\n\
+                 \x20           </ModifyPartition>\n",
+            );
+            setup_body.push_str("          </ModifyPartitions>\n");
+            setup_body.push_str("        </Disk>\n");
+            setup_body.push_str("      </DiskConfiguration>\n");
+            setup_body.push_str("      <ImageInstall>\n        <OSImage>\n");
+            setup_body.push_str("          <WillShowUI>OnError</WillShowUI>\n");
+            setup_body.push_str("          <InstallFrom>\n");
+            setup_body.push_str("            <MetaData wcm:action=\"add\">\n");
+            setup_body.push_str("              <Key>/IMAGE/INDEX</Key>\n");
+            let _ = writeln!(
+                setup_body,
+                "              <Value>{}</Value>",
+                wue.silent_edition_index
+            );
+            setup_body.push_str("            </MetaData>\n");
+            setup_body.push_str("          </InstallFrom>\n");
+            setup_body.push_str("          <InstallTo>\n");
+            setup_body.push_str("            <DiskID>0</DiskID>\n");
+            setup_body.push_str("            <PartitionID>3</PartitionID>\n");
+            setup_body.push_str("          </InstallTo>\n");
+            setup_body.push_str("        </OSImage>\n      </ImageInstall>\n");
+        }
+
+        let mut winpe_commands = Vec::new();
+        if wue.bypass_tpm_secureboot_ram {
+            winpe_commands.push(
+                "reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f"
+                    .to_string(),
+            );
+            winpe_commands.push(
+                "reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f"
+                    .to_string(),
+            );
+            winpe_commands.push(
+                "reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f"
+                    .to_string(),
+            );
+        }
+        push_run_sync(&mut setup_body, &winpe_commands);
+
+        push_component_open(&mut winpe, "Microsoft-Windows-Setup", arch_name);
+        winpe.push_str(&setup_body);
+        winpe.push_str(COMPONENT_CLOSE);
+
+        if wue.silent_install {
+            push_component_open(&mut winpe, "Microsoft-Windows-International-Core-WinPE", arch_name);
+            let _ = writeln!(winpe, "      <SetupUILanguage>");
+            let _ = writeln!(winpe, "        <UILanguage>{}</UILanguage>", escape_xml(&locale));
+            let _ = writeln!(winpe, "      </SetupUILanguage>");
+            let _ = writeln!(winpe, "      <InputLocale>{}</InputLocale>", escape_xml(&keyboard));
+            let _ = writeln!(winpe, "      <SystemLocale>{}</SystemLocale>", escape_xml(&locale));
+            let _ = writeln!(winpe, "      <UILanguage>{}</UILanguage>", escape_xml(&locale));
+            let _ = writeln!(winpe, "      <UserLocale>{}</UserLocale>", escape_xml(&locale));
+            winpe.push_str(COMPONENT_CLOSE);
+        }
+    }
+
+    // ---- specialize ------------------------------------------------------
+    let mut specialize_commands = Vec::new();
+    if wue.bypass_online_account {
+        specialize_commands.push(
+            "reg add \"HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\OOBE\" /v BypassNRO /t REG_DWORD /d 1 /f"
+                .to_string(),
+        );
+    }
+    if wue.qol_enhancements {
+        specialize_commands.push(
+            "reg add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\OneDrive\" /v DisableFileSyncNGSC /t REG_DWORD /d 1 /f"
+                .to_string(),
+        );
+        specialize_commands.push(
+            "if exist \"%SystemRoot%\\System32\\OneDriveSetup.exe\" del /f /q \"%SystemRoot%\\System32\\OneDriveSetup.exe\""
+                .to_string(),
+        );
+        specialize_commands.push(
+            "powershell -NoProfile -WindowStyle Hidden -Command \"Get-AppxProvisionedPackage -Online | Where-Object {$_.PackageName -like '*Outlook*'} | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue; Get-AppxPackage -AllUsers *Outlook* | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue\""
+                .to_string(),
+        );
+        specialize_commands.push(
+            "powershell -NoProfile -WindowStyle Hidden -Command \"Get-AppxProvisionedPackage -Online | Where-Object {$_.PackageName -like '*Teams*'} | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue; Get-AppxPackage -AllUsers *Teams* | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue\""
+                .to_string(),
+        );
+    }
+    if !specialize_commands.is_empty() {
+        push_component_open(&mut specialize, "Microsoft-Windows-Deployment", arch_name);
+        push_run_sync(&mut specialize, &specialize_commands);
+        specialize.push_str(COMPONENT_CLOSE);
+    }
+
+    // ---- oobeSystem ------------------------------------------------------
+    let mut shell_body = String::new();
+    if wue.duplicate_regional_options || wue.silent_install {
+        let _ = writeln!(shell_body, "      <TimeZone>{}</TimeZone>", escape_xml(&timezone));
+    }
+
+    let data_collection = wue.disable_data_collection || wue.silent_install;
+    if data_collection || wue.silent_install {
+        shell_body.push_str("      <OOBE>\n");
+        if data_collection {
+            shell_body.push_str("        <HideEULAPage>true</HideEULAPage>\n");
+            shell_body.push_str("        <ProtectYourPC>3</ProtectYourPC>\n");
+        }
+        if wue.silent_install {
+            shell_body
+                .push_str("        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>\n");
+            shell_body
+                .push_str("        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>\n");
+        }
+        shell_body.push_str("      </OOBE>\n");
+    }
+
+    if wue.create_local_account {
+        shell_body.push_str("      <UserAccounts>\n        <LocalAccounts>\n");
+        shell_body.push_str("          <LocalAccount wcm:action=\"add\">\n");
+        let _ = writeln!(shell_body, "            <Name>{}</Name>", escape_xml(&username));
+        let _ = writeln!(shell_body, "            <DisplayName>{}</DisplayName>", escape_xml(&username));
+        shell_body.push_str("            <Group>Administrators;Power Users</Group>\n");
+        shell_body.push_str("            <Password>\n");
+        shell_body.push_str("              <Value>UABhAHMAcwB3AG8AcgBkAA==</Value>\n");
+        shell_body.push_str("              <PlainText>false</PlainText>\n");
+        shell_body.push_str("            </Password>\n");
+        shell_body.push_str("          </LocalAccount>\n");
+        shell_body.push_str("        </LocalAccounts>\n      </UserAccounts>\n");
+    }
+
+    let mut first_commands = Vec::new();
+    if wue.create_local_account {
+        first_commands.push(format!("net user \"{username}\" /logonpasswordchg:yes"));
+        first_commands.push("net accounts /maxpwage:unlimited".to_string());
+    }
+    if wue.qol_enhancements {
+        first_commands.extend(qol_first_logon_commands());
+    }
+    if wue.apply_skusipolicy {
+        first_commands.push(
+            "cmd /c mountvol S: /S && copy %WINDIR%\\system32\\SecureBootUpdates\\SkuSiPolicy.p7b S:\\EFI\\Microsoft\\Boot && mountvol S: /D"
+                .to_string(),
+        );
+    }
+    push_first_logon(&mut shell_body, &first_commands);
+    if !shell_body.is_empty() {
+        push_component_open(&mut oobe, "Microsoft-Windows-Shell-Setup", arch_name);
+        oobe.push_str(&shell_body);
+        oobe.push_str(COMPONENT_CLOSE);
+    }
+
+    if wue.duplicate_regional_options || wue.silent_install {
+        push_component_open(&mut oobe, "Microsoft-Windows-International-Core", arch_name);
+        let _ = writeln!(oobe, "      <InputLocale>{}</InputLocale>", escape_xml(&keyboard));
+        let _ = writeln!(oobe, "      <SystemLocale>{}</SystemLocale>", escape_xml(&locale));
+        let _ = writeln!(oobe, "      <UserLocale>{}</UserLocale>", escape_xml(&locale));
+        let _ = writeln!(oobe, "      <UILanguage>{}</UILanguage>", escape_xml(&locale));
+        let _ = writeln!(oobe, "      <UILanguageFallback>{}</UILanguageFallback>", escape_xml(&locale));
+        oobe.push_str(COMPONENT_CLOSE);
+    }
+
+    if wue.disable_bitlocker {
+        push_component_open(&mut oobe, "Microsoft-Windows-SecureStartup-FilterDriver", arch_name);
+        oobe.push_str("      <PreventDeviceEncryption>true</PreventDeviceEncryption>\n");
+        oobe.push_str(COMPONENT_CLOSE);
+        push_component_open(&mut oobe, "Microsoft-Windows-EnhancedStorage-Adm", arch_name);
+        oobe.push_str("      <TCGSecurityActivationDisabled>1</TCGSecurityActivationDisabled>\n");
+        oobe.push_str(COMPONENT_CLOSE);
+    }
+
+    // ---- offlineServicing ------------------------------------------------
+    if wue.offline_internal_drives {
+        push_component_open(&mut offline, "Microsoft-Windows-PartitionManager", arch_name);
+        offline.push_str("      <SanPolicy>4</SanPolicy>\n");
+        offline.push_str(COMPONENT_CLOSE);
+    }
+    if wue.force_s_mode {
+        push_component_open(&mut offline, "Microsoft-Windows-CodeIntegrity", arch_name);
+        offline.push_str("      <SkuPolicyRequired>1</SkuPolicyRequired>\n");
+        offline.push_str(COMPONENT_CLOSE);
+    }
+
+    let mut xml = String::with_capacity(8192);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    xml.push_str("<!-- Generated by Rufix (https://github.com/LarpEnterprises/rufix) -->\n");
+    if wue.use_ms2023_bootloaders {
+        xml.push_str("<!-- WUE: Use Windows CA 2023 signed bootloaders -->\n");
+    }
+    if wue.silent_install {
+        xml.push_str("<!-- WARNING: silent install will erase Disk 0 -->\n");
+    }
+    xml.push_str(NS_OPEN);
+    append_pass(&mut xml, PASS_WINPE, &winpe);
+    append_pass(&mut xml, PASS_SPECIALIZE, &specialize);
+    append_pass(&mut xml, PASS_OOBE, &oobe);
+    append_pass(&mut xml, PASS_OFFLINE, &offline);
+    xml.push_str("</unattend>\n");
+
+    Ok(Some(xml))
+}
+
+fn qol_first_logon_commands() -> Vec<String> {
+    vec![
+        "reg add \"HKLM\\System\\CurrentControlSet\\Control\\Session Manager\\Power\" /v HiberbootEnabled /t REG_DWORD /d 0 /f".into(),
+        "reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\" /v ShowCopilotButton /t REG_DWORD /d 0 /f".into(),
+        "reg add \"HKLM\\Software\\Policies\\Microsoft\\Windows\\WindowsCopilot\" /v TurnOffWindowsCopilot /t REG_DWORD /d 1 /f".into(),
+        "reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Search\" /v SearchboxTaskbarMode /t REG_DWORD /d 1 /f".into(),
+        "reg add \"HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Search\" /v BingSearchEnabled /t REG_DWORD /d 0 /f".into(),
+        "reg add \"HKLM\\Software\\Policies\\Microsoft\\Windows\\CloudContent\" /v DisableWindowsConsumerFeatures /t REG_DWORD /d 1 /f".into(),
+        "reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager\" /v SystemPaneSuggestionsEnabled /t REG_DWORD /d 0 /f".into(),
+        "reg add \"HKLM\\Software\\Policies\\Microsoft\\Windows\\Device Metadata\" /v PreventDeviceMetadataFromNetwork /t REG_DWORD /d 1 /f".into(),
+        "reg add \"HKLM\\Software\\Policies\\Microsoft\\Dsh\" /v AllowNewsAndInterests /t REG_DWORD /d 0 /f".into(),
+        "reg add \"HKLM\\Software\\Policies\\Microsoft\\Windows\\Windows Feeds\" /v EnableFeeds /t REG_DWORD /d 0 /f".into(),
+        "reg add \"HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Communications\" /v ConfigureChatAutoInstall /t REG_DWORD /d 0 /f".into(),
+        "reg add \"HKLM\\Software\\Policies\\Microsoft\\Edge\" /v HideFirstRunExperience /t REG_DWORD /d 1 /f".into(),
+        "reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\" /v Start_Layout /t REG_DWORD /d 1 /f".into(),
+        "reg add \"HKCU\\Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\\InprocServer32\" /ve /t REG_SZ /d \"\" /f".into(),
+    ]
+}
+
+fn append_pass(xml: &mut String, name: &str, body: &str) {
+    if body.is_empty() {
+        return;
+    }
+    let _ = writeln!(xml, "  <settings pass=\"{name}\">");
+    xml.push_str(body);
+    xml.push_str("  </settings>\n");
+}
+
+/// Plain-language review of the active WUE options, shown before writing.
+pub fn wue_summary(wue: &WindowsUserExperience) -> Vec<String> {
+    let mut lines = Vec::new();
+    if wue.bypass_tpm_secureboot_ram {
+        lines.push("Remove 4 GB+ RAM, Secure Boot and TPM 2.0 requirements".into());
+    }
+    if wue.bypass_online_account {
+        lines.push("Remove the online Microsoft account requirement (BypassNRO)".into());
+    }
+    if wue.create_local_account {
+        lines.push(format!(
+            "Create a local account named '{}'",
+            wue.local_username.trim()
+        ));
+    }
+    if wue.duplicate_regional_options {
+        lines.push("Use this host's regional options, timezone and keyboard layout".into());
+    }
+    if let Some(tz) = &wue.timezone_override {
+        lines.push(format!("Timezone override: {tz}"));
+    }
+    if let Some(locale) = &wue.locale_override {
+        lines.push(format!("Locale override: {locale}"));
+    }
+    if let Some(kbd) = &wue.keyboard_override {
+        lines.push(format!("Keyboard override: {kbd}"));
+    }
+    if wue.disable_data_collection || wue.silent_install {
+        lines.push("Disable data collection and skip privacy questions".into());
+    }
+    if wue.disable_bitlocker {
+        lines.push("Disable BitLocker automatic device encryption".into());
+    }
+    if wue.silent_install {
+        lines.push(format!(
+            "WARNING: silently wipe Disk 0 and install image index {}",
+            wue.silent_edition_index
+        ));
+    }
+    if wue.qol_enhancements {
+        lines.push("Apply quality-of-life improvements (Copilot, OneDrive, Fast Startup, ...)".into());
+    }
+    if wue.use_ms2023_bootloaders {
+        lines.push("Use 'Windows CA 2023' signed bootloaders (needs a compatible PC)".into());
+    }
+    if wue.apply_skusipolicy {
+        lines.push("Apply SkuSiPolicy.p7b on installation (KB5042562)".into());
+    }
+    if wue.offline_internal_drives {
+        lines.push("Prevent Windows To Go from accessing internal disks".into());
+    }
+    if wue.force_s_mode {
+        lines.push("Restrict Windows to S-Mode (clears the online-account bypass)".into());
+    }
+    lines
+}
+
+/// True if `Path` points at an existing answer file with valid XML structure.
+pub fn is_valid_unattend_file(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    raw.contains("<unattend") && raw.contains("</unattend>") && raw.contains("<settings pass=")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_wue_generates_nothing() {
+        assert_eq!(generate_unattend_xml(&WindowsUserExperience::default(), Architecture::Amd64).unwrap(), None);
+        assert!(!needs_winpe_pass(&WindowsUserExperience::default()));
+    }
+
+    #[test]
+    fn sanitizes_and_rejects_usernames() {
+        assert_eq!(validate_and_sanitize_username("  A/B\\C:D  ").unwrap(), "A_B_C_D");
+        assert!(validate_and_sanitize_username("Administrator").is_err());
+        assert!(validate_and_sanitize_username("ADMINISTRATEUR").is_err());
+        assert!(validate_and_sanitize_username("   ").is_err());
+    }
+
+    #[test]
+    fn s_mode_conflict_errors_in_xml_generator() {
+        let mut wue = WindowsUserExperience::default();
+        wue.force_s_mode = true;
+        wue.bypass_online_account = true;
+        assert!(generate_unattend_xml(&wue, Architecture::Amd64).is_err());
+    }
+}

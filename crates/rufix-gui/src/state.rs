@@ -1,945 +1,1352 @@
-//! Pure UI state and controller logic for the Rufix GPUI app.
+//! Pure Rufus 4.17 GUI state, cascade logic, WUE flow and CLI arg builders.
 //!
-//! Everything in this module is free of GPUI types and does no I/O, so the
-//! transitions, guards and write plan can be unit-tested without a display.
+//! Deliberately **no presets**: every option maps 1:1 to `rufix::options`,
+//! `rufix::rules`, `rufix::wue`, and `rufix::writer`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use rufix::devices::BlockDevice;
-use rufix::iso::{IsoReport, PartitionScheme, TargetFilesystem};
-use rufix::profile::{DebloatLevel, DiskMode, PrivacyLevel, RufixProfile, WindowsBypasses};
-use rufix::writer::{build_write_plan, WriteOptions, WriteStep};
+use rufix::devices::{format_bytes, BlockDevice};
+use rufix::hash::ImageChecksums;
+use rufix::iso::IsoReport;
+use rufix::options::{
+    Architecture, BadBlocksPasses, BootSelection, ClusterSize, FileSystem, ImageOption,
+    PartitionScheme, RufusJobConfig, TargetSystem, WriteMode, GIB,
+};
+use rufix::rules::{
+    allowed_boot_selections, allowed_cluster_sizes, allowed_filesystems, allowed_partition_schemes,
+    allowed_target_systems, can_enable_old_bios_fixes, can_enable_uefi_validation,
+    reconcile_config,
+};
+use rufix::writer::{
+    build_format_plan, build_write_plan, format_options_from_config, sanitize_volume_label,
+    write_options_from_config, WriteStep,
+};
+use rufix::wue::{
+    generate_unattend_xml, needs_winpe_pass, validate_and_sanitize_username, wue_summary,
+};
 
-const MAX_LOGS: usize = 80;
+pub const SILENT_ACK_LABELS: [&str; 3] = [
+    "I understand unattended installation will ERASE Disk 0 on the target PC.",
+    "I have verified the target Edition Index matches the desired Windows edition.",
+    "I confirm all important data on the destination PC and USB drive is backed up.",
+];
 
-/// The complete, serialisable-in-principle state of the application window.
+/// Tracks which modal should resume to Start when the user clicks OK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WueOpenOrigin {
+    CustomizeButton,
+    StartWorkflow,
+}
+
 #[derive(Debug, Clone)]
-pub struct AppState {
-    pub advanced_mode: bool,
-    pub iso_path: Option<PathBuf>,
+pub struct GuiState {
+    pub config: RufusJobConfig,
+    pub devices: Vec<BlockDevice>,
     pub iso_report: Option<IsoReport>,
     pub iso_error: Option<String>,
-    pub devices: Vec<BlockDevice>,
-    pub selected_device_path: Option<String>,
-    pub show_fixed_drives: bool,
-    pub scheme: PartitionScheme,
-    pub filesystem: TargetFilesystem,
-    pub volume_label: String,
-    pub use_uefi_ntfs: bool,
-    pub dd_mode: bool,
-    pub profile: RufixProfile,
-    pub show_xml_preview: bool,
+    pub checksums: Option<ImageChecksums>,
+    pub checksums_loading: bool,
+    pub checksums_error: Option<String>,
+    pub show_advanced_drive: bool,
+    pub show_advanced_format: bool,
+    pub wue_modal_open: bool,
+    pub wue_origin: WueOpenOrigin,
+    pub wue_prompted_for_current_iso: bool,
+    pub checksums_modal_open: bool,
+    pub isohybrid_modal_open: bool,
     pub confirm_modal_open: bool,
+    pub log_open: bool,
+    pub show_xml_preview: bool,
+    pub xml_arch: Architecture,
+    pub silent_ack: [bool; 3],
     pub is_running: bool,
     pub status_message: String,
     pub logs: Vec<String>,
 }
 
-impl Default for AppState {
+impl Default for GuiState {
     fn default() -> Self {
-        Self {
-            advanced_mode: false,
-            iso_path: None,
-            iso_report: None,
-            iso_error: None,
-            devices: Vec::new(),
-            selected_device_path: None,
-            show_fixed_drives: false,
-            scheme: PartitionScheme::Gpt,
-            filesystem: TargetFilesystem::Fat32,
-            volume_label: "RUFIX_WIN".to_string(),
-            use_uefi_ntfs: false,
-            dd_mode: false,
-            profile: RufixProfile::preset_clean_private(),
-            show_xml_preview: false,
-            confirm_modal_open: false,
-            is_running: false,
-            status_message: "Choose a Windows ISO to begin.".to_string(),
-            logs: Vec::new(),
-        }
+        Self::new()
     }
 }
 
-impl AppState {
+impl GuiState {
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    // ---------------------------------------------------------------------
-    // Presets and "Make It Yours"
-    // ---------------------------------------------------------------------
-
-    /// Switch to one of the five built-in presets. Returns false for an
-    /// unknown name (the current profile is left untouched).
-    pub fn select_preset(&mut self, name: &str) -> bool {
-        match RufixProfile::preset(name) {
-            Ok(profile) => {
-                self.profile = profile;
-                self.push_log(format!("Preset '{}' selected.", self.profile.name));
-                true
-            }
-            Err(_) => false,
+        let mut config = RufusJobConfig::default();
+        reconcile_config(&mut config, None, None);
+        Self {
+            config,
+            devices: Vec::new(),
+            iso_report: None,
+            iso_error: None,
+            checksums: None,
+            checksums_loading: false,
+            checksums_error: None,
+            show_advanced_drive: false,
+            show_advanced_format: false,
+            wue_modal_open: false,
+            wue_origin: WueOpenOrigin::CustomizeButton,
+            wue_prompted_for_current_iso: false,
+            checksums_modal_open: false,
+            isohybrid_modal_open: false,
+            confirm_modal_open: false,
+            log_open: false,
+            show_xml_preview: false,
+            xml_arch: Architecture::Amd64,
+            silent_ack: [false; 3],
+            is_running: false,
+            status_message: "Select an ISO or drive to begin.".to_string(),
+            logs: vec![format!("Rufix v{} ready.", env!("CARGO_PKG_VERSION"))],
         }
     }
 
-    pub fn set_cleanliness(&mut self, level: DebloatLevel) {
-        self.profile.debloat = level;
-    }
-
-    pub fn set_privacy(&mut self, level: PrivacyLevel) {
-        self.profile.privacy = level;
-    }
-
-    pub fn set_disk_mode(&mut self, mode: DiskMode) {
-        self.profile.disk_mode = mode;
-    }
-
-    /// Set the local account username, keeping it short and safe for Windows.
-    pub fn set_username(&mut self, username: &str) {
-        let cleaned: String = username
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .take(32)
-            .collect();
-        let username = if cleaned.is_empty() {
-            "User".to_string()
-        } else {
-            cleaned
-        };
-        match self.profile.account.as_mut() {
-            Some(account) => account.username = username,
-            None => {
-                self.profile.account = Some(rufix::profile::LocalAccount {
-                    username,
-                    password: String::new(),
-                    administrator: true,
-                    auto_logon: false,
-                });
-            }
+    pub fn push_log(&mut self, line: impl Into<String>) {
+        self.logs.push(line.into());
+        if self.logs.len() > 250 {
+            let overflow = self.logs.len() - 250;
+            self.logs.drain(0..overflow);
         }
     }
 
-    pub fn username(&self) -> &str {
-        self.profile
-            .account
-            .as_ref()
-            .map(|a| a.username.as_str())
-            .unwrap_or("")
-    }
-
-    /// Cycle through a few sensible local-account name suggestions.
-    pub fn cycle_username(&mut self) {
-        const SUGGESTIONS: [&str; 4] = ["User", "Admin", "vmuser", "Rufix"];
-        let current = self.username().to_ascii_lowercase();
-        let next = SUGGESTIONS
-            .iter()
-            .copied()
-            .find(|name| name.to_ascii_lowercase() != current)
-            .unwrap_or(SUGGESTIONS[0]);
-        self.set_username(next);
-    }
-
-    pub fn set_volume_label(&mut self, label: &str) {
-        let cleaned: String = label
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == ' ')
-            .take(32)
-            .collect();
-        self.volume_label = if cleaned.is_empty() {
-            "RUFIX_WIN".to_string()
-        } else {
-            cleaned
-        };
-    }
-
-    /// Cycle through a few common volume-label suggestions.
-    pub fn cycle_volume_label(&mut self) {
-        const SUGGESTIONS: [&str; 4] = ["RUFIX_WIN", "WINDOWS", "WIN11", "RUFIX"];
-        let current = self.volume_label.to_ascii_uppercase();
-        let next = SUGGESTIONS
-            .iter()
-            .copied()
-            .find(|label| label.to_ascii_uppercase() != current)
-            .unwrap_or(SUGGESTIONS[0]);
-        self.volume_label = next.to_string();
-    }
-
-    pub fn set_auto_logon(&mut self, enabled: bool) {
-        if let Some(account) = self.profile.account.as_mut() {
-            account.auto_logon = enabled;
-        }
-    }
-
-    pub fn auto_logon(&self) -> bool {
-        self.profile
-            .account
-            .as_ref()
-            .map(|a| a.auto_logon)
-            .unwrap_or(false)
-    }
-
-    pub fn set_safe_filename(&mut self, enabled: bool) {
-        self.profile.safe_filename_mode = enabled;
-    }
-
-    pub fn safe_filename(&self) -> bool {
-        self.profile.safe_filename_mode
-    }
-
-    pub fn set_bypass(&mut self, key: &str, value: bool) {
-        let WindowsBypasses {
-            bypass_tpm,
-            bypass_secure_boot,
-            bypass_ram,
-            bypass_cpu,
-            bypass_nro,
-            disable_bitlocker,
-        } = &mut self.profile.bypasses;
-        match key {
-            "tpm" => *bypass_tpm = value,
-            "secure_boot" => *bypass_secure_boot = value,
-            "ram" => *bypass_ram = value,
-            "cpu" => *bypass_cpu = value,
-            "nro" => *bypass_nro = value,
-            "bitlocker" => *disable_bitlocker = value,
-            _ => {}
-        }
-    }
-
-    pub fn bypass(&self, key: &str) -> bool {
-        let b = &self.profile.bypasses;
-        match key {
-            "tpm" => b.bypass_tpm,
-            "secure_boot" => b.bypass_secure_boot,
-            "ram" => b.bypass_ram,
-            "cpu" => b.bypass_cpu,
-            "nro" => b.bypass_nro,
-            "bitlocker" => b.disable_bitlocker,
-            _ => false,
-        }
-    }
-
-    pub fn set_tweak(&mut self, key: &str, value: bool) {
-        let tweaks = &mut self.profile.tweaks;
-        match key {
-            "fast_startup" => tweaks.disable_fast_startup = value,
-            "visuals" => tweaks.best_performance_visuals = value,
-            "widgets_copilot" => tweaks.disable_widgets_and_copilot = value,
-            "core_isolation" => tweaks.disable_core_isolation = value,
-            "vm_tools" => tweaks.vm_guest_tools = value,
-            "file_extensions" => tweaks.show_file_extensions = value,
-            "hidden_files" => tweaks.show_hidden_files = value,
-            _ => {}
-        }
-    }
-
-    pub fn tweak(&self, key: &str) -> bool {
-        let t = &self.profile.tweaks;
-        match key {
-            "fast_startup" => t.disable_fast_startup,
-            "visuals" => t.best_performance_visuals,
-            "widgets_copilot" => t.disable_widgets_and_copilot,
-            "core_isolation" => t.disable_core_isolation,
-            "vm_tools" => t.vm_guest_tools,
-            "file_extensions" => t.show_file_extensions,
-            "hidden_files" => t.show_hidden_files,
-            _ => false,
-        }
-    }
-
-    // ---------------------------------------------------------------------
-    // Mode and layout toggles
-    // ---------------------------------------------------------------------
-
-    pub fn set_advanced_mode(&mut self, advanced: bool) {
-        self.advanced_mode = advanced;
-        if !advanced {
-            self.show_xml_preview = false;
-        }
-    }
-
-    pub fn toggle_advanced_mode(&mut self) {
-        self.set_advanced_mode(!self.advanced_mode);
-    }
-
-    pub fn set_scheme(&mut self, scheme: PartitionScheme) {
-        self.scheme = scheme;
-    }
-
-    pub fn set_filesystem(&mut self, filesystem: TargetFilesystem) {
-        self.filesystem = filesystem;
-    }
-
-    pub fn set_use_uefi_ntfs(&mut self, enabled: bool) {
-        self.use_uefi_ntfs = enabled;
-    }
-
-    pub fn set_dd_mode(&mut self, enabled: bool) {
-        self.dd_mode = enabled;
-    }
-
-    pub fn set_show_fixed_drives(&mut self, show: bool) {
-        self.show_fixed_drives = show;
-    }
-
-    pub fn set_show_xml_preview(&mut self, show: bool) {
-        self.show_xml_preview = show && self.advanced_mode;
-    }
-
-    pub fn toggle_show_xml_preview(&mut self) {
-        self.set_show_xml_preview(!self.show_xml_preview);
-    }
-
-    // ---------------------------------------------------------------------
-    // Source ISO
-    // ---------------------------------------------------------------------
-
-    /// Apply an ISO inspection report: remember the file and adopt the
-    /// recommended partition scheme, filesystem and UEFI:NTFS setting.
-    pub fn apply_iso_report(&mut self, report: IsoReport) {
-        let path = PathBuf::from(&report.path);
-        self.iso_path = Some(path.clone());
-        self.iso_error = None;
-        self.scheme = report.recommended_scheme;
-        self.filesystem = report.recommended_fs;
-        self.use_uefi_ntfs = report.needs_uefi_ntfs;
-        self.dd_mode = false;
-        self.status_message = format!("Inspected {}", file_name(&path));
-        self.push_log(format!(
-            "ISO: {} — {} — scheme {:?}, filesystem {:?}{}",
-            file_name(&path),
-            rufix::devices::format_bytes(report.size_bytes),
-            self.scheme,
-            self.filesystem,
-            if self.use_uefi_ntfs {
-                ", UEFI:NTFS enabled"
-            } else {
-                ""
-            },
-        ));
-        if report.has_file_over_4gb && self.filesystem == TargetFilesystem::Fat32 {
-            self.push_log("Warning: file >4 GiB found; FAT32 needs WIM splitting.".to_string());
-        }
-        self.iso_report = Some(report);
-    }
-
-    pub fn set_iso_error(&mut self, error: impl Into<String>) {
-        let error = error.into();
-        self.iso_error = Some(error.clone());
-        self.iso_report = None;
-        self.status_message = "Could not inspect the selected ISO.".to_string();
-        self.push_log(format!("ISO error: {error}"));
-    }
-
-    // ---------------------------------------------------------------------
-    // Target device
-    // ---------------------------------------------------------------------
-
-    pub fn refresh_devices(&mut self, devices: Vec<BlockDevice>) {
-        self.devices = devices;
-        if let Some(path) = self.selected_device_path.clone() {
-            if !self.is_selectable(&path) {
-                self.selected_device_path = None;
-            }
-        }
-        self.push_log(format!("Found {} candidate drive(s).", self.devices.len()));
-    }
-
-    /// A drive can only be selected if it exists, is writable and does not
-    /// hold a system mount. System disks are always protected.
-    pub fn is_selectable(&self, path: &str) -> bool {
-        self.devices
-            .iter()
-            .find(|device| device.path == path)
-            .map(|device| !device.read_only && !device.has_system_mount)
-            .unwrap_or(false)
-    }
-
-    pub fn select_device(&mut self, path: &str) -> bool {
-        if !self.is_selectable(path) {
-            self.push_log(format!("Refused to select protected drive {path}."));
-            return false;
-        }
-        self.selected_device_path = Some(path.to_string());
-        self.push_log(format!("Target drive: {path}."));
-        true
+    pub fn clear_logs(&mut self) {
+        self.logs.clear();
+        self.push_log("Log cleared.");
     }
 
     pub fn selected_device(&self) -> Option<&BlockDevice> {
-        self.selected_device_path
-            .as_ref()
-            .and_then(|path| self.devices.iter().find(|device| &device.path == path))
+        self.devices
+            .iter()
+            .find(|d| d.path == self.config.device_path)
     }
 
-    // ---------------------------------------------------------------------
-    // Guards
-    // ---------------------------------------------------------------------
+    pub fn disk_size(&self) -> u64 {
+        self.selected_device()
+            .map(|d| d.size_bytes)
+            .unwrap_or(16 * GIB)
+    }
 
-    /// Whether the real write may proceed. An ISO, a safe writable target and
-    /// an idle app are all required. This does *not* bypass the confirmation
-    /// modal: `confirm_modal_open` must also be set by `open_confirm`.
+    pub fn sector_size(&self) -> u32 {
+        self.selected_device()
+            .map(|d| d.sector_size.max(512))
+            .unwrap_or(512)
+    }
+
+    pub fn iso_for_rules(&self) -> Option<&IsoReport> {
+        if self.config.boot_selection == BootSelection::DiskOrIsoImage {
+            self.iso_report.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub fn reconcile(&mut self) {
+        self.config.confirm_silent_wipe = self.silent_ack_complete();
+        let device = self.selected_device().cloned();
+        let iso = self.iso_for_rules().cloned();
+        reconcile_config(&mut self.config, device.as_ref(), iso.as_ref());
+        if !self.config.wue.silent_install {
+            self.silent_ack = [false; 3];
+            self.config.confirm_silent_wipe = false;
+        }
+    }
+
+    pub fn allowed_boot_selections(&self) -> Vec<BootSelection> {
+        allowed_boot_selections(self.show_advanced_drive)
+    }
+
+    pub fn allowed_partition_schemes(&self) -> Vec<PartitionScheme> {
+        allowed_partition_schemes(
+            self.config.boot_selection,
+            self.iso_for_rules(),
+            &self.config.advanced_drive,
+            &self.config.image_option,
+        )
+    }
+
+    pub fn allowed_target_systems(&self) -> Vec<TargetSystem> {
+        allowed_target_systems(
+            self.config.boot_selection,
+            self.config.partition_scheme,
+            self.iso_for_rules(),
+            &self.config.advanced_drive,
+            &self.config.image_option,
+        )
+    }
+
+    pub fn allowed_filesystems(&self) -> Vec<FileSystem> {
+        allowed_filesystems(
+            self.config.boot_selection,
+            self.disk_size(),
+            self.config.target_system,
+            self.iso_for_rules(),
+            &self.config.advanced_drive,
+            &self.config.image_option,
+        )
+    }
+
+    pub fn allowed_cluster_sizes(&self) -> (Vec<ClusterSize>, ClusterSize) {
+        allowed_cluster_sizes(
+            self.config.file_system,
+            self.disk_size(),
+            self.sector_size(),
+        )
+    }
+
+    pub fn can_enable_old_bios_fixes(&self) -> bool {
+        can_enable_old_bios_fixes(
+            self.config.boot_selection,
+            self.config.partition_scheme,
+            self.config.target_system,
+            self.iso_for_rules(),
+        )
+    }
+
+    pub fn can_enable_uefi_validation(&self) -> bool {
+        can_enable_uefi_validation(
+            self.config.boot_selection,
+            self.config.target_system,
+            self.iso_for_rules(),
+            &self.config.advanced_drive,
+            &self.config.image_option,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Device & ISO mutations
+    // -----------------------------------------------------------------------
+
+    pub fn refresh_devices(&mut self, devices: Vec<BlockDevice>) {
+        self.devices = devices;
+        let current_valid = self
+            .selected_device()
+            .is_some_and(|d| !d.has_system_mount && !d.read_only);
+        if !current_valid {
+            self.config.device_path = self
+                .devices
+                .iter()
+                .find(|d| !d.has_system_mount && !d.read_only)
+                .map(|d| d.path.clone())
+                .unwrap_or_default();
+        }
+        let usable = self
+            .devices
+            .iter()
+            .filter(|d| !d.has_system_mount && !d.read_only)
+            .count();
+        self.push_log(format!(
+            "Scanned {} drive(s) ({usable} writable USB target(s)).",
+            self.devices.len()
+        ));
+        self.reconcile();
+        self.status_message = match self.selected_device() {
+            Some(dev) => format!(
+                "Selected {} ({}, {}).",
+                dev.path,
+                format_bytes(dev.size_bytes),
+                dev.transport
+            ),
+            None if self.devices.is_empty() => "No USB drives detected.".to_string(),
+            None => "Only protected drives found — plug in an unprotected USB key.".to_string(),
+        };
+    }
+
+    pub fn select_device(&mut self, path: &str) {
+        if let Some(dev) = self.devices.iter().find(|d| d.path == path) {
+            if dev.has_system_mount || dev.read_only {
+                self.status_message = format!("{} is protected and cannot be wiped.", dev.path);
+                return;
+            }
+            let summary = format!("{} ({})", dev.path, format_bytes(dev.size_bytes));
+            self.config.device_path = dev.path.clone();
+            if !self.config.user_edited_label {
+                if let Some(iso_label) = self
+                    .iso_report
+                    .as_ref()
+                    .and_then(|r| r.volume_label.as_ref())
+                {
+                    self.config.volume_label = iso_label.clone();
+                } else if let Some(dev_label) = dev.label.as_ref().filter(|s| !s.trim().is_empty()) {
+                    self.config.volume_label = dev_label.clone();
+                }
+            }
+            self.reconcile();
+            self.status_message = format!("Target drive: {summary}");
+        }
+    }
+
+    pub fn apply_iso_report(&mut self, report: IsoReport) {
+        self.iso_error = None;
+        self.checksums = report.checksums.clone();
+        self.checksums_loading = false;
+        self.checksums_error = None;
+        self.wue_prompted_for_current_iso = false;
+
+        self.config.boot_selection = BootSelection::DiskOrIsoImage;
+        self.config.iso_path = Some(PathBuf::from(&report.path));
+        self.xml_arch = report.detected_arch;
+
+        self.config.image_option = if report.has_persistence {
+            match self.config.image_option {
+                ImageOption::Persistence { size_mb } => ImageOption::Persistence { size_mb },
+                _ => ImageOption::Persistence { size_mb: 0 },
+            }
+        } else {
+            ImageOption::StandardWindowsInstallation
+        };
+        self.config.partition_scheme = report.recommended_scheme;
+        self.config.target_system = report.recommended_target;
+        self.config.file_system = report.recommended_fs;
+        if !self.config.user_edited_label {
+            if let Some(lbl) = report.volume_label.as_ref().filter(|s| !s.trim().is_empty()) {
+                self.config.volume_label = lbl.clone();
+            } else {
+                self.config.volume_label = "RUFIX_WIN".to_string();
+            }
+        }
+
+        let name = Path::new(&report.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&report.path)
+            .to_string();
+        self.push_log(format!(
+            "Inspected {} ({}, Windows={}, ISOHybrid={}, DD-only={}).",
+            name,
+            format_bytes(report.size_bytes),
+            report.is_windows_iso,
+            report.is_isohybrid,
+            report.is_dd_only
+        ));
+        self.iso_report = Some(report);
+        self.reconcile();
+        self.status_message = format!("Loaded {name}");
+    }
+
+    pub fn set_iso_error(&mut self, message: impl Into<String>) {
+        let msg = message.into();
+        self.iso_error = Some(msg.clone());
+        self.status_message = "Could not inspect image.".to_string();
+        self.push_log(format!("ISO inspect failed: {msg}"));
+    }
+
+    pub fn reset_volume_label(&mut self) {
+        self.config.user_edited_label = false;
+        self.config.volume_label = self
+            .iso_report
+            .as_ref()
+            .and_then(|r| r.volume_label.clone())
+            .or_else(|| {
+                self.selected_device()
+                    .and_then(|d| d.label.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| "RUFIX".to_string());
+        self.reconcile();
+    }
+
+    // -----------------------------------------------------------------------
+    // Rufus option setters (all delegate compatibility to `rules`)
+    // -----------------------------------------------------------------------
+
+    pub fn set_boot_selection(&mut self, boot: BootSelection) {
+        self.config.boot_selection = boot;
+        self.reconcile();
+        self.status_message = format!("Boot selection: {}", boot.display_name());
+    }
+
+    pub fn set_image_option(&mut self, option: ImageOption) {
+        self.config.image_option = option;
+        self.reconcile();
+    }
+
+    pub fn set_persistence_mb(&mut self, size_mb: u64) {
+        let max_mb = (self.disk_size() / (1024 * 1024)).saturating_sub(256);
+        self.config.image_option = ImageOption::Persistence {
+            size_mb: size_mb.min(max_mb),
+        };
+        self.reconcile();
+    }
+
+    pub fn adjust_persistence_mb(&mut self, delta: i64) {
+        let cur = self.config.image_option.persistence_mb() as i64;
+        let max_mb = (self.disk_size() / (1024 * 1024)).saturating_sub(256).max(0) as i64;
+        let next = (cur + delta).clamp(0, max_mb) as u64;
+        self.config.image_option = ImageOption::Persistence { size_mb: next };
+        self.reconcile();
+    }
+
+    pub fn set_partition_scheme(&mut self, scheme: PartitionScheme) {
+        self.config.partition_scheme = scheme;
+        self.reconcile();
+    }
+
+    pub fn set_target_system(&mut self, target: TargetSystem) {
+        self.config.target_system = target;
+        self.reconcile();
+    }
+
+    pub fn set_file_system(&mut self, fs: FileSystem) {
+        self.config.file_system = fs;
+        self.reconcile();
+    }
+
+    pub fn set_cluster_size(&mut self, cs: ClusterSize) {
+        self.config.cluster_size = cs;
+        self.reconcile();
+    }
+
+    pub fn set_volume_label(&mut self, label: &str) {
+        self.config.user_edited_label = true;
+        self.config.volume_label = label.to_string();
+        self.reconcile();
+    }
+
+    pub fn set_write_mode(&mut self, mode: WriteMode) {
+        self.config.write_mode = mode;
+        self.reconcile();
+    }
+
+    pub fn toggle_advanced_drive_panel(&mut self) {
+        self.show_advanced_drive = !self.show_advanced_drive;
+        if !self.show_advanced_drive && self.config.boot_selection.is_advanced() {
+            self.config.boot_selection = BootSelection::DiskOrIsoImage;
+            self.reconcile();
+        }
+    }
+
+    pub fn toggle_advanced_format_panel(&mut self) {
+        self.show_advanced_format = !self.show_advanced_format;
+    }
+
+    pub fn set_list_usb_hard_drives(&mut self, enabled: bool) {
+        self.config.advanced_drive.list_usb_hard_drives = enabled;
+        self.reconcile();
+    }
+
+    pub fn set_old_bios_fixes(&mut self, enabled: bool) {
+        self.config.advanced_drive.add_old_bios_fixes = enabled;
+        self.reconcile();
+    }
+
+    pub fn set_uefi_media_validation(&mut self, enabled: bool) {
+        self.config.advanced_drive.enable_uefi_media_validation = enabled;
+        self.reconcile();
+    }
+
+    pub fn set_allow_dual_uefi_bios(&mut self, enabled: bool) {
+        self.config.advanced_drive.allow_dual_uefi_bios = enabled;
+        self.reconcile();
+    }
+
+    pub fn set_expert_mode(&mut self, enabled: bool) {
+        self.config.advanced_drive.expert_mode = enabled;
+        self.reconcile();
+    }
+
+    pub fn set_uefi_ntfs_img(&mut self, path: Option<PathBuf>) {
+        self.config.uefi_ntfs_img = path;
+        self.reconcile();
+    }
+
+    pub fn set_drivers_dir(&mut self, path: Option<PathBuf>) {
+        self.config.drivers_dir = path;
+        self.reconcile();
+    }
+
+    pub fn set_quick_format(&mut self, enabled: bool) {
+        self.config.advanced_format.quick_format = enabled;
+    }
+
+    pub fn set_extended_label_and_icon(&mut self, enabled: bool) {
+        self.config.advanced_format.create_extended_label_and_icon = enabled;
+    }
+
+    pub fn set_check_bad_blocks(&mut self, enabled: bool) {
+        self.config.advanced_format.check_bad_blocks = enabled;
+    }
+
+    pub fn set_bad_blocks_passes(&mut self, passes: BadBlocksPasses) {
+        self.config.advanced_format.bad_blocks_passes = passes;
+    }
+
+    // -----------------------------------------------------------------------
+    // Windows User Experience (all 12 Rufus 4.17 flags)
+    // -----------------------------------------------------------------------
+
+    pub fn set_bypass_tpm_secureboot_ram(&mut self, enabled: bool) {
+        self.config.wue.bypass_tpm_secureboot_ram = enabled;
+        self.reconcile();
+    }
+
+    pub fn set_bypass_online_account(&mut self, enabled: bool) {
+        if enabled && self.config.wue.force_s_mode {
+            // Mutually exclusive in Rufus 4.17: Force S-Mode takes precedence.
+            self.status_message =
+                "Online account bypass cannot be enabled while S-Mode restriction is active."
+                    .to_string();
+            return;
+        }
+        self.config.wue.bypass_online_account = enabled;
+        self.reconcile();
+    }
+
+    pub fn set_create_local_account(&mut self, enabled: bool) {
+        self.config.wue.create_local_account = enabled;
+        self.reconcile();
+    }
+
+    pub fn set_local_username(&mut self, username: &str) {
+        self.config.wue.local_username = username.to_string();
+        self.reconcile();
+    }
+
+    pub fn set_duplicate_regional_options(&mut self, enabled: bool) {
+        self.config.wue.duplicate_regional_options = enabled;
+        self.reconcile();
+    }
+
+    pub fn set_timezone_override(&mut self, val: &str) {
+        self.config.wue.timezone_override = if val.is_empty() {
+            None
+        } else {
+            Some(val.to_string())
+        };
+    }
+
+    pub fn set_locale_override(&mut self, val: &str) {
+        self.config.wue.locale_override = if val.is_empty() {
+            None
+        } else {
+            Some(val.to_string())
+        };
+    }
+
+    pub fn set_keyboard_override(&mut self, val: &str) {
+        self.config.wue.keyboard_override = if val.is_empty() {
+            None
+        } else {
+            Some(val.to_string())
+        };
+    }
+
+    pub fn set_disable_data_collection(&mut self, enabled: bool) {
+        self.config.wue.disable_data_collection = enabled;
+        self.reconcile();
+    }
+
+    pub fn set_disable_bitlocker(&mut self, enabled: bool) {
+        self.config.wue.disable_bitlocker = enabled;
+        self.reconcile();
+    }
+
+    pub fn set_silent_install(&mut self, enabled: bool) {
+        self.config.wue.silent_install = enabled;
+        if !enabled {
+            self.silent_ack = [false; 3];
+        }
+        self.reconcile();
+    }
+
+    pub fn adjust_silent_edition_index(&mut self, delta: i32) {
+        let next = (self.config.wue.silent_edition_index as i32 + delta).clamp(1, 32);
+        self.config.wue.silent_edition_index = next as u32;
+    }
+
+    pub fn toggle_silent_ack(&mut self, idx: usize) {
+        if let Some(slot) = self.silent_ack.get_mut(idx) {
+            *slot = !*slot;
+            self.reconcile();
+        }
+    }
+
+    pub fn silent_ack_complete(&self) -> bool {
+        self.silent_ack.iter().all(|&b| b)
+    }
+
+    pub fn set_qol_enhancements(&mut self, enabled: bool) {
+        self.config.wue.qol_enhancements = enabled;
+        self.reconcile();
+    }
+
+    pub fn set_use_ms2023_bootloaders(&mut self, enabled: bool) {
+        self.config.wue.use_ms2023_bootloaders = enabled;
+        self.reconcile();
+    }
+
+    pub fn set_apply_skusipolicy(&mut self, enabled: bool) {
+        self.config.wue.apply_skusipolicy = enabled;
+        self.reconcile();
+    }
+
+    pub fn set_offline_internal_drives(&mut self, enabled: bool) {
+        self.config.wue.offline_internal_drives = enabled;
+        self.reconcile();
+    }
+
+    pub fn set_force_s_mode(&mut self, enabled: bool) {
+        if enabled && !self.config.advanced_drive.expert_mode {
+            self.status_message = "Enable Expert mode under Advanced drive properties for S-Mode."
+                .to_string();
+            return;
+        }
+        self.config.wue.force_s_mode = enabled;
+        self.reconcile();
+    }
+
+    pub fn wue_active_count(&self) -> usize {
+        let w = &self.config.wue;
+        [
+            w.bypass_tpm_secureboot_ram,
+            w.bypass_online_account,
+            w.create_local_account,
+            w.duplicate_regional_options,
+            w.disable_data_collection,
+            w.disable_bitlocker,
+            w.silent_install,
+            w.qol_enhancements,
+            w.use_ms2023_bootloaders,
+            w.apply_skusipolicy,
+            w.offline_internal_drives,
+            w.force_s_mode,
+        ]
+        .into_iter()
+        .filter(|&b| b)
+        .count()
+    }
+
+    pub fn username_error(&self) -> Option<String> {
+        if !self.config.wue.create_local_account {
+            return None;
+        }
+        validate_and_sanitize_username(&self.config.wue.local_username)
+            .err()
+            .map(|e| e.to_string())
+    }
+
+    pub fn wue_valid(&self) -> bool {
+        self.username_error().is_none()
+            && (!self.config.wue.silent_install || self.silent_ack_complete())
+    }
+
+    pub fn unattend_filename(&self) -> &'static str {
+        if needs_winpe_pass(&self.config.wue) {
+            "autounattend.xml"
+        } else {
+            "unattend.xml"
+        }
+    }
+
+    pub fn preview_unattend_xml(&self) -> String {
+        if !self.config.wue.any_active() {
+            return "<!-- No Windows User Experience options are enabled. -->".to_string();
+        }
+        match generate_unattend_xml(&self.config.wue, self.xml_arch) {
+            Ok(Some(xml)) => xml,
+            Ok(None) => "<!-- No Windows User Experience options are enabled. -->".to_string(),
+            Err(err) => format!("<!-- Error generating XML: {err} -->"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Preconditions, planning & Start workflow modals
+    // -----------------------------------------------------------------------
+
+    pub fn is_windows_iso(&self) -> bool {
+        self.config.boot_selection == BootSelection::DiskOrIsoImage
+            && self
+                .iso_report
+                .as_ref()
+                .is_some_and(|r| r.is_windows_iso || r.has_wintogo)
+    }
+
+    pub fn show_wue_button(&self) -> bool {
+        self.is_windows_iso() || self.config.wue.any_active()
+    }
+
+    pub fn start_block_reason(&self) -> Option<String> {
+        if self.is_running {
+            return Some("Operation already in progress.".to_string());
+        }
+        let Some(dev) = self.selected_device() else {
+            return Some("Select an unprotected USB target drive.".to_string());
+        };
+        if dev.has_system_mount || dev.read_only {
+            return Some(format!("{} is protected or read-only.", dev.path));
+        }
+        match self.config.boot_selection {
+            BootSelection::NonBootable => {}
+            BootSelection::DiskOrIsoImage => {
+                if self.config.iso_path.is_none() {
+                    return Some("Choose a Disk or ISO image first.".to_string());
+                }
+            }
+            BootSelection::UefiNtfs => {
+                if self.config.uefi_ntfs_img.is_none() {
+                    return Some(
+                        "UEFI:NTFS boot requires specifying a uefi-ntfs.img under Advanced drive properties."
+                            .to_string(),
+                    );
+                }
+            }
+            other => {
+                return Some(format!(
+                    "{} BIOS bootloader payload creation is scheduled for v0.3.x; choose Non bootable or Disk or ISO image.",
+                    other.display_name()
+                ));
+            }
+        }
+        if let Some(err) = self.username_error() {
+            return Some(format!("WUE local account error: {err}"));
+        }
+        if self.config.wue.silent_install && !self.silent_ack_complete() {
+            return Some(
+                "Acknowledge all 3 silent-install Disk 0 wipe warnings in WUE Options before starting."
+                    .to_string(),
+            );
+        }
+        None
+    }
+
     pub fn can_start(&self) -> bool {
-        self.iso_path.is_some()
-            && self.iso_error.is_none()
-            && !self.is_running
+        self.start_block_reason().is_none()
+    }
+
+    pub fn can_save_image(&self) -> bool {
+        !self.is_running
             && self
                 .selected_device()
-                .map(|d| !d.read_only && !d.has_system_mount)
-                .unwrap_or(false)
+                .is_some_and(|d| !d.has_system_mount && d.size_bytes > 0)
     }
 
-    /// Open the destructive confirmation modal, but only for a valid target.
-    pub fn open_confirm(&mut self) -> bool {
-        if !self.can_start() {
+    pub fn can_compute_checksums(&self) -> bool {
+        self.config.iso_path.is_some()
+    }
+
+    pub fn plan_steps(&self) -> Vec<WriteStep> {
+        let Some(dev) = self.selected_device().cloned() else {
+            return Vec::new();
+        };
+        match self.config.boot_selection {
+            BootSelection::NonBootable | BootSelection::UefiNtfs => {
+                let opts = format_options_from_config(&self.config, dev);
+                build_format_plan(&opts)
+            }
+            BootSelection::DiskOrIsoImage => {
+                if self.config.iso_path.is_none() {
+                    return Vec::new();
+                }
+                let opts = write_options_from_config(&self.config, dev);
+                build_write_plan(&opts, self.iso_for_rules())
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn review_bullets(&self) -> Vec<String> {
+        let mut bullets = Vec::new();
+        let disk_size = self.disk_size();
+        if let Some(dev) = self.selected_device() {
+            bullets.push(format!(
+                "Target: {} ({}) — label '{}'",
+                dev.path,
+                format_bytes(dev.size_bytes),
+                sanitize_volume_label(&self.config.volume_label, self.config.file_system)
+            ));
+        } else {
+            bullets.push("Target: no drive selected".to_string());
+        }
+        bullets.push(format!(
+            "Layout: {} / {} / {} clusters ({})",
+            self.config.partition_scheme.display_name(),
+            self.config.target_system.display_name(),
+            self.config.cluster_size.display_name(),
+            self.config.file_system.display_name(disk_size)
+        ));
+        match self.config.boot_selection {
+            BootSelection::DiskOrIsoImage => {
+                if let Some(iso) = &self.config.iso_path {
+                    bullets.push(format!(
+                        "Source ({}): {} [{}]",
+                        self.config.write_mode.display_name(),
+                        iso.display(),
+                        self.config.image_option.display_name()
+                    ));
+                }
+                for line in wue_summary(&self.config.wue) {
+                    bullets.push(format!("WUE: {line}"));
+                }
+            }
+            other => {
+                bullets.push(format!("Boot selection: {}", other.display_name()));
+            }
+        }
+        if self.config.advanced_format.check_bad_blocks {
+            bullets.push(format!(
+                "Bad blocks check: {}",
+                self.config.advanced_format.bad_blocks_passes.display_name()
+            ));
+        }
+        bullets
+    }
+
+    pub fn open_wue_modal(&mut self) {
+        self.wue_origin = WueOpenOrigin::CustomizeButton;
+        self.wue_modal_open = true;
+    }
+
+    pub fn cancel_wue_modal(&mut self) {
+        self.wue_modal_open = false;
+    }
+
+    pub fn confirm_wue_modal(&mut self) -> bool {
+        if !self.wue_valid() {
+            if let Some(err) = self.username_error() {
+                self.status_message = err;
+            } else {
+                self.status_message =
+                    "Check all 3 silent-install confirmation boxes to continue.".to_string();
+            }
             return false;
         }
-        self.confirm_modal_open = true;
+        self.wue_modal_open = false;
+        self.wue_prompted_for_current_iso = true;
+        if self.wue_origin == WueOpenOrigin::StartWorkflow && self.can_start() {
+            self.advance_after_wue();
+        }
         true
+    }
+
+    pub fn begin_start_flow(&mut self) -> bool {
+        if let Some(reason) = self.start_block_reason() {
+            self.status_message = reason.clone();
+            self.push_log(format!("Cannot start: {reason}"));
+            return false;
+        }
+        if self.is_windows_iso() && !self.wue_prompted_for_current_iso {
+            self.wue_origin = WueOpenOrigin::StartWorkflow;
+            self.wue_modal_open = true;
+            self.status_message =
+                "Review Windows User Experience options before writing.".to_string();
+            return true;
+        }
+        self.advance_after_wue();
+        true
+    }
+
+    fn advance_after_wue(&mut self) {
+        let isohybrid_choice = self.config.boot_selection == BootSelection::DiskOrIsoImage
+            && self
+                .iso_report
+                .as_ref()
+                .is_some_and(|r| r.is_isohybrid && !r.is_dd_only);
+        if isohybrid_choice {
+            self.isohybrid_modal_open = true;
+        } else {
+            self.confirm_modal_open = true;
+        }
+    }
+
+    pub fn cancel_isohybrid_modal(&mut self) {
+        self.isohybrid_modal_open = false;
+    }
+
+    pub fn confirm_isohybrid_modal(&mut self) {
+        self.isohybrid_modal_open = false;
+        if self.can_start() {
+            self.confirm_modal_open = true;
+        }
     }
 
     pub fn cancel_confirm(&mut self) {
         self.confirm_modal_open = false;
     }
 
-    /// Called once the user confirms in the modal.
     pub fn confirm_write(&mut self) -> bool {
         if !self.confirm_modal_open || !self.can_start() {
             return false;
         }
         self.confirm_modal_open = false;
         self.is_running = true;
-        self.status_message = "Starting write…".to_string();
-        self.push_log("Confirmed: starting privileged write.".to_string());
         true
     }
 
     pub fn finish_write(&mut self, message: impl Into<String>) {
+        let msg = message.into();
         self.is_running = false;
-        self.status_message = message.into();
-        self.push_log(self.status_message.clone());
+        self.status_message = msg.clone();
+        self.push_log(msg);
     }
 
-    // ---------------------------------------------------------------------
-    // Review, plan and command construction
-    // ---------------------------------------------------------------------
-
-    /// Plain-English review bullets shown in the right column.
-    pub fn review_bullets(&self) -> Vec<String> {
-        let mut bullets = Vec::new();
-
-        match &self.iso_report {
-            Some(report) => bullets.push(format!(
-                "Source: {} ({}, {} boot{})",
-                file_name(&PathBuf::from(&report.path)),
-                rufix::devices::format_bytes(report.size_bytes),
-                boot_modes(report),
-                if report.has_file_over_4gb {
-                    ", contains a file >4 GiB"
-                } else {
-                    ""
-                },
-            )),
-            None => bullets.push("Source: no ISO chosen yet".to_string()),
+    pub fn log_dry_run(&mut self) {
+        self.log_open = true;
+        if let Some(reason) = self.start_block_reason() {
+            self.status_message = reason.clone();
+            self.push_log(format!("[Dry-Run blocked] {reason}"));
+            return;
         }
-
-        match self.selected_device() {
-            Some(device) => bullets.push(format!(
-                "Target: {} — {} ({}, {})",
-                device.path,
-                device_label(device),
-                rufix::devices::format_bytes(device.size_bytes),
-                device.transport,
-            )),
-            None => bullets.push("Target: no safe USB drive selected".to_string()),
-        }
-
-        bullets.push(format!(
-            "Layout: {:?} + {:?}{}",
-            self.scheme,
-            self.filesystem,
-            if self.use_uefi_ntfs {
-                " with UEFI:NTFS"
-            } else {
-                ""
-            },
-        ));
-        if self.dd_mode {
-            bullets.push("Raw DD image mode: the ISO is streamed byte-for-byte.".to_string());
-        }
-
-        bullets.extend(self.profile.plain_english_summary());
-        bullets
-    }
-
-    /// Build the `WriteOptions` used for the plan and the CLI subprocess.
-    pub fn build_write_options(&self, dry_run: bool) -> Option<WriteOptions> {
-        let device = self.selected_device()?.clone();
-        let iso_path = self.iso_path.clone()?;
-        Some(WriteOptions {
-            iso_path,
-            device,
-            scheme: self.scheme,
-            filesystem: self.filesystem,
-            label: self.volume_label.clone(),
-            use_uefi_ntfs: self.use_uefi_ntfs,
-            uefi_ntfs_img: None,
-            dd_mode: self.dd_mode,
-            profile: Some(self.profile.clone()),
-            drivers_dir: None,
-            dry_run,
-        })
-    }
-
-    /// Live numbered write-plan steps (empty until an ISO and device exist).
-    pub fn write_steps(&self) -> Vec<WriteStep> {
-        match self.build_write_options(false) {
-            Some(opts) => build_write_plan(&opts, self.iso_report.as_ref()),
-            None => Vec::new(),
-        }
-    }
-
-    /// Append the previewed plan to the activity log ("Dry-Run").
-    pub fn log_dry_run(&mut self) -> usize {
-        let steps = self.write_steps();
-        if steps.is_empty() {
-            self.push_log("Dry run: choose an ISO and a target drive first.".to_string());
-            return 0;
-        }
-        self.push_log(format!(
-            "Dry run — {} planned steps (no disk writes):",
-            steps.len()
-        ));
+        let steps = self.plan_steps();
+        self.push_log(format!("=== Dry-Run ({} step(s)) ===", steps.len()));
         for (i, step) in steps.iter().enumerate() {
             self.push_log(format!("  {}. {} — {}", i + 1, step.title, step.detail));
         }
-        steps.len()
+        if let Some(args) = self.write_command_args("rufix") {
+            self.push_log(format!("CLI equivalent: {}", args.join(" ")));
+        }
+        self.status_message = format!("Dry-run complete ({} steps logged).", steps.len());
     }
 
-    /// Arguments for the privileged CLI subprocess invoked after confirmation.
+    // -----------------------------------------------------------------------
+    // Exact CLI invocation builders (aligned with `src/main.rs`)
+    // -----------------------------------------------------------------------
+
     pub fn write_command_args(&self, rufix_bin: &str) -> Option<Vec<String>> {
-        let device = self.selected_device()?;
-        let iso_path = self.iso_path.as_ref()?;
-        let mut args = vec![
+        if !self.can_start() {
+            return None;
+        }
+        let dev = self.selected_device()?;
+        let mut args = vec![rufix_bin.to_string()];
+
+        match self.config.boot_selection {
+            BootSelection::NonBootable | BootSelection::UefiNtfs => {
+                args.push("format".into());
+                args.extend(["--device".into(), dev.path.clone()]);
+                args.extend(["--scheme".into(), cli_scheme(self.config.partition_scheme).into()]);
+                args.extend(["--fs".into(), cli_fs(self.config.file_system).into()]);
+                args.extend([
+                    "--label".into(),
+                    sanitize_volume_label(&self.config.volume_label, self.config.file_system),
+                ]);
+                if let Some(cs) = cli_cluster(self.config.cluster_size) {
+                    args.extend(["--cluster-size".into(), cs]);
+                }
+                if let Some(img) = &self.config.uefi_ntfs_img {
+                    args.extend(["--uefi-ntfs-img".into(), img.display().to_string()]);
+                }
+                append_advanced_args(&self.config, &mut args);
+                append_format_args(&self.config, &mut args);
+                args.push("--yes".into());
+                Some(args)
+            }
+            BootSelection::DiskOrIsoImage => {
+                let iso = self.config.iso_path.as_ref()?;
+                args.push("write".into());
+                args.extend(["--iso".into(), iso.display().to_string()]);
+                args.extend(["--device".into(), dev.path.clone()]);
+                args.extend(["--boot".into(), cli_boot(self.config.boot_selection).into()]);
+                args.extend(["--scheme".into(), cli_scheme(self.config.partition_scheme).into()]);
+                args.extend(["--target".into(), cli_target(self.config.target_system).into()]);
+                args.extend(["--fs".into(), cli_fs(self.config.file_system).into()]);
+                if let Some(cs) = cli_cluster(self.config.cluster_size) {
+                    args.extend(["--cluster-size".into(), cs]);
+                }
+                args.extend([
+                    "--label".into(),
+                    sanitize_volume_label(&self.config.volume_label, self.config.file_system),
+                ]);
+                match self.config.image_option {
+                    ImageOption::StandardWindowsInstallation => {
+                        args.extend(["--image-option".into(), "standard".into()]);
+                    }
+                    ImageOption::WindowsToGo => {
+                        args.extend(["--image-option".into(), "w2-g".into()]);
+                    }
+                    ImageOption::Persistence { size_mb } => {
+                        args.extend(["--image-option".into(), "persistence".into()]);
+                        args.extend(["--persistence-mb".into(), size_mb.to_string()]);
+                    }
+                }
+                args.extend(["--write-mode".into(), cli_write_mode(self.config.write_mode).into()]);
+                if let Some(img) = &self.config.uefi_ntfs_img {
+                    args.extend(["--uefi-ntfs-img".into(), img.display().to_string()]);
+                }
+                if let Some(dir) = &self.config.drivers_dir {
+                    args.extend(["--drivers".into(), dir.display().to_string()]);
+                }
+                append_wue_args(&self.config, &mut args);
+                append_advanced_args(&self.config, &mut args);
+                append_format_args(&self.config, &mut args);
+                if self.config.wue.silent_install && self.config.confirm_silent_wipe {
+                    args.push("--confirm-silent-wipe".into());
+                }
+                args.push("--yes".into());
+                Some(args)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn save_image_command_args(&self, rufix_bin: &str, output: &Path) -> Option<Vec<String>> {
+        if !self.can_save_image() {
+            return None;
+        }
+        let dev = self.selected_device()?;
+        Some(vec![
             rufix_bin.to_string(),
-            "write".to_string(),
-            "--iso".to_string(),
-            iso_path.to_string_lossy().into_owned(),
-            "--device".to_string(),
-            device.path.clone(),
-            "--scheme".to_string(),
-            scheme_arg(self.scheme).to_string(),
-            "--fs".to_string(),
-            fs_arg(self.filesystem).to_string(),
-            "--label".to_string(),
-            rufix::writer::sanitize_volume_label(&self.volume_label, self.filesystem),
-            "--preset".to_string(),
-            self.profile.name.clone(),
-        ];
-        if self.dd_mode {
-            args.push("--dd".to_string());
-        }
-        args.push("--yes".to_string());
-        Some(args)
-    }
-
-    /// Keep the log feed bounded.
-    pub fn push_log(&mut self, line: impl Into<String>) {
-        self.logs.push(line.into());
-        if self.logs.len() > MAX_LOGS {
-            let excess = self.logs.len() - MAX_LOGS;
-            self.logs.drain(..excess);
-        }
+            "save-image".into(),
+            "--device".into(),
+            dev.path.clone(),
+            "--output".into(),
+            output.display().to_string(),
+        ])
     }
 }
 
-fn file_name(path: &std::path::Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned())
-}
-
-fn boot_modes(report: &IsoReport) -> String {
-    match (report.has_efi_boot, report.has_bios_boot) {
-        (true, true) => "UEFI + BIOS".to_string(),
-        (true, false) => "UEFI".to_string(),
-        (false, true) => "BIOS".to_string(),
-        (false, false) => "unknown boot".to_string(),
+fn cli_boot(b: BootSelection) -> &'static str {
+    match b {
+        BootSelection::NonBootable => "non-bootable",
+        BootSelection::DiskOrIsoImage => "disk-or-iso-image",
+        BootSelection::MsDos => "ms-dos",
+        BootSelection::FreeDos => "free-dos",
+        BootSelection::Syslinux4 => "syslinux4",
+        BootSelection::Syslinux6 => "syslinux6",
+        BootSelection::ReactOs => "react-os",
+        BootSelection::Grub2 => "grub2",
+        BootSelection::Grub4Dos => "grub4-dos",
+        BootSelection::UefiNtfs => "uefi-ntfs",
     }
 }
 
-fn device_label(device: &BlockDevice) -> String {
-    let label = format!("{} {}", device.vendor, device.model);
-    let label = label.trim();
-    if label.is_empty() {
-        device.name.clone()
-    } else {
-        label.to_string()
-    }
-}
-
-fn scheme_arg(scheme: PartitionScheme) -> &'static str {
-    match scheme {
+fn cli_scheme(s: PartitionScheme) -> &'static str {
+    match s {
         PartitionScheme::Gpt => "gpt",
         PartitionScheme::Mbr => "mbr",
+        PartitionScheme::SuperFloppyDisk => "sfd",
     }
 }
 
-fn fs_arg(fs: TargetFilesystem) -> &'static str {
-    match fs {
-        TargetFilesystem::Fat32 => "fat32",
-        TargetFilesystem::Ntfs => "ntfs",
-        TargetFilesystem::Exfat => "exfat",
-        TargetFilesystem::Ext4 => "ext4",
+fn cli_target(t: TargetSystem) -> &'static str {
+    match t {
+        TargetSystem::BiosOrUefiCsm => "bios-or-uefi-csm",
+        TargetSystem::UefiNonCsm => "uefi-non-csm",
+        TargetSystem::BiosOrUefi => "bios-or-uefi",
+    }
+}
+
+fn cli_fs(f: FileSystem) -> &'static str {
+    match f {
+        FileSystem::Fat16 => "fat16",
+        FileSystem::Fat32 => "fat32",
+        FileSystem::Ntfs => "ntfs",
+        FileSystem::Udf => "udf",
+        FileSystem::Exfat => "exfat",
+        FileSystem::Ext2 => "ext2",
+        FileSystem::Ext3 => "ext3",
+        FileSystem::Ext4 => "ext4",
+    }
+}
+
+fn cli_cluster(c: ClusterSize) -> Option<String> {
+    match c {
+        ClusterSize::Default => None,
+        ClusterSize::Bytes(b) => Some(b.to_string()),
+    }
+}
+
+fn cli_write_mode(m: WriteMode) -> &'static str {
+    match m {
+        WriteMode::IsoImage => "iso",
+        WriteMode::DdImage => "dd",
+    }
+}
+
+fn cli_passes(p: BadBlocksPasses) -> &'static str {
+    match p {
+        BadBlocksPasses::OnePass => "one",
+        BadBlocksPasses::TwoPasses => "two",
+        BadBlocksPasses::FourPassesSlc => "four-slc",
+        BadBlocksPasses::FourPassesMlc => "four-mlc",
+        BadBlocksPasses::FourPassesTlc => "four-tlc",
+    }
+}
+
+fn append_advanced_args(cfg: &RufusJobConfig, args: &mut Vec<String>) {
+    let a = &cfg.advanced_drive;
+    if a.list_usb_hard_drives {
+        args.push("--list-usb-hard-drives".into());
+    }
+    if a.add_old_bios_fixes {
+        args.push("--old-bios-fixes".into());
+    }
+    if a.enable_uefi_media_validation {
+        args.push("--uefi-media-validation".into());
+    }
+    if a.allow_dual_uefi_bios {
+        args.push("--dual-uefi-bios".into());
+    }
+    if a.expert_mode {
+        args.push("--expert-mode".into());
+    }
+}
+
+fn append_format_args(cfg: &RufusJobConfig, args: &mut Vec<String>) {
+    let f = &cfg.advanced_format;
+    if f.check_bad_blocks {
+        args.push("--check-bad-blocks".into());
+        args.extend(["--bad-blocks-passes".into(), cli_passes(f.bad_blocks_passes).into()]);
+    }
+    if !f.quick_format {
+        args.push("--no-quick-format".into());
+    }
+    if !f.create_extended_label_and_icon {
+        args.push("--no-extended-label".into());
+    }
+}
+
+fn append_wue_args(cfg: &RufusJobConfig, args: &mut Vec<String>) {
+    let w = &cfg.wue;
+    if w.bypass_tpm_secureboot_ram {
+        args.push("--bypass-tpm-secureboot-ram".into());
+    }
+    if w.bypass_online_account {
+        args.push("--bypass-online-account".into());
+    }
+    if w.create_local_account {
+        args.push("--create-local-account".into());
+        if !w.local_username.trim().is_empty() {
+            args.extend(["--username".into(), w.local_username.trim().to_string()]);
+        }
+    }
+    if w.duplicate_regional_options {
+        args.push("--duplicate-regional-options".into());
+    }
+    if let Some(tz) = w.timezone_override.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.extend(["--timezone".into(), tz.to_string()]);
+    }
+    if let Some(loc) = w.locale_override.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.extend(["--locale".into(), loc.to_string()]);
+    }
+    if let Some(kbd) = w.keyboard_override.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.extend(["--keyboard".into(), kbd.to_string()]);
+    }
+    if w.disable_data_collection {
+        args.push("--disable-data-collection".into());
+    }
+    if w.disable_bitlocker {
+        args.push("--disable-bitlocker".into());
+    }
+    if w.silent_install {
+        args.push("--silent-install".into());
+        args.extend(["--edition-index".into(), w.silent_edition_index.to_string()]);
+    }
+    if w.qol_enhancements {
+        args.push("--qol-enhancements".into());
+    }
+    if w.use_ms2023_bootloaders {
+        args.push("--use-ms2023-bootloaders".into());
+    }
+    if w.apply_skusipolicy {
+        args.push("--apply-skusipolicy".into());
+    }
+    if w.offline_internal_drives {
+        args.push("--offline-internal-drives".into());
+    }
+    if w.force_s_mode {
+        args.push("--force-s-mode".into());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rufix::iso::{analyze_entries, ArchiveEntry};
-    use rufix::profile::{LocalAccount, SystemTweaks};
 
-    fn device(path: &str, system: bool) -> BlockDevice {
+    fn usb_dev(path: &str, size_gib: u64) -> BlockDevice {
         BlockDevice {
-            name: path.trim_start_matches("/dev/").to_string(),
-            path: path.to_string(),
-            size_bytes: 32 * 1024 * 1024 * 1024,
-            model: "Ultra Fit".to_string(),
-            vendor: "SanDisk".to_string(),
-            transport: "usb".to_string(),
+            name: path.trim_start_matches("/dev/").into(),
+            path: path.into(),
+            size_bytes: size_gib * GIB,
+            model: "Flash Disk".into(),
+            vendor: "Verbatim".into(),
+            transport: "usb".into(),
             removable: true,
+            is_usb: true,
+            sector_size: 512,
+            label: Some("USB_KEY".into()),
             read_only: false,
-            has_system_mount: system,
+            has_system_mount: false,
             partitions: Vec::new(),
         }
     }
 
-    fn state_with_target() -> AppState {
-        let mut state = AppState::new();
-        state.refresh_devices(vec![device("/dev/sdb", false)]);
-        state.select_device("/dev/sdb");
-        state.apply_iso_report(small_windows_report());
-        state
-    }
-
-    fn small_windows_report() -> IsoReport {
-        let entries = vec![
-            ArchiveEntry {
-                path: "efi/boot/bootx64.efi".into(),
-                size: 1_500_000,
+    fn windows_iso(isohybrid: bool, has_4gb_file: bool) -> IsoReport {
+        IsoReport {
+            path: "/tmp/Win11_24H2.iso".into(),
+            size_bytes: 5 * GIB,
+            is_isohybrid: isohybrid,
+            is_dd_only: false,
+            is_windows_iso: true,
+            has_efi_boot: true,
+            has_bios_boot: false,
+            has_panther_unattend: false,
+            has_wintogo: true,
+            has_persistence: false,
+            uses_casper: false,
+            detected_arch: Architecture::Amd64,
+            volume_label: Some("CCCOMA_X64FRE_EN-US_DV9".into()),
+            install_image_path: Some("sources/install.wim".into()),
+            install_image_size: Some(if has_4gb_file { 4_700_000_000 } else { 3_500_000_000 }),
+            has_4gb_file,
+            largest_file_path: Some("sources/install.wim".into()),
+            largest_file_size: if has_4gb_file { 4_700_000_000 } else { 3_500_000_000 },
+            recommended_scheme: PartitionScheme::Gpt,
+            recommended_target: TargetSystem::UefiNonCsm,
+            recommended_fs: if has_4gb_file {
+                FileSystem::Ntfs
+            } else {
+                FileSystem::Fat32
             },
-            ArchiveEntry {
-                path: "sources/boot.wim".into(),
-                size: 500_000_000,
-            },
-            ArchiveEntry {
-                path: "sources/install.esd".into(),
-                size: 3_500_000_000,
-            },
-        ];
-        analyze_entries("Win11_ESD.iso", 4_100_000_000, &entries)
-    }
-
-    fn big_windows_report() -> IsoReport {
-        let entries = vec![
-            ArchiveEntry {
-                path: "bootmgr".into(),
-                size: 423_626,
-            },
-            ArchiveEntry {
-                path: "efi/boot/bootx64.efi".into(),
-                size: 1_581_056,
-            },
-            ArchiveEntry {
-                path: "sources/boot.wim".into(),
-                size: 620_000_000,
-            },
-            ArchiveEntry {
-                path: "sources/install.wim".into(),
-                size: 5_400_000_000,
-            },
-        ];
-        analyze_entries("Win11_24H2.iso", 6_100_000_000, &entries)
+            needs_uefi_ntfs: has_4gb_file,
+            checksums: None,
+        }
     }
 
     #[test]
-    fn default_state_is_clean_private_and_conservative() {
-        let state = AppState::new();
-        assert_eq!(state.profile.name, "clean-private");
-        assert_eq!(state.profile.debloat, DebloatLevel::Debloated);
-        assert_eq!(state.profile.privacy, PrivacyLevel::Strict);
-        assert_eq!(state.profile.disk_mode, DiskMode::Interactive);
-        assert!(!state.advanced_mode);
+    fn no_wue_options_active_by_default() {
+        let state = GuiState::new();
+        assert_eq!(state.wue_active_count(), 0);
+        assert!(state.preview_unattend_xml().contains("No Windows User Experience"));
+    }
+
+    #[test]
+    fn refresh_devices_selects_safe_usb_and_skips_protected() {
+        let mut state = GuiState::new();
+        let mut sys = usb_dev("/dev/nvme0n1", 512);
+        sys.has_system_mount = true;
+        sys.is_usb = false;
+        sys.removable = false;
+        sys.transport = "nvme".into();
+
+        state.refresh_devices(vec![sys, usb_dev("/dev/sda", 16)]);
+        assert_eq!(state.config.device_path, "/dev/sda");
+        state.select_device("/dev/nvme0n1");
+        assert_eq!(state.config.device_path, "/dev/sda");
+    }
+
+    #[test]
+    fn wue_workflow_opens_before_isohybrid_and_confirm() {
+        let mut state = GuiState::new();
+        state.refresh_devices(vec![usb_dev("/dev/sda", 16)]);
+        state.apply_iso_report(windows_iso(true, true));
+
+        assert!(state.begin_start_flow());
+        assert!(state.wue_modal_open);
+        assert!(!state.isohybrid_modal_open);
         assert!(!state.confirm_modal_open);
-        assert!(!state.is_running);
-        assert_eq!(state.volume_label, "RUFIX_WIN");
-        assert!(!state.can_start());
-    }
 
-    #[test]
-    fn preset_switching_updates_profile_and_mode_fields() {
-        let mut state = AppState::new();
-        assert!(state.select_preset("gaming-rig"));
-        assert_eq!(state.profile.name, "gaming-rig");
-        assert!(state.profile.tweaks.disable_fast_startup);
-        assert!(state.profile.tweaks.best_performance_visuals);
+        assert!(state.confirm_wue_modal());
+        assert!(!state.wue_modal_open);
+        assert!(state.isohybrid_modal_open);
+        assert!(!state.confirm_modal_open);
 
-        assert!(state.select_preset("virtual-machine"));
-        assert_eq!(state.profile.name, "virtual-machine");
-        assert_eq!(state.profile.debloat, DebloatLevel::Minimal);
-        assert!(state.profile.tweaks.disable_core_isolation);
-        assert_eq!(state.username(), "vmuser");
-
-        assert!(state.select_preset("hands-off"));
-        assert_eq!(state.profile.disk_mode, DiskMode::AutoWipeGpt);
-        assert_eq!(state.username(), "Admin");
-
-        assert!(!state.select_preset("does-not-exist"));
-        assert_eq!(state.profile.name, "hands-off");
-    }
-
-    #[test]
-    fn iso_report_applies_recommended_scheme_fs_and_uefi_ntfs() {
-        let mut state = AppState::new();
-        state.apply_iso_report(big_windows_report());
-
-        assert_eq!(state.scheme, PartitionScheme::Gpt);
-        assert_eq!(state.filesystem, TargetFilesystem::Ntfs);
-        assert!(state.use_uefi_ntfs);
-        assert!(state.iso_path.is_some());
-        assert!(state.iso_error.is_none());
-        assert!(state.iso_report.as_ref().unwrap().has_file_over_4gb);
-        assert!(state.logs.iter().any(|l| l.contains("UEFI:NTFS enabled")));
-    }
-
-    #[test]
-    fn small_iso_recommends_fat32_without_uefi_ntfs() {
-        let mut state = AppState::new();
-        state.apply_iso_report(big_windows_report());
-        state.apply_iso_report(small_windows_report());
-
-        assert_eq!(state.scheme, PartitionScheme::Gpt);
-        assert_eq!(state.filesystem, TargetFilesystem::Fat32);
-        assert!(!state.use_uefi_ntfs);
-        assert!(!state.dd_mode);
-    }
-
-    #[test]
-    fn iso_error_clears_report_and_blocks_start() {
-        let mut state = state_with_target();
-        state.set_iso_error("7z not installed");
-        assert!(state.iso_error.is_some());
-        assert!(state.iso_report.is_none());
-        assert!(!state.can_start());
-    }
-
-    #[test]
-    fn simple_and_advanced_modes_control_extra_panels() {
-        let mut state = AppState::new();
-        state.set_show_xml_preview(true);
-        assert!(!state.show_xml_preview, "XML preview is Advanced-only");
-
-        state.set_advanced_mode(true);
-        state.set_show_xml_preview(true);
-        assert!(state.show_xml_preview);
-        state.toggle_show_xml_preview();
-        assert!(!state.show_xml_preview);
-
-        state.toggle_advanced_mode();
-        assert!(!state.advanced_mode);
-        assert!(
-            !state.show_xml_preview,
-            "leaving Advanced hides the XML preview"
-        );
-    }
-
-    #[test]
-    fn system_disks_are_never_selectable() {
-        let mut state = AppState::new();
-        state.refresh_devices(vec![
-            device("/dev/nvme0n1", true),
-            device("/dev/sdb", false),
-        ]);
-
-        assert!(state.devices[0].has_system_mount);
-        assert!(!state.is_selectable("/dev/nvme0n1"));
-        assert!(!state.select_device("/dev/nvme0n1"));
-        assert!(state.selected_device_path.is_none());
-
-        assert!(state.select_device("/dev/sdb"));
-        assert_eq!(state.selected_device_path.as_deref(), Some("/dev/sdb"));
-
-        let mut read_only = device("/dev/sdc", false);
-        read_only.read_only = true;
-        state.refresh_devices(vec![read_only]);
-        assert!(!state.is_selectable("/dev/sdc"));
-        assert!(
-            state.selected_device_path.is_none(),
-            "refresh clears a selection that is no longer safe"
-        );
-    }
-
-    #[test]
-    fn start_requires_iso_and_safe_device() {
-        let mut state = AppState::new();
-        state.refresh_devices(vec![
-            device("/dev/nvme0n1", true),
-            device("/dev/sdb", false),
-        ]);
-
-        state.select_device("/dev/sdb");
-        assert!(!state.can_start(), "ISO missing");
-        state.apply_iso_report(small_windows_report());
-        assert!(state.can_start());
-
-        assert!(
-            !state.select_device("/dev/nvme0n1"),
-            "system disk must never be selected"
-        );
-        assert_eq!(
-            state.selected_device_path.as_deref(),
-            Some("/dev/sdb"),
-            "a refused selection keeps the previous safe target"
-        );
-    }
-
-    #[test]
-    fn confirmation_guard_must_be_opened_and_confirmed() {
-        let mut state = state_with_target();
-        assert!(state.can_start());
-        assert!(
-            !state.confirm_write(),
-            "cannot confirm without opening the modal"
-        );
-
-        assert!(state.open_confirm());
+        state.confirm_isohybrid_modal();
+        assert!(!state.isohybrid_modal_open);
         assert!(state.confirm_modal_open);
         assert!(state.confirm_write());
         assert!(state.is_running);
-        assert!(!state.confirm_modal_open);
-        assert!(!state.can_start(), "cannot start a second concurrent write");
-
-        state.finish_write("Write finished.");
-        assert!(!state.is_running);
-        assert_eq!(state.status_message, "Write finished.");
     }
 
     #[test]
-    fn confirm_modal_refuses_unsafe_target() {
-        let mut state = AppState::new();
-        state.refresh_devices(vec![device("/dev/nvme0n1", true)]);
-        state.select_device("/dev/nvme0n1");
-        state.apply_iso_report(small_windows_report());
-        assert!(!state.open_confirm());
-        assert!(!state.confirm_modal_open);
-    }
+    fn silent_install_requires_three_acknowledgements() {
+        let mut state = GuiState::new();
+        state.refresh_devices(vec![usb_dev("/dev/sda", 16)]);
+        state.apply_iso_report(windows_iso(false, false));
 
-    #[test]
-    fn username_volume_label_and_toggles_are_editable() {
-        let mut state = AppState::new();
-        state.set_username("my-user_01!");
-        assert_eq!(state.username(), "my-user_01");
-        state.set_auto_logon(true);
-        assert!(state.auto_logon());
-        state.set_safe_filename(true);
-        assert!(state.safe_filename());
-        assert_eq!(state.profile.xml_filename(), "notautounattend.xml");
+        state.open_wue_modal();
+        state.set_silent_install(true);
+        assert!(!state.wue_valid());
+        assert!(!state.can_start());
+        assert!(!state.confirm_wue_modal());
 
-        state.set_volume_label("My-Windows_USB!");
-        assert_eq!(state.volume_label, "My-Windows_USB");
-        state.cycle_volume_label();
-        assert_ne!(state.volume_label, "My-Windows_USB");
+        state.toggle_silent_ack(0);
+        state.toggle_silent_ack(1);
+        assert!(!state.wue_valid());
+        state.toggle_silent_ack(2);
+        assert!(state.wue_valid());
+        assert!(state.can_start());
+        assert!(state.confirm_wue_modal());
 
-        state.cycle_username();
-        assert_ne!(state.username(), "my-user_01");
-
-        state.set_bypass("tpm", false);
-        assert!(!state.bypass("tpm"));
-        state.set_tweak("fast_startup", true);
-        assert!(state.tweak("fast_startup"));
-
-        state.set_cleanliness(DebloatLevel::Minimal);
-        state.set_privacy(PrivacyLevel::Default);
-        state.set_disk_mode(DiskMode::AutoWipeGpt);
-        assert_eq!(state.profile.debloat, DebloatLevel::Minimal);
-        assert_eq!(state.profile.privacy, PrivacyLevel::Default);
-        assert_eq!(state.profile.disk_mode, DiskMode::AutoWipeGpt);
-    }
-
-    #[test]
-    fn write_options_plan_and_review_are_live() {
-        let mut state = state_with_target();
-        let opts = state.build_write_options(false).expect("write options");
-        assert_eq!(opts.device.path, "/dev/sdb");
-        assert_eq!(opts.scheme, PartitionScheme::Gpt);
-        assert_eq!(opts.filesystem, TargetFilesystem::Fat32);
-        assert!(opts.profile.is_some());
-
-        let steps = state.write_steps();
-        assert!(steps.len() >= 4);
-        assert!(steps.iter().any(|s| s.title == "Create partition table"));
-        assert!(steps.iter().any(|s| s.title == "Extract ISO contents"));
-        assert!(steps
-            .iter()
-            .any(|s| s.title == "Write unattended answer file"));
-
-        let bullets = state.review_bullets();
-        assert!(bullets.iter().any(|b| b.contains("Source: Win11_ESD.iso")));
-        assert!(bullets.iter().any(|b| b.contains("Target: /dev/sdb")));
-        assert!(bullets.iter().any(|b| b.contains("Create local account")));
-
-        assert_eq!(state.log_dry_run(), steps.len());
-        assert!(state.logs.iter().any(|l| l.contains("Dry run")));
-    }
-
-    #[test]
-    fn dd_mode_shortens_the_plan() {
-        let mut state = state_with_target();
-        state.set_dd_mode(true);
-        let steps = state.write_steps();
-        assert!(steps.iter().any(|s| s.title.contains("DD mode")));
-        assert!(!steps.iter().any(|s| s.title == "Create partition table"));
-    }
-
-    #[test]
-    fn write_command_names_exact_drive_and_always_uses_yes() {
-        let state = state_with_target();
         let args = state.write_command_args("/usr/bin/rufix").unwrap();
-        assert_eq!(args[0], "/usr/bin/rufix");
+        assert!(args.contains(&"--silent-install".to_string()));
+        assert!(args.contains(&"--confirm-silent-wipe".to_string()));
+    }
+
+    #[test]
+    fn s_mode_requires_expert_mode_and_excludes_bypass_nro() {
+        let mut state = GuiState::new();
+        state.set_bypass_online_account(true);
+        assert!(state.config.wue.bypass_online_account);
+
+        state.set_force_s_mode(true);
+        assert!(!state.config.wue.force_s_mode);
+
+        state.set_expert_mode(true);
+        state.set_force_s_mode(true);
+        assert!(state.config.wue.force_s_mode);
+        assert!(!state.config.wue.bypass_online_account);
+
+        state.set_bypass_online_account(true);
+        assert!(!state.config.wue.bypass_online_account);
+    }
+
+    #[test]
+    fn format_mode_generates_format_cli_with_super_floppy() {
+        let mut state = GuiState::new();
+        state.refresh_devices(vec![usb_dev("/dev/sda", 16)]);
+        state.set_boot_selection(BootSelection::NonBootable);
+        state.set_partition_scheme(PartitionScheme::SuperFloppyDisk);
+        state.set_file_system(FileSystem::Fat32);
+        state.set_quick_format(false);
+        state.set_check_bad_blocks(true);
+        state.set_bad_blocks_passes(BadBlocksPasses::TwoPasses);
+
+        let args = state.write_command_args("rufix").unwrap();
+        assert_eq!(args[0], "rufix");
+        assert_eq!(args[1], "format");
+        assert!(args.windows(2).any(|w| w == ["--scheme", "sfd"]));
+        assert!(args.contains(&"--no-quick-format".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--bad-blocks-passes", "two"]));
+    }
+
+    #[test]
+    fn write_mode_preserves_explicit_wue_flags_and_drivers() {
+        let mut state = GuiState::new();
+        state.refresh_devices(vec![usb_dev("/dev/sda", 32)]);
+        state.apply_iso_report(windows_iso(false, true));
+        state.set_bypass_tpm_secureboot_ram(true);
+        state.set_create_local_account(true);
+        state.set_local_username("Admin");
+        assert!(state.can_start());
+
+        // Reserved account name blocks Start.
+        state.set_local_username("Administrator");
+        assert!(!state.can_start());
+        assert!(state.username_error().is_some());
+
+        state.set_local_username("Valerio");
+        state.set_drivers_dir(Some(PathBuf::from("/tmp/drivers")));
+        let args = state.write_command_args("rufix").unwrap();
         assert_eq!(args[1], "write");
-        assert!(args.windows(2).any(|w| w == ["--device", "/dev/sdb"]));
-        assert!(args.windows(2).any(|w| w[0] == "--scheme" && w[1] == "gpt"));
-        assert!(args.windows(2).any(|w| w[0] == "--fs" && w[1] == "fat32"));
-        assert!(args.last().map(String::as_str) == Some("--yes"));
-        assert!(!args.iter().any(|a| a == "--dd"));
-
-        let mut dd = state;
-        dd.set_dd_mode(true);
-        let args = dd.write_command_args("rufix").unwrap();
-        assert!(args.iter().any(|a| a == "--dd"));
+        assert!(args.contains(&"--bypass-tpm-secureboot-ram".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--username", "Valerio"]));
+        assert!(args.windows(2).any(|w| w == ["--drivers", "/tmp/drivers"]));
     }
 
     #[test]
-    fn logs_are_bounded() {
-        let mut state = AppState::new();
-        for i in 0..200 {
-            state.push_log(format!("line {i}"));
-        }
-        assert!(state.logs.len() <= 80);
-        assert!(state.logs.last().unwrap().contains("line 199"));
-    }
-
-    #[test]
-    fn presets_and_bypasses_round_trip_through_profile_structs() {
-        let mut state = AppState::new();
-        state.profile.account = Some(LocalAccount {
-            username: "Tester".into(),
-            password: String::new(),
-            administrator: true,
-            auto_logon: false,
-        });
-        state.profile.tweaks = SystemTweaks::default();
-        assert_eq!(state.username(), "Tester");
-        assert!(state.review_bullets().iter().any(|b| b.contains("Tester")));
+    fn save_image_cli_args_target_device() {
+        let mut state = GuiState::new();
+        state.refresh_devices(vec![usb_dev("/dev/sda", 8)]);
+        let args = state
+            .save_image_command_args("/tmp/rufix", Path::new("/tmp/backup.img"))
+            .unwrap();
+        assert_eq!(
+            args,
+            [
+                "/tmp/rufix",
+                "save-image",
+                "--device",
+                "/dev/sda",
+                "--output",
+                "/tmp/backup.img"
+            ]
+        );
     }
 }

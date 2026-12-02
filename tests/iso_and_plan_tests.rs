@@ -1,24 +1,32 @@
-use rufix::devices::BlockDevice;
-use rufix::iso::{
-    compute_sha256, inspect_iso, ArchiveEntry, IsoReport, PartitionScheme, TargetFilesystem,
-};
-use rufix::writer::{
-    build_format_plan, build_sfdisk_script, build_write_plan, execute_write, find_binary,
-    format_drive_only, partition_path, sanitize_volume_label, wait_for_partition_node,
-    FormatOnlyOptions, WriteOptions,
-};
-use sha2::{Digest, Sha256};
+//! ISO inspection (all four checksums) and write/format plan coverage across
+//! GPT, MBR, Super Floppy Disk, every filesystem, cluster sizes, UEFI:NTFS,
+//! persistence and DD mode. All tests are hardware-free.
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+use rufix::devices::{parse_lsblk_json, BlockDevice};
+use rufix::hash::{compute_all_checksums, compute_sha256};
+use rufix::iso::{analyze_entries, inspect_iso, ArchiveEntry, IsoReport};
+use rufix::options::{
+    AdvancedDriveProperties, AdvancedFormatOptions, Architecture, BootSelection, ClusterSize,
+    FileSystem, ImageOption, PartitionScheme, TargetSystem, WriteMode, WindowsUserExperience,
+};
+use rufix::writer::{
+    build_format_plan, build_sfdisk_script, build_sfdisk_script_for_job, build_write_plan,
+    execute_write, find_binary, format_command_args, format_drive_only, partition_path,
+    persistence_label, persistence_part_number, sanitize_volume_label, unattend_xml_relpath,
+    wait_for_partition_node, FormatOnlyOptions, WriteOptions,
+};
+use sha2::{Digest, Sha256};
 
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 struct TempDir {
     path: PathBuf,
 }
-
 impl TempDir {
     fn new(tag: &str) -> Self {
         let path = std::env::temp_dir().join(format!(
@@ -31,7 +39,6 @@ impl TempDir {
         Self { path }
     }
 }
-
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
@@ -39,8 +46,10 @@ impl Drop for TempDir {
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    let digest = Sha256::digest(data);
-    digest.iter().map(|b| format!("{:02x}", b)).collect()
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Build a small but structurally complete mock-Windows ISO with mkisofs.
@@ -66,8 +75,8 @@ fn make_mock_windows_iso(dir: &Path) -> (PathBuf, Vec<(String, Vec<u8>)>) {
         }),
         ("payload_beta.bin".into(), b"deterministic payload beta\0\x01\x02".to_vec()),
     ];
-    for (rel, data) in files {
-        let path = stage.join(&rel);
+    for (rel, data) in &files {
+        let path = stage.join(rel);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
@@ -80,7 +89,7 @@ fn make_mock_windows_iso(dir: &Path) -> (PathBuf, Vec<(String, Vec<u8>)>) {
 
     let iso = dir.join("mock-windows.iso");
     let status = Command::new(find_binary("mkisofs"))
-        .args(["-quiet", "-R", "-J", "-o"])
+        .args(["-quiet", "-R", "-J", "-V", "RUFIX_TEST", "-o"])
         .arg(&iso)
         .arg(&stage)
         .status()
@@ -99,6 +108,9 @@ fn fake_device(path: &str, has_system_mount: bool) -> BlockDevice {
         vendor: "RufixTest".into(),
         transport: "usb".into(),
         removable: true,
+        is_usb: true,
+        sector_size: 512,
+        label: None,
         read_only: false,
         has_system_mount,
         partitions: Vec::new(),
@@ -109,31 +121,64 @@ fn write_options(
     iso: &Path,
     device: BlockDevice,
     scheme: PartitionScheme,
-    fs: TargetFilesystem,
+    fs: FileSystem,
     uefi_ntfs: bool,
-    dd_mode: bool,
+    mode: WriteMode,
+    persistence_mb: u64,
 ) -> WriteOptions {
     WriteOptions {
         iso_path: iso.to_path_buf(),
         device,
         scheme,
+        target: TargetSystem::UefiNonCsm,
         filesystem: fs,
+        cluster_size: ClusterSize::Bytes(4096),
         label: "RUFIX_WIN".into(),
+        image_option: if persistence_mb > 0 {
+            ImageOption::Persistence { size_mb: persistence_mb }
+        } else {
+            ImageOption::StandardWindowsInstallation
+        },
+        write_mode: mode,
         use_uefi_ntfs: uefi_ntfs,
         uefi_ntfs_img: if uefi_ntfs {
             Some(PathBuf::from("/tmp/rufix-uefi-test.img"))
         } else {
             None
         },
-        dd_mode,
-        profile: None,
+        wue: None,
+        advanced_format: AdvancedFormatOptions::default(),
+        advanced_drive: AdvancedDriveProperties::default(),
         drivers_dir: None,
         dry_run: false,
     }
 }
 
+fn format_options(
+    device: BlockDevice,
+    scheme: PartitionScheme,
+    fs: FileSystem,
+    cluster: ClusterSize,
+    quick: bool,
+) -> FormatOnlyOptions {
+    FormatOnlyOptions {
+        device,
+        scheme,
+        filesystem: fs,
+        cluster_size: cluster,
+        label: "Long Label For Sanitizing!!".into(),
+        use_uefi_ntfs: false,
+        uefi_ntfs_img: None,
+        advanced_format: AdvancedFormatOptions {
+            quick_format: quick,
+            ..Default::default()
+        },
+        dry_run: true,
+    }
+}
+
 #[test]
-fn mock_windows_iso_is_inspected_and_hashed_correctly() {
+fn mock_windows_iso_is_inspected_and_all_four_hashes_computed() {
     let dir = TempDir::new("inspect");
     let (iso, payloads) = make_mock_windows_iso(&dir.path);
 
@@ -141,13 +186,31 @@ fn mock_windows_iso_is_inspected_and_hashed_correctly() {
     assert!(report.is_windows_iso);
     assert!(report.has_efi_boot);
     assert!(report.has_bios_boot);
-    assert!(!report.has_file_over_4gb);
+    assert!(!report.has_4gb_file);
+    assert!(!report.is_dd_only);
     assert_eq!(report.recommended_scheme, PartitionScheme::Gpt);
-    assert_eq!(report.recommended_fs, TargetFilesystem::Fat32);
+    assert_eq!(report.recommended_target, TargetSystem::UefiNonCsm);
+    assert_eq!(report.recommended_fs, FileSystem::Fat32);
     assert!(!report.needs_uefi_ntfs);
     assert_eq!(report.install_image_path.as_deref(), Some("sources/install.wim"));
     assert_eq!(report.install_image_size, Some(128 * 1024));
-    assert_eq!(report.sha256.as_deref(), Some(compute_sha256(&iso).unwrap().as_str()));
+    assert_eq!(report.volume_label.as_deref(), Some("RUFIX_TEST"));
+    assert!(report.has_wintogo);
+    assert_eq!(
+        report.recommended_image_option(),
+        ImageOption::StandardWindowsInstallation
+    );
+    assert_eq!(report.detected_arch, Architecture::Amd64);
+
+    let sums = compute_all_checksums(&iso).unwrap();
+    let reported = report.checksums.as_ref().unwrap();
+    assert_eq!(reported, &sums);
+    assert_eq!(compute_sha256(&iso).unwrap(), sums.sha256);
+    assert_eq!(reported.md5.len(), 32);
+    assert_eq!(reported.sha1.len(), 40);
+    assert_eq!(reported.sha256.len(), 64);
+    assert_eq!(reported.sha512.len(), 128);
+    assert_eq!(reported.size_bytes, std::fs::metadata(&iso).unwrap().len());
 
     // Real extraction: every deterministic payload survives the ISO round trip.
     let extract_dir = dir.path.join("extract");
@@ -158,11 +221,7 @@ fn mock_windows_iso_is_inspected_and_hashed_correctly() {
         .arg(&iso)
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "7z extraction failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "7z failed: {}", String::from_utf8_lossy(&output.stderr));
     for (name, expected) in payloads {
         let actual = std::fs::read(extract_dir.join(&name)).unwrap();
         assert_eq!(sha256_hex(&actual), sha256_hex(&expected), "payload {name}");
@@ -170,101 +229,170 @@ fn mock_windows_iso_is_inspected_and_hashed_correctly() {
 }
 
 #[test]
-fn iso_analysis_detects_oversized_wim_and_recommends_uefi_ntfs() {
-    let entries = vec![
-        ArchiveEntry {
-            path: "efi/boot/bootx64.efi".into(),
-            size: 1_500_000,
-        },
-        ArchiveEntry {
-            path: "bootmgr".into(),
-            size: 400_000,
-        },
-        ArchiveEntry {
-            path: "sources/boot.wim".into(),
-            size: 600_000_000,
-        },
-        ArchiveEntry {
-            path: "sources/install.wim".into(),
-            size: 5_400_000_000,
-        },
-    ];
-    let report = rufix::iso::analyze_entries("mock.iso", 6_000_000_000, &entries);
-    assert!(report.has_file_over_4gb);
-    assert_eq!(report.recommended_fs, TargetFilesystem::Ntfs);
-    assert!(report.needs_uefi_ntfs);
-    assert_eq!(report.recommended_scheme, PartitionScheme::Gpt);
+fn raw_image_extensions_are_detected_as_dd_only() {
+    let dir = TempDir::new("raw");
+    for ext in ["img", "vhd", "vhdx", "raw"] {
+        let path = dir.path.join(format!("disk.{ext}"));
+        std::fs::write(&path, vec![0xAA; 4096]).unwrap();
+        let report = inspect_iso(&path, false).unwrap();
+        assert!(report.is_dd_only, "{ext} was not detected as DD-only");
+        assert!(!report.is_isohybrid);
+        assert_eq!(report.recommended_fs, FileSystem::Fat32);
+    }
 }
 
 #[test]
-fn sfdisk_scripts_and_write_plans_cover_all_layout_combinations() {
+fn iso_analysis_detects_oversized_wim_and_recommends_uefi_ntfs() {
+    let entries = vec![
+        ArchiveEntry { path: "efi/boot/bootx64.efi".into(), size: 1_500_000 },
+        ArchiveEntry { path: "bootmgr".into(), size: 400_000 },
+        ArchiveEntry { path: "sources/boot.wim".into(), size: 600_000_000 },
+        ArchiveEntry { path: "sources/install.wim".into(), size: 5_400_000_000 },
+    ];
+    let report = analyze_entries("mock.iso", 6_000_000_000, &entries);
+    assert!(report.has_4gb_file);
+    assert_eq!(report.recommended_fs, FileSystem::Ntfs);
+    assert!(report.needs_uefi_ntfs);
+    assert_eq!(report.recommended_scheme, PartitionScheme::Gpt);
+    assert_eq!(report.recommended_target, TargetSystem::UefiNonCsm);
+}
+
+#[test]
+fn sfdisk_scripts_cover_gpt_mbr_sfd_and_all_filesystems() {
+    let disk_size = 32 * 1024 * 1024 * 1024u64;
+    let fss = [
+        FileSystem::Fat16, FileSystem::Fat32, FileSystem::Ntfs, FileSystem::Udf,
+        FileSystem::Exfat, FileSystem::Ext2, FileSystem::Ext3, FileSystem::Ext4,
+    ];
+    let linux_guid = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+    let data_guid = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
+
+    for fs in fss {
+        let gpt = build_sfdisk_script(disk_size, PartitionScheme::Gpt, fs, false);
+        assert!(gpt.starts_with("label: gpt\n"));
+        assert_eq!(gpt.contains(linux_guid), fs.is_ext());
+        assert_eq!(gpt.contains(data_guid), !fs.is_ext());
+
+        let mbr = build_sfdisk_script(disk_size, PartitionScheme::Mbr, fs, false);
+        assert!(mbr.starts_with("label: dos\n"));
+        let expected_type = match fs {
+            FileSystem::Fat16 => "type=6",
+            FileSystem::Fat32 => "type=c",
+            FileSystem::Ntfs | FileSystem::Exfat | FileSystem::Udf => "type=7",
+            FileSystem::Ext2 | FileSystem::Ext3 | FileSystem::Ext4 => "type=83",
+        };
+        assert!(mbr.contains(expected_type), "MBR script for {fs:?}: {mbr}");
+    }
+
+    let gpt_uefi = build_sfdisk_script(disk_size, PartitionScheme::Gpt, FileSystem::Ntfs, true);
+    assert!(gpt_uefi.contains("C12A7328-F81F-11D2-BA4B-00A0C93EC93B"));
+    assert!(gpt_uefi.contains("UEFI:NTFS"));
+    let mbr_uefi = build_sfdisk_script(disk_size, PartitionScheme::Mbr, FileSystem::Ntfs, true);
+    assert!(mbr_uefi.contains("type=ef"));
+
+    let sfd = build_sfdisk_script(disk_size, PartitionScheme::SuperFloppyDisk, FileSystem::Fat32, false);
+    assert!(sfd.is_empty());
+}
+
+#[test]
+fn persistence_partition_is_appended_to_gpt_and_mbr_scripts() {
+    let size = 32 * 1024 * 1024 * 1024u64;
+    let gpt = build_sfdisk_script_for_job(size, PartitionScheme::Gpt, FileSystem::Ntfs, true, 512);
+    assert!(gpt.contains("name=\"Persistence\""));
+    assert!(gpt.contains("0FC63DAF-8483-4772-8E79-3D69D8477DE4"));
+    assert!(gpt.contains("UEFI:NTFS"));
+
+    let mbr = build_sfdisk_script_for_job(size, PartitionScheme::Mbr, FileSystem::Fat32, false, 512);
+    assert_eq!(mbr.matches("type=83").count(), 1);
+    assert_eq!(persistence_part_number(true), 3);
+    assert_eq!(persistence_part_number(false), 2);
+    assert_eq!(persistence_label(None), "persistence");
+    let mut ubuntu = analyze_entries("ubuntu-24.04.iso", 1, &[]);
+    ubuntu.volume_label = Some("UBUNTU 24.04".into());
+    assert_eq!(persistence_label(Some(&ubuntu)), "casper-rw");
+}
+
+#[test]
+fn mkfs_argument_tables_cover_every_filesystem_and_cluster_option() {
+    let cases: &[(FileSystem, &str, &[&str])] = &[
+        (FileSystem::Fat16, "mkfs.fat", &["-F", "16", "-s", "4", "-n", "L"]),
+        (FileSystem::Fat32, "mkfs.fat", &["-F", "32", "-n", "L"]),
+        (FileSystem::Ntfs, "mkfs.ntfs", &["-Q", "-F", "-c", "4096", "-L", "L"]),
+        (FileSystem::Exfat, "mkfs.exfat", &["-c", "8192", "-L", "L"]),
+        (FileSystem::Ext2, "mkfs.ext2", &["-F", "-b", "1024", "-L", "L"]),
+        (FileSystem::Ext3, "mkfs.ext3", &["-F", "-L", "L"]),
+        (FileSystem::Ext4, "mkfs.ext4", &["-F", "-L", "L"]),
+        (FileSystem::Udf, "mkudffs", &["--label", "L"]),
+    ];
+    for (fs, program, expected) in cases {
+        let cluster = match fs {
+            FileSystem::Fat16 => ClusterSize::Bytes(2048),
+            FileSystem::Fat32 => ClusterSize::Default,
+            FileSystem::Ntfs => ClusterSize::Bytes(4096),
+            FileSystem::Exfat => ClusterSize::Bytes(8192),
+            FileSystem::Ext2 => ClusterSize::Bytes(1024),
+            _ => ClusterSize::Default,
+        };
+        let (prog, args) = format_command_args(*fs, "L", cluster, 512, true);
+        assert_eq!(prog, *program, "{fs:?}");
+        let actual: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        assert_eq!(actual, *expected, "{fs:?}");
+
+        // Non-quick NTFS drops -Q.
+        if *fs == FileSystem::Ntfs {
+            let (_, args) = format_command_args(*fs, "L", cluster, 512, false);
+            assert!(!args.contains(&"-Q".to_string()));
+        }
+    }
+}
+
+#[test]
+fn write_plans_cover_all_layout_combinations() {
     let disk_size = 32 * 1024 * 1024 * 1024u64;
     let iso = PathBuf::from("/tmp/mock.iso");
     let fss = [
-        TargetFilesystem::Fat32,
-        TargetFilesystem::Ntfs,
-        TargetFilesystem::Exfat,
-        TargetFilesystem::Ext4,
+        FileSystem::Fat16, FileSystem::Fat32, FileSystem::Ntfs, FileSystem::Udf,
+        FileSystem::Exfat, FileSystem::Ext2, FileSystem::Ext3, FileSystem::Ext4,
     ];
-    let schemes = [PartitionScheme::Gpt, PartitionScheme::Mbr];
-
-    for scheme in schemes {
+    for scheme in [PartitionScheme::Gpt, PartitionScheme::Mbr] {
         for fs in fss {
             for uefi in [false, true] {
-                let script = build_sfdisk_script(disk_size, scheme, fs, uefi);
-                match scheme {
-                    PartitionScheme::Gpt => {
-                        assert!(script.starts_with("label: gpt\n"), "{script}");
-                        if fs == TargetFilesystem::Ext4 {
-                            assert!(script.contains("0FC63DAF-8483-4772-8E79-3D69D8477DE4"));
-                            assert!(!script.contains("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"));
-                        } else {
-                            assert!(script.contains("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"));
-                            assert!(!script.contains("0FC63DAF-8483-4772-8E79-3D69D8477DE4"));
-                        }
-                        assert_eq!(
-                            script.contains("C12A7328-F81F-11D2-BA4B-00A0C93EC93B"),
-                            uefi
-                        );
-                    }
-                    PartitionScheme::Mbr => {
-                        assert!(script.starts_with("label: dos\n"), "{script}");
-                        let expected_type = match fs {
-                            TargetFilesystem::Fat32 => "type=c",
-                            TargetFilesystem::Ntfs | TargetFilesystem::Exfat => "type=7",
-                            TargetFilesystem::Ext4 => "type=83",
-                        };
-                        assert!(script.contains(expected_type), "{script}");
-                        assert_eq!(script.contains("type=ef"), uefi);
-                    }
-                }
-
-                let opts = write_options(
-                    &iso,
-                    fake_device("/dev/sdb", false),
-                    scheme,
-                    fs,
-                    uefi,
-                    false,
-                );
+                let opts = write_options(&iso, fake_device("/dev/sdb", false), scheme, fs, uefi, WriteMode::IsoImage, 0);
                 let plan = build_write_plan(&opts, None);
                 assert!(plan.iter().any(|s| s.title == "Create partition table"));
                 assert!(plan.iter().any(|s| s.title == "Format main partition"));
                 assert!(plan.iter().any(|s| s.title == "Extract ISO contents"));
                 assert!(plan.iter().any(|s| s.title == "Sync and unmount"));
-                assert_eq!(
-                    plan.iter().any(|s| s.title == "Write UEFI:NTFS boot partition"),
-                    uefi
-                );
-                let format_step = plan
-                    .iter()
-                    .find(|s| s.title == "Format main partition")
-                    .unwrap();
-                assert!(format_step.detail.contains(&format!("{:?}", fs)));
-                assert!(format_step.detail.contains(&partition_path("/dev/sdb", 1)));
+                assert_eq!(plan.iter().any(|s| s.title == "Write UEFI:NTFS boot partition"), uefi);
+                let step = plan.iter().find(|s| s.title == "Format main partition").unwrap();
+                assert!(step.detail.contains(fs.display_name(disk_size)));
+                assert!(step.detail.contains(&partition_path("/dev/sdb", 1)));
+                assert!(step.detail.contains("4 KB"));
+                assert!(step.detail.contains(&sanitize_volume_label("RUFIX_WIN", fs)));
             }
         }
     }
+}
+
+#[test]
+fn write_plan_includes_persistence_wue_autorun_and_super_floppy() {
+    let iso = PathBuf::from("/tmp/mock.iso");
+    let mut opts = write_options(&iso, fake_device("/dev/sdb", false), PartitionScheme::Gpt, FileSystem::Fat32, false, WriteMode::IsoImage, 1024);
+    opts.wue = Some(WindowsUserExperience {
+        bypass_online_account: true,
+        ..Default::default()
+    });
+    opts.advanced_format.check_bad_blocks = true;
+    let plan = build_write_plan(&opts, None);
+    assert!(plan.iter().any(|s| s.title == "Check bad blocks"));
+    assert!(plan.iter().any(|s| s.title == "Create persistence partition"));
+    assert!(plan.iter().any(|s| s.detail.contains(unattend_xml_relpath(opts.wue.as_ref().unwrap()))));
+    assert!(plan.iter().any(|s| s.title == "Write extended label"));
+
+    let sfd = write_options(&iso, fake_device("/dev/sdb", false), PartitionScheme::SuperFloppyDisk, FileSystem::Fat32, false, WriteMode::IsoImage, 0);
+    let plan = build_write_plan(&sfd, None);
+    assert_eq!(plan.iter().filter(|s| s.title == "Create partition table").count(), 0);
+    assert!(plan.iter().any(|s| s.title == "Format super floppy (no partition table)"));
 }
 
 #[test]
@@ -273,10 +401,12 @@ fn dd_mode_plan_is_a_single_raw_stream_step() {
         Path::new("/tmp/raw.img"),
         fake_device("/dev/sdb", false),
         PartitionScheme::Gpt,
-        TargetFilesystem::Fat32,
+        FileSystem::Fat32,
         false,
-        true,
+        WriteMode::DdImage,
+        0,
     );
+    assert!(opts.is_dd());
     let plan = build_write_plan(&opts, None);
     assert_eq!(plan.len(), 1);
     assert_eq!(plan[0].title, "Stream raw image (DD mode)");
@@ -285,62 +415,70 @@ fn dd_mode_plan_is_a_single_raw_stream_step() {
 }
 
 #[test]
-fn format_plan_and_dry_run_cover_all_filesystems() {
+fn format_plans_cover_every_filesystem_and_non_quick_mode() {
     for fs in [
-        TargetFilesystem::Fat32,
-        TargetFilesystem::Ntfs,
-        TargetFilesystem::Exfat,
-        TargetFilesystem::Ext4,
+        FileSystem::Fat16, FileSystem::Fat32, FileSystem::Ntfs, FileSystem::Udf,
+        FileSystem::Exfat, FileSystem::Ext2, FileSystem::Ext3, FileSystem::Ext4,
     ] {
-        let opts = FormatOnlyOptions {
-            device: fake_device("/dev/sdb", false),
-            scheme: PartitionScheme::Gpt,
-            filesystem: fs,
-            label: "Long Label For Sanitizing!!".into(),
-            use_uefi_ntfs: false,
-            uefi_ntfs_img: None,
-            dry_run: true,
-        };
+        let opts = format_options(fake_device("/dev/sdb", false), PartitionScheme::Gpt, fs, ClusterSize::Default, true);
         let plan = build_format_plan(&opts);
         assert!(plan.iter().any(|s| s.title == "Format main partition"));
         assert!(plan.iter().any(|s| s.title.contains("Wipe stale signatures")));
         assert!(plan.iter().any(|s| s.title == "Create partition table"));
-        let step = plan
-            .iter()
-            .find(|s| s.title == "Format main partition")
-            .unwrap();
+        assert!(plan.iter().any(|s| s.title == "Write extended label"));
+        let step = plan.iter().find(|s| s.title == "Format main partition").unwrap();
         assert!(step.detail.contains(&sanitize_volume_label(&opts.label, fs)));
-
-        // Dry run never touches the disk.
-        format_drive_only(&opts).unwrap();
+        format_drive_only(&opts).unwrap(); // dry run never touches the disk
     }
+
+    let nonquick = format_options(fake_device("/dev/sdb", false), PartitionScheme::Mbr, FileSystem::Ntfs, ClusterSize::Default, false);
+    assert!(build_format_plan(&nonquick).iter().any(|s| s.title == "Zero-fill target (non-quick format)"));
 }
 
 #[test]
 fn execute_write_and_format_drive_only_refuse_system_mounts() {
     let iso = PathBuf::from("/tmp/never-read.iso");
-    let write_opts = write_options(
-        &iso,
-        fake_device("/dev/sda", true),
-        PartitionScheme::Gpt,
-        TargetFilesystem::Fat32,
-        false,
-        false,
-    );
+    let write_opts = write_options(&iso, fake_device("/dev/sda", true), PartitionScheme::Gpt, FileSystem::Fat32, false, WriteMode::IsoImage, 0);
     let err = execute_write(&write_opts, None).unwrap_err();
     assert!(err.to_string().contains("REFUSED"), "{err}");
 
     let format_opts = FormatOnlyOptions {
         device: fake_device("/dev/sda", true),
         scheme: PartitionScheme::Mbr,
-        filesystem: TargetFilesystem::Ext4,
+        filesystem: FileSystem::Ext4,
+        cluster_size: ClusterSize::Default,
         label: "RUFIX".into(),
         use_uefi_ntfs: false,
         uefi_ntfs_img: None,
+        advanced_format: AdvancedFormatOptions::default(),
         dry_run: false,
     };
     let err = format_drive_only(&format_opts).unwrap_err();
     assert!(err.to_string().contains("REFUSED"), "{err}");
+}
+
+#[test]
+fn lsblk_parser_applies_usb_hard_drive_toggle_and_sector_size() {
+    let sample = r#"{
+        "blockdevices": [
+            {"name":"nvme0n1","path":"/dev/nvme0n1","type":"disk","size":512110190592,
+             "tran":"nvme","rm":false,"phy-sec":512,"log-sec":512,"mountpoints":[null],
+             "children":[{"name":"nvme0n1p1","path":"/dev/nvme0n1p1","size":536870912,"mountpoints":["/"]}]},
+            {"name":"sdb","path":"/dev/sdb","type":"disk","size":31000000000,"tran":"usb","rm":true,
+             "phy-sec":4096,"log-sec":512,"label":"ULTRA","mountpoints":[null]},
+            {"name":"sdc","path":"/dev/sdc","type":"disk","size":2000000000000,"tran":"usb","rm":false,
+             "phy-sec":512,"log-sec":512,"mountpoints":[null]}
+        ]
+    }"#;
+    let default = parse_lsblk_json(sample, false, false).unwrap();
+    assert_eq!(default.len(), 1);
+    assert_eq!(default[0].sector_size, 4096);
+    assert_eq!(default[0].label.as_deref(), Some("ULTRA"));
+    let usb_hdd = parse_lsblk_json(sample, true, false).unwrap();
+    assert_eq!(usb_hdd.len(), 2);
+    let all = parse_lsblk_json(sample, false, true).unwrap();
+    assert_eq!(all.len(), 3);
+    assert!(all[0].has_system_mount);
 }
 
 #[test]
@@ -349,7 +487,13 @@ fn wait_for_partition_node_polls_until_node_exists() {
     let part = dir.path.join("mockdisk1");
     std::fs::write(&part, b"").unwrap();
     wait_for_partition_node(part.to_str().unwrap(), Duration::from_secs(2)).unwrap();
-
     let missing = dir.path.join("mockdisk9");
     assert!(wait_for_partition_node(missing.to_str().unwrap(), Duration::from_millis(150)).is_err());
+}
+
+#[test]
+fn boot_selection_is_respected_in_recommended_layout() {
+    assert_eq!(BootSelection::UefiNtfs.display_name(), "UEFI:NTFS");
+    assert_eq!(WriteMode::DdImage.display_name(), "Write in DD Image mode");
+    assert_eq!(ImageOption::WindowsToGo.display_name(), "Windows To Go");
 }

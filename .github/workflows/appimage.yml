@@ -126,8 +126,8 @@ jobs:
         run: |
           APPIMAGE="$(ls -1 dist/*.AppImage | head -n 1)"
           APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE" --cli --version
-          APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE" --cli presets
-          APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE" --cli generate --preset clean-private | grep -q "<unattend"
+          APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE" --cli hash README.md | grep -q "SHA-256:"
+          APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE" --cli wue --bypass-tpm-secureboot-ram --bypass-online-account --disable-data-collection | grep -q "<unattend"
           (cd dist && sha256sum -c *.sha256)
 
       - name: Upload AppImage artifact

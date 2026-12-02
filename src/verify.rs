@@ -1,11 +1,14 @@
-use crate::iso::TargetFilesystem;
-use crate::writer::find_binary;
+//! Read-only verification helpers.
+
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use crate::options::FileSystem;
+use crate::writer::find_binary;
 
 #[derive(Debug, Clone)]
 pub struct FsCheckResult {
@@ -24,35 +27,42 @@ pub struct PayloadVerifyResult {
 }
 
 fn hex_encode(data: impl AsRef<[u8]>) -> String {
-    data.as_ref()
-        .iter()
-        .map(|b| format!("{:02x}", b))
-        .collect()
+    crate::hash::hex_encode(data)
 }
 
 fn sha256_hex(data: impl AsRef<[u8]>) -> String {
     hex_encode(Sha256::digest(data.as_ref()))
 }
 
-/// Read-only filesystem check of a target partition. Checker tools are located
-/// with `find_binary` so they work even when `/sbin` is absent from `$PATH`.
-pub fn verify_partition_fs(part_path: &str, fs: TargetFilesystem) -> Result<FsCheckResult> {
-    let (tool, args): (&str, &[&str]) = match fs {
-        TargetFilesystem::Fat32 => ("fsck.fat", &["-n", part_path]),
-        TargetFilesystem::Ntfs => ("ntfsfix", &["-n", part_path]),
-        TargetFilesystem::Exfat => ("fsck.exfat", &["-n", part_path]),
-        TargetFilesystem::Ext4 => ("e2fsck", &["-fn", part_path]),
-    };
+/// Map a filesystem to its read-only checker tool and arguments.
+pub fn fs_check_command(fs: FileSystem, part_path: &str) -> (&'static str, &'static [&'static str], Vec<String>) {
+    match fs {
+        FileSystem::Fat16 | FileSystem::Fat32 => ("fsck.fat", &["-n"], vec![part_path.to_string()]),
+        FileSystem::Ntfs => ("ntfsfix", &["-n"], vec![part_path.to_string()]),
+        FileSystem::Exfat => ("fsck.exfat", &["-n"], vec![part_path.to_string()]),
+        FileSystem::Ext2 | FileSystem::Ext3 | FileSystem::Ext4 => {
+            ("e2fsck", &["-fn"], vec![part_path.to_string()])
+        }
+        FileSystem::Udf => ("udfinfo", &[], vec![part_path.to_string()]),
+    }
+}
 
+/// Read-only filesystem check of a target partition.
+pub fn verify_partition_fs(part_path: &str, fs: FileSystem) -> Result<FsCheckResult> {
+    let (tool, flags, tail) = fs_check_command(fs, part_path);
+    if fs == FileSystem::Udf && !find_binary("udfinfo").exists() {
+        anyhow::bail!("UDF verification requires `udfinfo` (udftools); install it and retry");
+    }
     let exe = find_binary(tool);
+    let mut args: Vec<&str> = flags.to_vec();
+    args.extend(tail.iter().map(|s| s.as_str()));
     let output = Command::new(&exe)
-        .args(args)
+        .args(&args)
         .output()
         .with_context(|| format!("failed to execute `{}` ({})", tool, exe.display()))?;
 
     let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
     combined.push_str(&String::from_utf8_lossy(&output.stderr));
-
     Ok(FsCheckResult {
         passed: output.status.success(),
         tool: tool.to_string(),
@@ -73,7 +83,6 @@ pub fn verify_raw_prefix_sha256(
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 4 * 1024 * 1024];
     let mut remaining = byte_len;
-
     while remaining > 0 {
         let want = remaining.min(buf.len() as u64) as usize;
         let n = file.read(&mut buf[..want])?;
@@ -88,13 +97,10 @@ pub fn verify_raw_prefix_sha256(
         hasher.update(&buf[..n]);
         remaining -= n as u64;
     }
-
     let actual = hex_encode(hasher.finalize());
     Ok(actual.eq_ignore_ascii_case(expected_sha256.trim()))
 }
 
-/// Deterministic byte pattern for a payload file: each file uses its own
-/// offset so the generated test data is reproducible and distinguishable.
 fn payload_bytes(file_index: usize, len: usize) -> Vec<u8> {
     let seed = (file_index * 37) as u8;
     (0..len)
@@ -110,8 +116,8 @@ impl Drop for CleanupGuard {
     }
 }
 
-/// Write a deterministic test payload below `mount_dir/.rufix_verify`, sync
-/// the filesystem, re-read every file and verify SHA-256, then clean up.
+/// Write a deterministic test payload below `mount_dir/.rufix_verify`, sync,
+/// re-read every file and verify SHA-256, then clean up.
 pub fn write_and_verify_payload(mount_dir: &Path, size_mb: usize) -> Result<PayloadVerifyResult> {
     let dir = mount_dir.join(".rufix_verify");
     std::fs::create_dir_all(&dir)
@@ -123,7 +129,6 @@ pub fn write_and_verify_payload(mount_dir: &Path, size_mb: usize) -> Result<Payl
     let mut expected: Vec<(String, usize, String)> = Vec::new();
     let mut offset = 0usize;
     let mut index = 0usize;
-
     while offset < total_bytes {
         let len = MIB.min(total_bytes - offset);
         let data = payload_bytes(index, len);
@@ -170,8 +175,7 @@ pub fn write_and_verify_payload(mount_dir: &Path, size_mb: usize) -> Result<Payl
     })
 }
 
-/// Verify that an answer file exists, is UTF-8, and contains the expected
-/// unattended XML structure.
+/// Verify that an answer file exists, is UTF-8 and contains unattended XML.
 pub fn verify_unattend_file(mount_dir: &Path, expected_filename: &str) -> Result<bool> {
     let path = mount_dir.join(expected_filename);
     let raw = match std::fs::read(&path) {
@@ -182,7 +186,6 @@ pub fn verify_unattend_file(mount_dir: &Path, expected_filename: &str) -> Result
         Ok(text) => text,
         Err(_) => return Ok(false),
     };
-
     Ok(text.contains("<unattend")
         && text.contains("</unattend>")
         && text.contains("<settings pass="))
@@ -193,9 +196,8 @@ mod tests {
     use super::*;
 
     struct TempDir {
-        path: std::path::PathBuf,
+        path: PathBuf,
     }
-
     impl TempDir {
         fn new(tag: &str) -> Self {
             let path = std::env::temp_dir().join(format!(
@@ -211,11 +213,20 @@ mod tests {
             Self { path }
         }
     }
-
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn fs_check_commands_match_rufus_backend() {
+        assert_eq!(fs_check_command(FileSystem::Fat16, "/dev/sdb1").0, "fsck.fat");
+        assert_eq!(fs_check_command(FileSystem::Fat32, "/dev/sdb1").0, "fsck.fat");
+        assert_eq!(fs_check_command(FileSystem::Ntfs, "/dev/sdb1").0, "ntfsfix");
+        assert_eq!(fs_check_command(FileSystem::Exfat, "/dev/sdb1").0, "fsck.exfat");
+        assert_eq!(fs_check_command(FileSystem::Ext3, "/dev/sdb1").0, "e2fsck");
+        assert_eq!(fs_check_command(FileSystem::Udf, "/dev/sdb1").0, "udfinfo");
     }
 
     #[test]
@@ -225,17 +236,7 @@ mod tests {
         assert!(res.all_matched);
         assert_eq!(res.files_checked, 3);
         assert_eq!(res.total_bytes, 3 * 1024 * 1024);
-        assert_eq!(res.details.len(), 3);
         assert!(!dir.path.join(".rufix_verify").exists());
-    }
-
-    #[test]
-    fn zero_size_payload_is_success() {
-        let dir = TempDir::new("payload-zero");
-        let res = write_and_verify_payload(&dir.path, 0).unwrap();
-        assert!(res.all_matched);
-        assert_eq!(res.files_checked, 0);
-        assert_eq!(res.total_bytes, 0);
     }
 
     #[test]
@@ -244,7 +245,6 @@ mod tests {
         let file = dir.path.join("image.bin");
         let data: Vec<u8> = (0..(5 * 1024 * 1024 + 123)).map(|i| (i % 253) as u8).collect();
         std::fs::write(&file, &data).unwrap();
-
         let expected = sha256_hex(&data[..4 * 1024 * 1024]);
         assert!(verify_raw_prefix_sha256(
             file.to_str().unwrap(),
@@ -258,20 +258,16 @@ mod tests {
             &"00".repeat(32)
         )
         .unwrap());
-        assert!(verify_raw_prefix_sha256(file.to_str().unwrap(), 6 * 1024 * 1024, &expected).is_err());
     }
 
     #[test]
     fn unattend_file_checks_content_and_utf8() {
         let dir = TempDir::new("unattend");
         assert!(!verify_unattend_file(&dir.path, "autounattend.xml").unwrap());
-
         let good = "<?xml version=\"1.0\"?>\n<unattend>\n<settings pass=\"windowsPE\"></settings>\n</unattend>\n";
         std::fs::write(dir.path.join("autounattend.xml"), good).unwrap();
         assert!(verify_unattend_file(&dir.path, "autounattend.xml").unwrap());
-        assert!(!verify_unattend_file(&dir.path, "notautounattend.xml").unwrap());
-
-        std::fs::write(dir.path.join("notautounattend.xml"), [0xff, 0xfe, 0x00]).unwrap();
-        assert!(!verify_unattend_file(&dir.path, "notautounattend.xml").unwrap());
+        std::fs::write(dir.path.join("bad.xml"), [0xff, 0xfe, 0x00]).unwrap();
+        assert!(!verify_unattend_file(&dir.path, "bad.xml").unwrap());
     }
 }

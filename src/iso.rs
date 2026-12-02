@@ -1,45 +1,56 @@
+//! ISO / raw-image inspection using `7z l -slt` and ISO9660 header parsing.
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Command;
 
-pub const FAT32_MAX_FILE_SIZE: u64 = 4_294_967_295; // 4 GiB - 1
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PartitionScheme {
-    Gpt,
-    Mbr,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TargetFilesystem {
-    Fat32,
-    Ntfs,
-    Exfat,
-    Ext4,
-}
+use crate::hash::{compute_all_checksums, ImageChecksums};
+use crate::options::{
+    Architecture, FileSystem, ImageOption, PartitionScheme, TargetSystem, FAT32_MAX_FILE_SIZE,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IsoReport {
     pub path: String,
     pub size_bytes: u64,
+    /// ISO9660 image that also carries a bootable MBR (hybrid ISO).
+    pub is_isohybrid: bool,
+    /// Raw `.img`/`.vhd`/`.raw` or a non-ISO archive: write in DD mode.
+    pub is_dd_only: bool,
     pub is_windows_iso: bool,
     pub has_efi_boot: bool,
     pub has_bios_boot: bool,
+    pub has_panther_unattend: bool,
+    pub has_wintogo: bool,
+    pub has_persistence: bool,
+    pub uses_casper: bool,
+    pub detected_arch: Architecture,
+    pub volume_label: Option<String>,
     pub install_image_path: Option<String>,
     pub install_image_size: Option<u64>,
-    pub has_file_over_4gb: bool,
+    pub has_4gb_file: bool,
     pub largest_file_path: Option<String>,
     pub largest_file_size: u64,
     pub recommended_scheme: PartitionScheme,
-    pub recommended_fs: TargetFilesystem,
+    pub recommended_target: TargetSystem,
+    pub recommended_fs: FileSystem,
     pub needs_uefi_ntfs: bool,
-    pub sha256: Option<String>,
+    pub checksums: Option<ImageChecksums>,
+}
+
+impl IsoReport {
+    /// Image option Rufus proposes once the image is loaded (Rufus always
+    /// defaults Windows media to Standard installation rather than Windows To Go).
+    pub fn recommended_image_option(&self) -> ImageOption {
+        if self.uses_casper || self.has_persistence {
+            ImageOption::Persistence { size_mb: 0 }
+        } else {
+            ImageOption::StandardWindowsInstallation
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -48,34 +59,144 @@ pub struct ArchiveEntry {
     pub size: u64,
 }
 
-/// Inspect an ISO file using `7z l -slt` (standard on Linux) and optional SHA-256 hashing.
+/// Extensions that Rufus treats as raw disk images (DD-only, no ISO extraction).
+const DD_EXTENSIONS: &[&str] = &["img", "vhd", "vhdx", "raw"];
+
+fn is_raw_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| DD_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+/// Inspect an ISO or raw image. `compute_hash` requests MD5/SHA-1/SHA-256/SHA-512.
 pub fn inspect_iso(path: &Path, compute_hash: bool) -> Result<IsoReport> {
     let meta = std::fs::metadata(path)
-        .with_context(|| format!("cannot read ISO metadata: {}", path.display()))?;
+        .with_context(|| format!("cannot read image metadata: {}", path.display()))?;
     let size_bytes = meta.len();
+    let path_str = path.display().to_string();
+
+    // Raw images never go through 7z ISO extraction.
+    if is_raw_image_path(path) {
+        let mut report = raw_image_report(&path_str, size_bytes);
+        if compute_hash {
+            report.checksums = Some(compute_all_checksums(path)?);
+        }
+        return Ok(report);
+    }
 
     let output = Command::new(crate::writer::find_binary("7z"))
         .args(["l", "-slt", "--"])
         .arg(path)
-        .output()
-        .context("failed to execute `7z` — install p7zip/7zip to inspect ISOs")?;
+        .output();
 
-    if !output.status.success() {
-        anyhow::bail!(
-            "`7z` failed to inspect {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    let output = match output {
+        Ok(o) if o.status.success() => o,
+        // 7z failing to recognise the container means "DD image" in Rufus.
+        _ => {
+            let mut report = raw_image_report(&path_str, size_bytes);
+            if compute_hash {
+                report.checksums = Some(compute_all_checksums(path)?);
+            }
+            return Ok(report);
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let entries = parse_7z_slt(&stdout);
+    if entries.is_empty() {
+        let mut report = raw_image_report(&path_str, size_bytes);
+        if compute_hash {
+            report.checksums = Some(compute_all_checksums(path)?);
+        }
+        return Ok(report);
     }
 
-    let entries = parse_7z_slt(&String::from_utf8_lossy(&output.stdout));
-    let mut report = analyze_entries(&path.display().to_string(), size_bytes, &entries);
+    let mut report = analyze_entries(&path_str, size_bytes, &entries);
+
+    // ISO9660 primary volume descriptor: type 1 + "CD001" at 0x8001.
+    let (isohybrid, volume_label) = read_iso_header(path).unwrap_or((false, None));
+    report.is_isohybrid = isohybrid;
+    report.volume_label = volume_label.or_else(|| {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+    });
 
     if compute_hash {
-        report.sha256 = Some(compute_sha256(path)?);
+        report.checksums = Some(compute_all_checksums(path)?);
+    }
+    Ok(report)
+}
+
+fn raw_image_report(path: &str, size_bytes: u64) -> IsoReport {
+    IsoReport {
+        path: path.to_string(),
+        size_bytes,
+        is_isohybrid: false,
+        is_dd_only: true,
+        is_windows_iso: false,
+        has_efi_boot: false,
+        has_bios_boot: false,
+        has_panther_unattend: false,
+        has_wintogo: false,
+        has_persistence: false,
+        uses_casper: false,
+        detected_arch: Architecture::Amd64,
+        volume_label: None,
+        install_image_path: None,
+        install_image_size: None,
+        has_4gb_file: false,
+        largest_file_path: None,
+        largest_file_size: 0,
+        recommended_scheme: PartitionScheme::Mbr,
+        recommended_target: TargetSystem::BiosOrUefiCsm,
+        recommended_fs: FileSystem::Fat32,
+        needs_uefi_ntfs: false,
+        checksums: None,
+    }
+}
+
+/// Read the MBR signature (bytes 510..512) and ISO9660 Primary Volume
+/// Descriptor (at offset 0x8000) using small stack buffers.
+pub fn read_iso_header(path: &Path) -> Result<(bool, Option<String>)> {
+    let mut file = File::open(path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    let mut mbr = [0u8; 512];
+    if file.read(&mut mbr)? < 512 {
+        return Ok((false, None));
+    }
+    let has_mbr = mbr[510] == 0x55 && mbr[511] == 0xaa;
+
+    if file.seek(SeekFrom::Start(0x8000)).is_err() {
+        return Ok((false, None));
+    }
+    let mut pvd = [0u8; 72];
+    let mut read_total = 0;
+    while read_total < pvd.len() {
+        let n = file.read(&mut pvd[read_total..])?;
+        if n == 0 {
+            return Ok((false, None));
+        }
+        read_total += n;
     }
 
-    Ok(report)
+    // ISO9660 Primary Volume Descriptor: type=1 at 0x8000, "CD001" at 0x8001..0x8006,
+    // Volume Identifier (32 bytes) at 0x8028..0x8048 (indices 40..72).
+    let has_pvd = &pvd[1..6] == b"CD001";
+    let label = if has_pvd {
+        let raw = &pvd[40..72];
+        let text = String::from_utf8_lossy(raw);
+        let trimmed = text.trim_end_matches(|c: char| c == ' ' || c == '\0');
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    } else {
+        None
+    };
+    Ok((has_pvd && has_mbr, label))
 }
 
 pub fn parse_7z_slt(stdout: &str) -> Vec<ArchiveEntry> {
@@ -116,18 +237,20 @@ pub fn parse_7z_slt(stdout: &str) -> Vec<ArchiveEntry> {
             size: current_size.unwrap_or(0),
         });
     }
-
     entries
 }
 
-/// Analyze ISO entries using Rufus-equivalent heuristics:
-/// - Detect Windows installer (`sources/boot.wim` + `sources/install.wim|esd|swm`)
-/// - Detect UEFI (`efi/boot/bootx64.efi` or `bootaa64.efi`) and BIOS (`bootmgr`) bootloaders
-/// - Detect files > 4 GiB (FAT32 ceiling) and recommend NTFS + UEFI:NTFS accordingly
+/// Analyze archive entries using Rufus-equivalent heuristics.
 pub fn analyze_entries(path: &str, size_bytes: u64, entries: &[ArchiveEntry]) -> IsoReport {
     let mut has_boot_wim = false;
     let mut has_efi_boot = false;
+    let mut has_efi_x64 = false;
+    let mut has_efi_aa64 = false;
+    let mut has_efi_ia32 = false;
     let mut has_bios_boot = false;
+    let mut has_panther_unattend = false;
+    let mut has_persistence = false;
+    let mut uses_casper = false;
     let mut install_image_path: Option<String> = None;
     let mut install_image_size: Option<u64> = None;
     let mut largest_file_path: Option<String> = None;
@@ -151,62 +274,85 @@ pub fn analyze_entries(path: &str, size_bytes: u64, entries: &[ArchiveEntry]) ->
         }
         if lower.starts_with("efi/boot/boot") && lower.ends_with(".efi") {
             has_efi_boot = true;
+            if lower.ends_with("bootx64.efi") {
+                has_efi_x64 = true;
+            } else if lower.ends_with("bootaa64.efi") {
+                has_efi_aa64 = true;
+            } else if lower.ends_with("bootia32.efi") {
+                has_efi_ia32 = true;
+            }
         }
         if lower == "bootmgr" || lower == "boot/etfsboot.com" {
             has_bios_boot = true;
         }
+        if lower.ends_with("panther/unattend.xml") || lower.ends_with("panther\\unattend.xml") {
+            has_panther_unattend = true;
+        }
+        if lower.contains("persistence.conf") || lower.contains("casper-rw") {
+            has_persistence = true;
+        }
+        if lower.contains("casper/") || lower.contains("casper\\") {
+            uses_casper = true;
+        }
     }
 
     let is_windows_iso = has_boot_wim || install_image_path.is_some();
-    let has_file_over_4gb = largest_file_size > FAT32_MAX_FILE_SIZE;
+    let has_wintogo = (has_bios_boot || has_efi_boot) && has_efi_boot && install_image_path.is_some();
+    let detected_arch = if has_efi_aa64 && !has_efi_x64 {
+        Architecture::Arm64
+    } else if has_efi_ia32 && !has_efi_x64 {
+        Architecture::X86
+    } else {
+        Architecture::Amd64
+    };
+    let has_4gb_file = largest_file_size > FAT32_MAX_FILE_SIZE;
 
     let recommended_scheme = if has_efi_boot {
         PartitionScheme::Gpt
     } else {
         PartitionScheme::Mbr
     };
-
-    let (recommended_fs, needs_uefi_ntfs) = if has_file_over_4gb {
-        (TargetFilesystem::Ntfs, has_efi_boot)
+    let recommended_target = if has_efi_boot && has_bios_boot && !is_windows_iso {
+        TargetSystem::BiosOrUefi
+    } else if has_efi_boot {
+        TargetSystem::UefiNonCsm
     } else {
-        (TargetFilesystem::Fat32, false)
+        TargetSystem::BiosOrUefiCsm
+    };
+    let (recommended_fs, needs_uefi_ntfs) = if has_4gb_file {
+        (FileSystem::Ntfs, has_efi_boot)
+    } else {
+        (FileSystem::Fat32, false)
     };
 
     IsoReport {
         path: path.to_string(),
         size_bytes,
+        is_isohybrid: false,
+        is_dd_only: false,
         is_windows_iso,
         has_efi_boot,
         has_bios_boot,
+        has_panther_unattend,
+        has_wintogo,
+        has_persistence,
+        uses_casper,
+        detected_arch,
+        volume_label: None,
         install_image_path,
         install_image_size,
-        has_file_over_4gb,
+        has_4gb_file,
         largest_file_path,
         largest_file_size,
         recommended_scheme,
+        recommended_target,
         recommended_fs,
         needs_uefi_ntfs,
-        sha256: None,
+        checksums: None,
     }
 }
 
-pub fn compute_sha256(path: &Path) -> Result<String> {
-    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    let mut reader = BufReader::with_capacity(1024 * 1024, file);
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-
-    let digest = hasher.finalize();
-    Ok(digest.iter().map(|b| format!("{:02x}", b)).collect())
-}
+pub use crate::hash::compute_sha256;
 
 #[cfg(test)]
 mod tests {
@@ -229,37 +375,42 @@ Size = 620000000
 Path = sources/install.wim
 Size = 5400000000
 ";
-        let entries = parse_7z_slt(slt);
-        let report = analyze_entries("Win11_24H2.iso", 6_100_000_000, &entries);
+        let report = analyze_entries("Win11_24H2.iso", 6_100_000_000, &parse_7z_slt(slt));
         assert!(report.is_windows_iso);
-        assert!(report.has_efi_boot);
-        assert!(report.has_bios_boot);
-        assert!(report.has_file_over_4gb);
         assert_eq!(report.recommended_scheme, PartitionScheme::Gpt);
-        assert_eq!(report.recommended_fs, TargetFilesystem::Ntfs);
+        assert_eq!(report.recommended_target, TargetSystem::UefiNonCsm);
+        assert_eq!(report.recommended_fs, FileSystem::Ntfs);
         assert!(report.needs_uefi_ntfs);
     }
 
     #[test]
     fn small_iso_recommends_fat32_without_uefi_ntfs() {
         let entries = vec![
-            ArchiveEntry {
-                path: "efi/boot/bootx64.efi".into(),
-                size: 1_500_000,
-            },
-            ArchiveEntry {
-                path: "sources/boot.wim".into(),
-                size: 500_000_000,
-            },
-            ArchiveEntry {
-                path: "sources/install.esd".into(),
-                size: 3_500_000_000,
-            },
+            ArchiveEntry { path: "efi/boot/bootx64.efi".into(), size: 1_500_000 },
+            ArchiveEntry { path: "sources/boot.wim".into(), size: 500_000_000 },
+            ArchiveEntry { path: "sources/install.esd".into(), size: 3_500_000_000 },
         ];
         let report = analyze_entries("Win11_ESD.iso", 4_100_000_000, &entries);
         assert!(report.is_windows_iso);
-        assert!(!report.has_file_over_4gb);
-        assert_eq!(report.recommended_fs, TargetFilesystem::Fat32);
+        assert!(!report.has_4gb_file);
+        assert_eq!(report.recommended_fs, FileSystem::Fat32);
         assert!(!report.needs_uefi_ntfs);
+        assert_eq!(report.recommended_image_option(), ImageOption::StandardWindowsInstallation);
+    }
+
+    #[test]
+    fn detects_casper_and_panther_media() {
+        let entries = vec![
+            ArchiveEntry { path: "casper/vmlinuz".into(), size: 10 },
+            ArchiveEntry { path: "sources/Panther/unattend.xml".into(), size: 10 },
+            ArchiveEntry { path: "Windows/System32/winutil.exe".into(), size: 10 },
+        ];
+        let report = analyze_entries("live.iso", 100, &entries);
+        assert!(report.uses_casper);
+        assert!(report.has_panther_unattend);
+        assert_eq!(
+            report.recommended_image_option(),
+            ImageOption::Persistence { size_mb: 0 }
+        );
     }
 }

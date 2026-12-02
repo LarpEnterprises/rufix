@@ -1,30 +1,39 @@
-use crate::devices::BlockDevice;
-use crate::iso::{IsoReport, PartitionScheme, TargetFilesystem};
-use crate::profile::RufixProfile;
-use crate::unattend::generate_unattend_xml;
+//! Linux backend: partitioning, formatting, image writing and safety gates.
+
 use anyhow::{Context, Result};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+static MOUNT_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+use crate::devices::{refuse_system_device, BlockDevice};
+use crate::iso::IsoReport;
+use crate::options::{
+    AdvancedDriveProperties, AdvancedFormatOptions, Architecture, BootSelection, ClusterSize,
+    FileSystem, ImageOption, PartitionScheme, RufusJobConfig, TargetSystem, WriteMode,
+    WindowsUserExperience, MIB,
+};
+use crate::wue::{generate_unattend_xml, needs_winpe_pass};
 
 const GPT_BASIC_DATA_GUID: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
 const GPT_LINUX_FS_GUID: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
 const GPT_EFI_SYSTEM_GUID: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
 const FALLBACK_BIN_DIRS: &[&str] = &["/sbin", "/usr/sbin", "/bin", "/usr/bin"];
+const SECTOR_SIZE: u64 = 512;
+const PART_ALIGN_SECTORS: u64 = 2048; // 1 MiB
+const UEFI_NTFS_SECTORS: u64 = 2048; // 1 MiB
+const GPT_BACKUP_SECTORS: u64 = 64;
+const COPY_CHUNK: usize = 4 * 1024 * 1024;
 
-/// Locate an external utility even on distributions where `/sbin` (util-linux,
-/// e2fsprogs, ...) is deliberately absent from a normal user's `PATH`.
-///
-/// Directories from `$PATH` are searched first; the classic system binary
-/// directories are always appended. If nothing is found, the bare name is
-/// returned so `Command` can still produce a useful error message.
+/// Locate an external utility even when `/sbin` is absent from `$PATH`.
 pub fn find_binary(name: &str) -> PathBuf {
     if name.contains(std::path::MAIN_SEPARATOR) {
         return PathBuf::from(name);
     }
-
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(path_var) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&path_var));
@@ -35,7 +44,6 @@ pub fn find_binary(name: &str) -> PathBuf {
             dirs.push(dir);
         }
     }
-
     for dir in dirs {
         let candidate = dir.join(name);
         if is_executable_file(&candidate) {
@@ -58,13 +66,10 @@ fn is_executable_file(path: &Path) -> bool {
     path.is_file()
 }
 
-/// Derive the parent disk device from a partition node, e.g.
-/// `/dev/sdb1 -> /dev/sdb`, `/dev/nvme0n1p1 -> /dev/nvme0n1`.
 fn device_for_partition(part_path: &str) -> Option<String> {
     let path = Path::new(part_path);
     let name = path.file_name()?.to_str()?;
     let bytes = name.as_bytes();
-
     let mut end = bytes.len();
     while end > 0 && bytes[end - 1].is_ascii_digit() {
         end -= 1;
@@ -72,8 +77,6 @@ fn device_for_partition(part_path: &str) -> Option<String> {
     if end == 0 || end == bytes.len() {
         return None;
     }
-
-    // nvme0n1p1 / mmcblk0p1 -> drop the partition separator `p`.
     let mut base_end = end;
     if bytes[base_end - 1] == b'p'
         && base_end >= 2
@@ -86,13 +89,8 @@ fn device_for_partition(part_path: &str) -> Option<String> {
     Some(parent.join(base).to_string_lossy().to_string())
 }
 
-/// Re-read the partition table after `sfdisk` and wait until the kernel has
-/// materialised the partition device node. Disk utilities are best-effort; a
-/// missing `partprobe`/`udevadm` does not fail the write, a missing device
-/// node within `timeout` does.
+/// Re-read the partition table and wait until the kernel materialises the node.
 pub fn wait_for_partition_node(part_path: &str, timeout: Duration) -> Result<()> {
-    // Re-probing is advisory: silence `partprobe`/`udevadm` diagnostics and
-    // rely on the device-node poll below as the authoritative result.
     let probe = |maybe_dev: Option<&str>| {
         let mut cmd = Command::new(find_binary("partprobe"));
         if let Some(dev) = maybe_dev {
@@ -124,67 +122,205 @@ pub fn wait_for_partition_node(part_path: &str, timeout: Duration) -> Result<()>
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Plans
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct WriteStep {
+    pub title: String,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct FormatOnlyOptions {
     pub device: BlockDevice,
     pub scheme: PartitionScheme,
-    pub filesystem: TargetFilesystem,
+    pub filesystem: FileSystem,
+    pub cluster_size: ClusterSize,
     pub label: String,
     pub use_uefi_ntfs: bool,
     pub uefi_ntfs_img: Option<PathBuf>,
+    pub advanced_format: AdvancedFormatOptions,
     pub dry_run: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct WriteOptions {
+    pub iso_path: PathBuf,
+    pub device: BlockDevice,
+    pub scheme: PartitionScheme,
+    pub target: TargetSystem,
+    pub filesystem: FileSystem,
+    pub cluster_size: ClusterSize,
+    pub label: String,
+    pub image_option: ImageOption,
+    pub write_mode: WriteMode,
+    pub use_uefi_ntfs: bool,
+    pub uefi_ntfs_img: Option<PathBuf>,
+    pub wue: Option<WindowsUserExperience>,
+    pub advanced_format: AdvancedFormatOptions,
+    pub advanced_drive: AdvancedDriveProperties,
+    pub drivers_dir: Option<PathBuf>,
+    pub dry_run: bool,
+}
+
+impl WriteOptions {
+    pub fn is_dd(&self) -> bool {
+        self.write_mode == WriteMode::DdImage
+    }
+
+    pub fn persistence_mb(&self) -> u64 {
+        self.image_option.persistence_mb()
+    }
+}
+
+/// Build write options from a reconciled job configuration.
+pub fn write_options_from_config(cfg: &RufusJobConfig, device: BlockDevice) -> WriteOptions {
+    let uefi_ntfs_needed = cfg.uefi_ntfs_img.is_some()
+        || cfg.boot_selection == BootSelection::UefiNtfs
+        || ((cfg.file_system == FileSystem::Ntfs || cfg.file_system == FileSystem::Exfat)
+            && matches!(
+                cfg.target_system,
+                TargetSystem::UefiNonCsm | TargetSystem::BiosOrUefi
+            )
+            && cfg.boot_selection == BootSelection::DiskOrIsoImage);
+    WriteOptions {
+        iso_path: cfg.iso_path.clone().unwrap_or_default(),
+        device,
+        scheme: cfg.partition_scheme,
+        target: cfg.target_system,
+        filesystem: cfg.file_system,
+        cluster_size: cfg.cluster_size,
+        label: cfg.volume_label.clone(),
+        image_option: cfg.image_option,
+        write_mode: cfg.write_mode,
+        use_uefi_ntfs: uefi_ntfs_needed,
+        uefi_ntfs_img: cfg.uefi_ntfs_img.clone(),
+        wue: if cfg.wue.any_active() {
+            Some(cfg.wue.clone())
+        } else {
+            None
+        },
+        advanced_format: cfg.advanced_format,
+        advanced_drive: cfg.advanced_drive,
+        drivers_dir: cfg.drivers_dir.clone(),
+        dry_run: cfg.dry_run,
+    }
+}
+
+pub fn format_options_from_config(cfg: &RufusJobConfig, device: BlockDevice) -> FormatOnlyOptions {
+    FormatOnlyOptions {
+        device,
+        scheme: cfg.partition_scheme,
+        filesystem: cfg.file_system,
+        cluster_size: cfg.cluster_size,
+        label: cfg.volume_label.clone(),
+        use_uefi_ntfs: cfg.uefi_ntfs_img.is_some(),
+        uefi_ntfs_img: cfg.uefi_ntfs_img.clone(),
+        advanced_format: cfg.advanced_format,
+        dry_run: cfg.dry_run,
+    }
+}
+
+fn mounted_devices(device: &BlockDevice) -> Vec<String> {
+    device
+        .partitions
+        .iter()
+        .flat_map(|p| p.mountpoints.iter().cloned())
+        .collect()
+}
+
+fn bad_blocks_step(opts: &AdvancedFormatOptions) -> Option<WriteStep> {
+    if opts.check_bad_blocks {
+        Some(WriteStep {
+            title: "Check bad blocks".into(),
+            detail: format!(
+                "badblocks -w -s -v with {} on the unmounted device",
+                opts.bad_blocks_passes.display_name()
+            ),
+        })
+    } else {
+        None
+    }
 }
 
 /// Human-readable, ordered plan for a format-only operation.
 pub fn build_format_plan(opts: &FormatOnlyOptions) -> Vec<WriteStep> {
     let mut steps = Vec::new();
-
-    let mounted: Vec<String> = opts
-        .device
-        .partitions
-        .iter()
-        .flat_map(|p| p.mountpoints.iter().cloned())
-        .collect();
+    let mounted = mounted_devices(&opts.device);
     if !mounted.is_empty() {
         steps.push(WriteStep {
             title: "Unmount existing partitions".into(),
             detail: format!("umount {}", mounted.join(", ")),
         });
     }
+    if let Some(step) = bad_blocks_step(&opts.advanced_format) {
+        steps.push(step);
+    }
 
-    steps.push(WriteStep {
-        title: "Wipe stale signatures and clear MBR/GPT".into(),
-        detail: format!(
-            "wipefs -a {} then zero first/last 2 MiB of {}",
-            opts.device.path, opts.device.path
-        ),
-    });
+    if opts.scheme == PartitionScheme::SuperFloppyDisk {
+        steps.push(WriteStep {
+            title: "Format super floppy (no partition table)".into(),
+            detail: format!(
+                "Write {} directly to {} (no MBR/GPT header creation)",
+                opts.filesystem.display_name(opts.device.size_bytes),
+                opts.device.path
+            ),
+        });
+    } else {
+        steps.push(WriteStep {
+            title: "Wipe stale signatures and clear MBR/GPT".into(),
+            detail: format!(
+                "wipefs -a {} then zero first/last 2 MiB of {}",
+                opts.device.path, opts.device.path
+            ),
+        });
+        steps.push(WriteStep {
+            title: "Create partition table".into(),
+            detail: format!(
+                "{} on {}: one {} data partition{}",
+                opts.scheme.display_name(),
+                opts.device.path,
+                opts.filesystem.display_name(opts.device.size_bytes),
+                if opts.use_uefi_ntfs {
+                    " plus a 1 MiB EFI System Partition for UEFI:NTFS"
+                } else {
+                    ""
+                }
+            ),
+        });
+    }
 
-    steps.push(WriteStep {
-        title: "Create partition table".into(),
-        detail: format!(
-            "{:?} on {}: one {:?} data partition{}",
-            opts.scheme,
-            opts.device.path,
-            opts.filesystem,
-            if opts.use_uefi_ntfs {
-                " plus a 1 MiB EFI System Partition for UEFI:NTFS"
-            } else {
-                ""
-            }
-        ),
-    });
+    if !opts.advanced_format.quick_format {
+        steps.push(WriteStep {
+            title: "Zero-fill target (non-quick format)".into(),
+            detail: "Write zeros to the start of the target before mkfs".into(),
+        });
+    }
 
+    let target = if opts.scheme == PartitionScheme::SuperFloppyDisk {
+        opts.device.path.clone()
+    } else {
+        partition_path(&opts.device.path, 1)
+    };
     steps.push(WriteStep {
         title: "Format main partition".into(),
         detail: format!(
-            "Format {} as {:?} with label '{}'",
-            partition_path(&opts.device.path, 1),
-            opts.filesystem,
+            "Format {} as {} ({}) with label '{}'",
+            target,
+            opts.filesystem.display_name(opts.device.size_bytes),
+            opts.cluster_size.display_name(),
             sanitize_volume_label(&opts.label, opts.filesystem)
         ),
     });
 
+    if opts.advanced_format.create_extended_label_and_icon {
+        steps.push(WriteStep {
+            title: "Write extended label".into(),
+            detail: format!("autorun.inf with label={}", opts.label),
+        });
+    }
     if opts.use_uefi_ntfs {
         let img = opts
             .uefi_ntfs_img
@@ -196,104 +332,25 @@ pub fn build_format_plan(opts: &FormatOnlyOptions) -> Vec<WriteStep> {
             detail: format!("Write {} to {}", img, partition_path(&opts.device.path, 2)),
         });
     }
-
     steps.push(WriteStep {
         title: "Sync and finish".into(),
         detail: "Flush caches (`sync`)".into(),
     });
-
     steps
-}
-
-/// Format a drive without writing an ISO. Refuses system disks, supports a
-/// non-destructive `--dry-run`, and mirrors the write path's safety checks.
-pub fn format_drive_only(opts: &FormatOnlyOptions) -> Result<()> {
-    if opts.device.has_system_mount {
-        anyhow::bail!(
-            "REFUSED: {} contains a mounted system filesystem (/, /boot, /home, etc.)",
-            opts.device.path
-        );
-    }
-
-    let plan = build_format_plan(opts);
-    if opts.dry_run {
-        println!("[DRY RUN] Planned format operations (no disk writes performed):");
-        for (i, step) in plan.iter().enumerate() {
-            println!("  {}. {} — {}", i + 1, step.title, step.detail);
-        }
-        return Ok(());
-    }
-
-    ensure_root()?;
-    unmount_child_partitions(&opts.device)?;
-
-    prepare_disk(
-        &opts.device.path,
-        opts.device.size_bytes,
-        opts.scheme,
-        opts.filesystem,
-        opts.use_uefi_ntfs,
-    )?;
-
-    let part1 = partition_path(&opts.device.path, 1);
-    wait_for_partition_node(&part1, Duration::from_secs(10))?;
-    let label = sanitize_volume_label(&opts.label, opts.filesystem);
-    format_partition(&part1, opts.filesystem, &label)?;
-
-    if opts.use_uefi_ntfs {
-        let uefi_img = opts.uefi_ntfs_img.as_ref().context(
-            "UEFI:NTFS partition enabled, but no --uefi-ntfs-img path was supplied",
-        )?;
-        let part2 = partition_path(&opts.device.path, 2);
-        wait_for_partition_node(&part2, Duration::from_secs(10))?;
-        write_dd_image(uefi_img, &part2)?;
-    }
-
-    run_checked("sync", &[])?;
-    Ok(())
-}
-
-#[derive(Debug, Clone)]
-pub struct WriteOptions {
-    pub iso_path: PathBuf,
-    pub device: BlockDevice,
-    pub scheme: PartitionScheme,
-    pub filesystem: TargetFilesystem,
-    pub label: String,
-    pub use_uefi_ntfs: bool,
-    pub uefi_ntfs_img: Option<PathBuf>,
-    pub dd_mode: bool,
-    pub profile: Option<RufixProfile>,
-    pub drivers_dir: Option<PathBuf>,
-    pub dry_run: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct WriteStep {
-    pub title: String,
-    pub detail: String,
 }
 
 /// Build the ordered Rufus-style write plan for review and execution.
 pub fn build_write_plan(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> Vec<WriteStep> {
     let mut steps = Vec::new();
-
-    if !opts.device.partitions.is_empty() {
-        let mounted: Vec<String> = opts
-            .device
-            .partitions
-            .iter()
-            .flat_map(|p| p.mountpoints.iter().cloned())
-            .collect();
-        if !mounted.is_empty() {
-            steps.push(WriteStep {
-                title: "Unmount existing partitions".into(),
-                detail: format!("umount {}", mounted.join(", ")),
-            });
-        }
+    let mounted = mounted_devices(&opts.device);
+    if !mounted.is_empty() {
+        steps.push(WriteStep {
+            title: "Unmount existing partitions".into(),
+            detail: format!("umount {}", mounted.join(", ")),
+        });
     }
 
-    if opts.dd_mode {
+    if opts.is_dd() {
         steps.push(WriteStep {
             title: "Stream raw image (DD mode)".into(),
             detail: format!(
@@ -305,46 +362,89 @@ pub fn build_write_plan(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> 
         return steps;
     }
 
-    steps.push(WriteStep {
-        title: "Clear MBR and primary/backup GPT headers".into(),
-        detail: format!("Zero first 2 MiB and last 2 MiB of {}", opts.device.path),
-    });
+    if let Some(step) = bad_blocks_step(&opts.advanced_format) {
+        steps.push(step);
+    }
 
-    let layout_desc = match (opts.scheme, opts.use_uefi_ntfs) {
-        (PartitionScheme::Gpt, true) => format!(
-            "GPT on {}: Partition 1 = {:?} (main data), Partition 2 = 1 MiB FAT (UEFI:NTFS at disk end)",
-            opts.device.path, opts.filesystem
-        ),
-        (PartitionScheme::Gpt, false) => format!(
-            "GPT on {}: Partition 1 = {:?} (1 MiB aligned)",
-            opts.device.path, opts.filesystem
-        ),
-        (PartitionScheme::Mbr, true) => format!(
-            "MBR on {}: Partition 1 = {:?} (bootable), Partition 2 = 1 MiB FAT (UEFI:NTFS at disk end)",
-            opts.device.path, opts.filesystem
-        ),
-        (PartitionScheme::Mbr, false) => format!(
-            "MBR on {}: Partition 1 = {:?} (bootable)",
-            opts.device.path, opts.filesystem
-        ),
+    if opts.scheme == PartitionScheme::SuperFloppyDisk {
+        steps.push(WriteStep {
+            title: "Format super floppy (no partition table)".into(),
+            detail: format!(
+                "Write {} directly to {}",
+                opts.filesystem.display_name(opts.device.size_bytes),
+                opts.device.path
+            ),
+        });
+    } else {
+        steps.push(WriteStep {
+            title: "Clear MBR and primary/backup GPT headers".into(),
+            detail: format!("Zero first 2 MiB and last 2 MiB of {}", opts.device.path),
+        });
+        let layout = match (opts.scheme, opts.use_uefi_ntfs, opts.persistence_mb()) {
+            (PartitionScheme::Gpt, true, p) => format!(
+                "GPT on {}: Partition 1 = {} (main data), Partition 2 = 1 MiB FAT (UEFI:NTFS){}, {}",
+                opts.device.path,
+                opts.filesystem.display_name(opts.device.size_bytes),
+                if p > 0 { ", Partition 3 = ext4 persistence" } else { "" },
+                if p > 0 { format!("{p} MiB") } else { "no persistence".into() }
+            ),
+            (PartitionScheme::Gpt, false, p) => format!(
+                "GPT on {}: Partition 1 = {} (1 MiB aligned){}",
+                opts.device.path,
+                opts.filesystem.display_name(opts.device.size_bytes),
+                if p > 0 {
+                    format!(", Partition 2 = ext4 persistence ({p} MiB)")
+                } else {
+                    String::new()
+                }
+            ),
+            (PartitionScheme::Mbr, true, p) => format!(
+                "MBR on {}: Partition 1 = {} (bootable), Partition 2 = 1 MiB FAT (UEFI:NTFS){}",
+                opts.device.path,
+                opts.filesystem.display_name(opts.device.size_bytes),
+                if p > 0 { ", Partition 3 = ext4 persistence" } else { "" }
+            ),
+            (PartitionScheme::Mbr, false, p) => format!(
+                "MBR on {}: Partition 1 = {} (bootable){}",
+                opts.device.path,
+                opts.filesystem.display_name(opts.device.size_bytes),
+                if p > 0 {
+                    format!(", Partition 2 = ext4 persistence ({p} MiB)")
+                } else {
+                    String::new()
+                }
+            ),
+            (PartitionScheme::SuperFloppyDisk, _, _) => String::new(),
+        };
+        steps.push(WriteStep {
+            title: "Create partition table".into(),
+            detail: layout,
+        });
+    }
+
+    if !opts.advanced_format.quick_format {
+        steps.push(WriteStep {
+            title: "Zero-fill target (non-quick format)".into(),
+            detail: "Write zeros to the start of the target before mkfs".into(),
+        });
+    }
+
+    let part1 = if opts.scheme == PartitionScheme::SuperFloppyDisk {
+        opts.device.path.clone()
+    } else {
+        partition_path(&opts.device.path, 1)
     };
-    steps.push(WriteStep {
-        title: "Create partition table".into(),
-        detail: layout_desc,
-    });
-
-    let part1 = partition_path(&opts.device.path, 1);
-    let label = sanitize_volume_label(&opts.label, opts.filesystem);
     steps.push(WriteStep {
         title: "Format main partition".into(),
         detail: format!(
-            "Format {} as {:?} with label '{}'",
-            part1, opts.filesystem, label
+            "Format {} as {} ({}) with label '{}'",
+            part1,
+            opts.filesystem.display_name(opts.device.size_bytes),
+            opts.cluster_size.display_name(),
+            sanitize_volume_label(&opts.label, opts.filesystem)
         ),
     });
-
     if opts.use_uefi_ntfs {
-        let part2 = partition_path(&opts.device.path, 2);
         let img = opts
             .uefi_ntfs_img
             .as_ref()
@@ -352,7 +452,21 @@ pub fn build_write_plan(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> 
             .unwrap_or_else(|| "<provide --uefi-ntfs-img path>".into());
         steps.push(WriteStep {
             title: "Write UEFI:NTFS boot partition".into(),
-            detail: format!("Write {} to {}", img, part2),
+            detail: format!("Write {} to {}", img, partition_path(&opts.device.path, 2)),
+        });
+    }
+    if opts.persistence_mb() > 0 {
+        let part = partition_path(
+            &opts.device.path,
+            persistence_part_number(opts.use_uefi_ntfs),
+        );
+        steps.push(WriteStep {
+            title: "Create persistence partition".into(),
+            detail: format!(
+                "Format {} as ext4, label {}, write persistence.conf with '/ union'",
+                part,
+                persistence_label(iso_report)
+            ),
         });
     }
 
@@ -363,151 +477,57 @@ pub fn build_write_plan(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> 
             part1,
             opts.iso_path.display(),
             iso_report
-                .filter(|r| r.has_file_over_4gb && opts.filesystem == TargetFilesystem::Fat32)
+                .filter(|r| r.has_4gb_file && opts.filesystem == FileSystem::Fat32)
                 .map(|_| " (WARNING: >4 GiB file detected; FAT32 requires WIM splitting!)")
                 .unwrap_or("")
         ),
     });
 
-    if let Some(profile) = &opts.profile {
+    if let Some(wue) = &opts.wue {
         steps.push(WriteStep {
             title: "Write unattended answer file".into(),
             detail: format!(
-                "Generate {} from profile '{}' into USB root",
-                profile.xml_filename(),
-                profile.name
+                "{} (Windows User Experience)",
+                unattend_xml_relpath(wue)
             ),
         });
     }
-
+    if opts.advanced_format.create_extended_label_and_icon {
+        steps.push(WriteStep {
+            title: "Write extended label".into(),
+            detail: format!("autorun.inf with label={}", opts.label),
+        });
+    }
     if let Some(drivers) = &opts.drivers_dir {
         steps.push(WriteStep {
             title: "Copy extra Windows drivers".into(),
             detail: format!("Copy {} -> <USB>/$WinPEDriver$", drivers.display()),
         });
     }
-
     steps.push(WriteStep {
         title: "Sync and unmount".into(),
         detail: format!("Flush caches (`sync`) and cleanly unmount {}", part1),
     });
-
     steps
 }
 
-/// Execute the write plan on Linux. Refuses to touch system disks and requires root unless `--dry-run`.
-pub fn execute_write(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> Result<()> {
-    if opts.device.has_system_mount {
-        anyhow::bail!(
-            "REFUSED: {} contains a mounted system filesystem (/, /boot, /home, etc.)",
-            opts.device.path
-        );
-    }
+// ---------------------------------------------------------------------------
+// Volume labels / partition scripts / mkfs arguments (pure helpers)
+// ---------------------------------------------------------------------------
 
-    let plan = build_write_plan(opts, iso_report);
-    if opts.dry_run {
-        println!("[DRY RUN] Planned operations (no disk writes performed):");
-        for (i, step) in plan.iter().enumerate() {
-            println!("  {}. {} — {}", i + 1, step.title, step.detail);
-        }
-        return Ok(());
-    }
-
-    ensure_root()?;
-
-    unmount_child_partitions(&opts.device)?;
-
-    if opts.dd_mode {
-        return write_dd_image(&opts.iso_path, &opts.device.path);
-    }
-
-    // Clear stale signatures (hybrid ISO/GPT leftovers) and MBR+GPT headers.
-    prepare_disk(
-        &opts.device.path,
-        opts.device.size_bytes,
-        opts.scheme,
-        opts.filesystem,
-        opts.use_uefi_ntfs,
-    )?;
-
-    let part1 = partition_path(&opts.device.path, 1);
-    wait_for_partition_node(&part1, Duration::from_secs(10))?;
-    let label = sanitize_volume_label(&opts.label, opts.filesystem);
-
-    // 4. Format main partition
-    format_partition(&part1, opts.filesystem, &label)?;
-
-    // 5. Write UEFI:NTFS partition if enabled
-    if opts.use_uefi_ntfs {
-        let uefi_img = opts.uefi_ntfs_img.as_ref().context(
-            "UEFI:NTFS partition enabled, but no --uefi-ntfs-img path was supplied",
-        )?;
-        let part2 = partition_path(&opts.device.path, 2);
-        wait_for_partition_node(&part2, Duration::from_secs(10))?;
-        write_dd_image(uefi_img, &part2)?;
-    }
-
-    // 6. Mount main partition to temporary mountpoint and extract ISO
-    let mount_dir = std::env::temp_dir().join(format!("rufix-mnt-{}", std::process::id()));
-    std::fs::create_dir_all(&mount_dir)?;
-    let mount_result = mount_partition(&part1, &mount_dir, opts.filesystem);
-
-    let extract_res = match mount_result {
-        Ok(()) => (|| -> Result<()> {
-            let out_arg = format!("-o{}", mount_dir.display());
-            run_checked(
-                "7z",
-                &["x", "-y", &out_arg, &opts.iso_path.to_string_lossy()],
-            )?;
-
-            // 7. Write autounattend.xml (or notautounattend.xml)
-            if let Some(profile) = &opts.profile {
-                let xml = generate_unattend_xml(profile);
-                let xml_path = mount_dir.join(profile.xml_filename());
-                std::fs::write(&xml_path, xml)
-                    .with_context(|| format!("failed to write {}", xml_path.display()))?;
-            }
-
-            // 8. Optional extra drivers into $WinPEDriver$
-            if let Some(drivers_src) = &opts.drivers_dir {
-                let dst = mount_dir.join("$WinPEDriver$");
-                std::fs::create_dir_all(&dst)?;
-                run_checked(
-                    "cp",
-                    &[
-                        "-r",
-                        &format!("{}/.", drivers_src.display()),
-                        &dst.to_string_lossy(),
-                    ],
-                )?;
-            }
-
-            run_checked("sync", &[])?;
-            Ok(())
-        })(),
-        Err(e) => Err(e),
-    };
-
-    let _ = Command::new(find_binary("umount")).arg(&mount_dir).status();
-    let _ = std::fs::remove_dir(&mount_dir);
-
-    extract_res
-}
-
-/// Mount a target partition; on NTFS, fall back to `ntfs-3g` when the
-/// in-kernel driver is unavailable (common with out-of-tree ntfs3 modules).
-fn mount_partition(part_path: &str, mount_dir: &Path, fs: TargetFilesystem) -> Result<()> {
-    let mountpoint = mount_dir.to_string_lossy().to_string();
-    match run_checked("mount", &[part_path, &mountpoint]) {
-        Ok(()) => Ok(()),
-        Err(mount_err) if fs == TargetFilesystem::Ntfs => {
-            run_checked("ntfs-3g", &[part_path, &mountpoint]).with_context(|| {
-                format!(
-                    "`mount` failed ({mount_err}); ntfs-3g fallback also failed"
-                )
-            })
-        }
-        Err(e) => Err(e),
+pub fn sanitize_volume_label(label: &str, fs: FileSystem) -> String {
+    let cleaned: String = label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == ' ')
+        .take(fs.max_label_len())
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "RUFIX".to_string()
+    } else if fs.is_fat() {
+        cleaned.to_ascii_uppercase()
+    } else {
+        cleaned.to_string()
     }
 }
 
@@ -524,35 +544,213 @@ pub fn partition_path(disk_path: &str, part_num: u8) -> String {
     }
 }
 
-pub fn sanitize_volume_label(label: &str, fs: TargetFilesystem) -> String {
-    let max_len = match fs {
-        TargetFilesystem::Fat32 | TargetFilesystem::Exfat => 11,
-        TargetFilesystem::Ext4 => 16,
-        TargetFilesystem::Ntfs => 32,
-    };
-    let cleaned: String = label
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == ' ')
-        .take(max_len)
-        .collect();
-    if cleaned.trim().is_empty() {
-        "RUFIX".to_string()
-    } else if fs == TargetFilesystem::Fat32 {
-        cleaned.trim().to_ascii_uppercase()
-    } else {
-        cleaned.trim().to_string()
+fn mbr_type(fs: FileSystem) -> &'static str {
+    match fs {
+        FileSystem::Fat16 => "6",
+        FileSystem::Fat32 => "c",
+        FileSystem::Ntfs | FileSystem::Exfat | FileSystem::Udf => "7",
+        FileSystem::Ext2 | FileSystem::Ext3 | FileSystem::Ext4 => "83",
     }
 }
+
+fn gpt_type(fs: FileSystem) -> &'static str {
+    if fs.is_ext() {
+        GPT_LINUX_FS_GUID
+    } else {
+        GPT_BASIC_DATA_GUID
+    }
+}
+
+/// `sfdisk` script for the common case (no persistence partition).
+pub fn build_sfdisk_script(
+    disk_size: u64,
+    scheme: PartitionScheme,
+    fs: FileSystem,
+    use_uefi_ntfs: bool,
+) -> String {
+    build_sfdisk_script_for_job(disk_size, scheme, fs, use_uefi_ntfs, 0)
+}
+
+/// Full script, including a trailing ext4 persistence partition when requested.
+pub fn build_sfdisk_script_for_job(
+    disk_size: u64,
+    scheme: PartitionScheme,
+    fs: FileSystem,
+    use_uefi_ntfs: bool,
+    persistence_mb: u64,
+) -> String {
+    if scheme == PartitionScheme::SuperFloppyDisk {
+        return String::new(); // raw filesystem on the whole device
+    }
+
+    let total = disk_size / SECTOR_SIZE;
+    let start = PART_ALIGN_SECTORS;
+    let uefi_sectors = if use_uefi_ntfs { UEFI_NTFS_SECTORS } else { 0 };
+    let reserved = if scheme == PartitionScheme::Gpt {
+        GPT_BACKUP_SECTORS
+    } else {
+        0
+    };
+    let persistence_sectors = (persistence_mb * MIB) / SECTOR_SIZE;
+
+    // Leave at least 1 MiB for the main partition after all reserved areas.
+    let fits = total
+        > start
+            + uefi_sectors
+            + reserved
+            + persistence_sectors
+            + PART_ALIGN_SECTORS;
+    let (extra_uefi, extra_persistence) = if fits {
+        (uefi_sectors, persistence_sectors)
+    } else {
+        (0, 0)
+    };
+    let main_size = total.saturating_sub(start + extra_uefi + extra_persistence + reserved);
+
+    match scheme {
+        PartitionScheme::Gpt => {
+            let mut s = String::from("label: gpt\nunit: sectors\n");
+            s.push_str(&format!(
+                "start={start}, size={main_size}, type={}, name=\"Main Data Partition\"\n",
+                gpt_type(fs)
+            ));
+            let mut next = start + main_size;
+            if extra_uefi > 0 {
+                s.push_str(&format!(
+                    "start={next}, size={extra_uefi}, type={GPT_EFI_SYSTEM_GUID}, name=\"UEFI:NTFS\"\n"
+                ));
+                next += extra_uefi;
+            }
+            if extra_persistence > 0 {
+                s.push_str(&format!(
+                    "start={next}, size={extra_persistence}, type={GPT_LINUX_FS_GUID}, name=\"Persistence\"\n"
+                ));
+            }
+            s
+        }
+        PartitionScheme::Mbr => {
+            let mut s = String::from("label: dos\nunit: sectors\n");
+            s.push_str(&format!(
+                "start={start}, size={main_size}, type={}, bootable\n",
+                mbr_type(fs)
+            ));
+            let mut next = start + main_size;
+            if extra_uefi > 0 {
+                s.push_str(&format!(
+                    "start={next}, size={extra_uefi}, type=ef\n"
+                ));
+                next += extra_uefi;
+            }
+            if extra_persistence > 0 {
+                s.push_str(&format!("start={next}, size={extra_persistence}, type=83\n"));
+            }
+            s
+        }
+        PartitionScheme::SuperFloppyDisk => String::new(),
+    }
+}
+
+/// `(program, args)` for `mkfs.*`; the target path is appended by the caller.
+pub fn format_command_args(
+    fs: FileSystem,
+    label: &str,
+    cluster: ClusterSize,
+    sector_size: u32,
+    quick_format: bool,
+) -> (String, Vec<String>) {
+    match fs {
+        FileSystem::Fat16 | FileSystem::Fat32 => {
+            let mut args = vec![
+                "-F".to_string(),
+                if fs == FileSystem::Fat16 { "16" } else { "32" }.to_string(),
+            ];
+            if let Some(bytes) = cluster.bytes() {
+                let sectors = (bytes / sector_size.max(512)).clamp(1, 128);
+                args.push("-s".to_string());
+                args.push(sectors.to_string());
+            }
+            args.push("-n".to_string());
+            args.push(label.to_string());
+            ("mkfs.fat".to_string(), args)
+        }
+        FileSystem::Ntfs => {
+            let mut args = Vec::new();
+            if quick_format {
+                args.push("-Q".to_string());
+            }
+            args.push("-F".to_string());
+            if let Some(bytes) = cluster.bytes() {
+                args.push("-c".to_string());
+                args.push(bytes.to_string());
+            }
+            args.push("-L".to_string());
+            args.push(label.to_string());
+            ("mkfs.ntfs".to_string(), args)
+        }
+        FileSystem::Exfat => {
+            let mut args = Vec::new();
+            if let Some(bytes) = cluster.bytes() {
+                args.push("-c".to_string());
+                args.push(bytes.to_string());
+            }
+            args.push("-L".to_string());
+            args.push(label.to_string());
+            ("mkfs.exfat".to_string(), args)
+        }
+        FileSystem::Ext2 | FileSystem::Ext3 | FileSystem::Ext4 => {
+            let program = format!("mkfs.{}", fs.display_name(0));
+            let mut args = vec!["-F".to_string()];
+            if let Some(bytes) = cluster.bytes() {
+                args.push("-b".to_string());
+                args.push(bytes.to_string());
+            }
+            args.push("-L".to_string());
+            args.push(label.to_string());
+            (program, args)
+        }
+        FileSystem::Udf => ("mkudffs".to_string(), vec!["--label".into(), label.to_string()]),
+    }
+}
+
+/// Where Rufus places the generated answer file for a given WUE selection.
+pub fn unattend_xml_relpath(wue: &WindowsUserExperience) -> &'static str {
+    if needs_winpe_pass(wue) {
+        "autounattend.xml"
+    } else {
+        "sources/$OEM$/$$/Panther/unattend.xml"
+    }
+}
+
+pub fn persistence_label(iso: Option<&IsoReport>) -> &'static str {
+    if let Some(r) = iso {
+        if r.uses_casper {
+            return "casper-rw";
+        }
+        let hint = format!("{} {}", r.path, r.volume_label.clone().unwrap_or_default())
+            .to_ascii_lowercase();
+        if hint.contains("ubuntu") {
+            return "casper-rw";
+        }
+    }
+    "persistence"
+}
+
+pub fn persistence_part_number(use_uefi_ntfs: bool) -> u8 {
+    if use_uefi_ntfs { 3 } else { 2 }
+}
+
+// ---------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------
 
 fn ensure_root() -> Result<()> {
     let uid = Command::new(find_binary("id"))
         .arg("-u")
         .output()
         .context("failed to check current UID")?;
-    let uid_str = String::from_utf8_lossy(&uid.stdout);
-    if uid_str.trim() != "0" {
+    if String::from_utf8_lossy(&uid.stdout).trim() != "0" {
         anyhow::bail!(
-            "writing to block devices requires root privileges. Re-run with `sudo` or `pkexec` (or pass `--dry-run` to preview)."
+            "writing to block devices requires root privileges. Re-run with `sudo` or `pkexec` (or pass `--dry-run`)."
         );
     }
     Ok(())
@@ -567,10 +765,7 @@ fn unmount_child_partitions(device: &BlockDevice) -> Result<()> {
     Ok(())
 }
 
-/// Remove stale filesystem signatures (iso9660/hybrid ISO, old GPT, RAID,
-/// swap, ...) before rewriting headers. Best-effort by design: some tiny
-/// media have no signatures at all, which `wipefs` reports as a no-op.
-fn wipe_existing_signatures(device_path: &str) {
+pub fn wipefs(device_path: &str) {
     match Command::new(find_binary("wipefs"))
         .args(["-a", device_path])
         .status()
@@ -584,28 +779,14 @@ fn wipe_existing_signatures(device_path: &str) {
     }
 }
 
-fn prepare_disk(
-    device_path: &str,
-    disk_size: u64,
-    scheme: PartitionScheme,
-    fs: TargetFilesystem,
-    use_uefi_ntfs: bool,
-) -> Result<()> {
-    wipe_existing_signatures(device_path);
-    clear_mbr_and_gpt(device_path, disk_size)?;
-    partition_disk(device_path, disk_size, scheme, fs, use_uefi_ntfs)
-}
-
-fn clear_mbr_and_gpt(device_path: &str, disk_size: u64) -> Result<()> {
+pub fn clear_mbr_and_gpt(device_path: &str, disk_size: u64) -> Result<()> {
     let mut f = OpenOptions::new()
         .write(true)
         .open(device_path)
         .with_context(|| format!("failed to open {} for clearing headers", device_path))?;
-
     let zeros = vec![0u8; 2 * 1024 * 1024];
     f.seek(SeekFrom::Start(0))?;
     f.write_all(&zeros)?;
-
     if disk_size > 4 * 1024 * 1024 {
         f.seek(SeekFrom::Start(disk_size - 2 * 1024 * 1024))?;
         f.write_all(&zeros)?;
@@ -618,10 +799,31 @@ fn partition_disk(
     device_path: &str,
     disk_size: u64,
     scheme: PartitionScheme,
-    fs: TargetFilesystem,
+    fs: FileSystem,
     use_uefi_ntfs: bool,
+    persistence_mb: u64,
 ) -> Result<()> {
-    let script = build_sfdisk_script(disk_size, scheme, fs, use_uefi_ntfs);
+    if use_uefi_ntfs || persistence_mb > 0 {
+        let total = disk_size / SECTOR_SIZE;
+        let reserved = if scheme == PartitionScheme::Gpt {
+            GPT_BACKUP_SECTORS
+        } else {
+            0
+        };
+        let uefi_sectors = if use_uefi_ntfs { UEFI_NTFS_SECTORS } else { 0 };
+        let persistence_sectors = (persistence_mb * MIB) / SECTOR_SIZE;
+        let needed = PART_ALIGN_SECTORS * 2 + uefi_sectors + persistence_sectors + reserved;
+        if total <= needed {
+            anyhow::bail!(
+                "device {} ({} bytes) is too small for the requested partitions (UEFI:NTFS={}, persistence={} MiB)",
+                device_path,
+                disk_size,
+                use_uefi_ntfs,
+                persistence_mb
+            );
+        }
+    }
+    let script = build_sfdisk_script_for_job(disk_size, scheme, fs, use_uefi_ntfs, persistence_mb);
     let mut child = Command::new(find_binary("sfdisk"))
         .args(["--wipe", "always", device_path])
         .stdin(Stdio::piped())
@@ -629,7 +831,6 @@ fn partition_disk(
         .stderr(Stdio::piped())
         .spawn()
         .context("failed to spawn `sfdisk`")?;
-
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(script.as_bytes())?;
     }
@@ -644,79 +845,340 @@ fn partition_disk(
     Ok(())
 }
 
-pub fn build_sfdisk_script(
-    disk_size: u64,
-    scheme: PartitionScheme,
-    fs: TargetFilesystem,
-    use_uefi_ntfs: bool,
-) -> String {
-    let sector_size = 512u64;
-    let total_sectors = disk_size / sector_size;
-    let start_sector = 2048u64; // 1 MiB alignment
-    let uefi_ntfs_sectors = 2048u64; // 1 MiB for uefi-ntfs.img
-    let gpt_backup_sectors = 64u64;
+fn resolve_udf_tool() -> Result<&'static str> {
+    for candidate in ["mkudffs", "mkfs.udf"] {
+        let path = find_binary(candidate);
+        if is_executable_file(&path) {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!("UDF formatting requires `mkudffs` or `mkfs.udf` (udftools); install it and retry")
+}
 
-    let main_guid = if fs == TargetFilesystem::Ext4 {
-        GPT_LINUX_FS_GUID
+fn format_partition(
+    target: &str,
+    fs: FileSystem,
+    label: &str,
+    cluster: ClusterSize,
+    sector_size: u32,
+    quick_format: bool,
+) -> Result<()> {
+    let (mut program, args) = format_command_args(fs, label, cluster, sector_size, quick_format);
+    if fs == FileSystem::Udf {
+        program = resolve_udf_tool()?.to_string();
+    }
+    let mut owned: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    owned.push(target);
+    run_checked(&program, &owned)
+}
+
+fn zero_fill_start(target: &str) -> Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .open(target)
+        .with_context(|| format!("failed to open {target} for zero-fill"))?;
+    let zeros = vec![0u8; 1024 * 1024];
+    f.write_all(&zeros)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+fn mount_partition(part_path: &str, mount_dir: &Path, fs: FileSystem) -> Result<()> {
+    let mountpoint = mount_dir.to_string_lossy().to_string();
+    match run_checked("mount", &[part_path, &mountpoint]) {
+        Ok(()) => Ok(()),
+        Err(mount_err) if fs == FileSystem::Ntfs => {
+            run_checked("ntfs-3g", &[part_path, &mountpoint]).with_context(|| {
+                format!("`mount` failed ({mount_err}); ntfs-3g fallback also failed")
+            })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn write_autorun(mount_dir: &Path, raw_label: &str, _fs: FileSystem) -> Result<()> {
+    let path = mount_dir.join("autorun.inf");
+    let content = format!("[autorun]\r\nlabel={raw_label}\r\n");
+    std::fs::write(&path, content)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(())
+}
+
+fn write_unattend(mount_dir: &Path, wue: &WindowsUserExperience, arch: Architecture) -> Result<()> {
+    let Some(xml) = generate_unattend_xml(wue, arch)? else {
+        return Ok(());
+    };
+    let rel = unattend_xml_relpath(wue);
+    let path = mount_dir.join(rel);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    std::fs::write(&path, xml)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(())
+}
+
+fn mount_with_cleanup<F>(part: &str, fs: FileSystem, action: F) -> Result<()>
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
+    let seq = MOUNT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mount_dir = std::env::temp_dir().join(format!("rufix-mnt-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&mount_dir)?;
+    let mounted = mount_partition(part, &mount_dir, fs);
+    let result = match mounted {
+        Ok(()) => action(&mount_dir),
+        Err(e) => Err(e),
+    };
+    let _ = Command::new(find_binary("umount")).arg(&mount_dir).status();
+    let _ = std::fs::remove_dir(&mount_dir);
+    result
+}
+
+fn format_target(
+    target: &str,
+    opts: &AdvancedFormatOptions,
+    fs: FileSystem,
+    label: &str,
+    cluster: ClusterSize,
+    sector_size: u32,
+) -> Result<()> {
+    if !opts.quick_format {
+        zero_fill_start(target)?;
+    }
+    format_partition(target, fs, &sanitize_volume_label(label, fs), cluster, sector_size, opts.quick_format)
+}
+
+/// Format a drive without writing an ISO. Refuses system disks; `--dry-run` is
+/// non-destructive.
+pub fn format_drive_only(opts: &FormatOnlyOptions) -> Result<()> {
+    if opts.device.has_system_mount {
+        anyhow::bail!(
+            "REFUSED: {} contains a mounted system filesystem (/, /boot, /home, etc.)",
+            opts.device.path
+        );
+    }
+    refuse_system_device(&opts.device.path)?;
+
+    let plan = build_format_plan(opts);
+    if opts.dry_run {
+        println!("[DRY RUN] Planned format operations (no disk writes performed):");
+        for (i, step) in plan.iter().enumerate() {
+            println!("  {}. {} — {}", i + 1, step.title, step.detail);
+        }
+        return Ok(());
+    }
+
+    ensure_root()?;
+    unmount_child_partitions(&opts.device)?;
+
+    if opts.advanced_format.check_bad_blocks {
+        let report = crate::badblocks::run_bad_blocks_check(
+            &opts.device.path,
+            opts.device.size_bytes,
+            opts.advanced_format.bad_blocks_passes,
+        )?;
+        if !report.is_clean() {
+            anyhow::bail!(
+                "bad blocks found on {}: {} bad, {} read, {} write, {} corruption errors",
+                opts.device.path,
+                report.bad_blocks,
+                report.read_errors,
+                report.write_errors,
+                report.corruption_errors
+            );
+        }
+    }
+
+    let target = if opts.scheme == PartitionScheme::SuperFloppyDisk {
+        opts.device.path.clone()
     } else {
-        GPT_BASIC_DATA_GUID
+        wipefs(&opts.device.path);
+        clear_mbr_and_gpt(&opts.device.path, opts.device.size_bytes)?;
+        partition_disk(
+            &opts.device.path,
+            opts.device.size_bytes,
+            opts.scheme,
+            opts.filesystem,
+            opts.use_uefi_ntfs,
+            0,
+        )?;
+        let part1 = partition_path(&opts.device.path, 1);
+        wait_for_partition_node(&part1, Duration::from_secs(10))?;
+        part1
     };
 
-    match scheme {
-        PartitionScheme::Gpt => {
-            let mut s = String::from("label: gpt\nunit: sectors\n");
-            if use_uefi_ntfs && total_sectors > start_sector + uefi_ntfs_sectors + gpt_backup_sectors {
-                let main_size = total_sectors - start_sector - uefi_ntfs_sectors - gpt_backup_sectors;
-                let uefi_start = start_sector + main_size;
-                s.push_str(&format!(
-                    "start={start_sector}, size={main_size}, type={main_guid}, name=\"Main Data Partition\"\n"
-                ));
-                s.push_str(&format!(
-                    "start={uefi_start}, size={uefi_ntfs_sectors}, type={GPT_EFI_SYSTEM_GUID}, name=\"UEFI:NTFS\"\n"
-                ));
-            } else {
-                s.push_str(&format!(
-                    "start={start_sector}, type={main_guid}, name=\"Main Data Partition\"\n"
-                ));
-            }
-            s
-        }
-        PartitionScheme::Mbr => {
-            let mbr_type = match fs {
-                TargetFilesystem::Fat32 => "c",
-                TargetFilesystem::Ntfs | TargetFilesystem::Exfat => "7",
-                TargetFilesystem::Ext4 => "83",
-            };
-            let mut s = String::from("label: dos\nunit: sectors\n");
-            if use_uefi_ntfs && total_sectors > start_sector + uefi_ntfs_sectors {
-                let main_size = total_sectors - start_sector - uefi_ntfs_sectors;
-                let uefi_start = start_sector + main_size;
-                s.push_str(&format!(
-                    "start={start_sector}, size={main_size}, type={mbr_type}, bootable\n"
-                ));
-                s.push_str(&format!(
-                    "start={uefi_start}, size={uefi_ntfs_sectors}, type=ef\n"
-                ));
-            } else {
-                s.push_str(&format!(
-                    "start={start_sector}, type={mbr_type}, bootable\n"
-                ));
-            }
-            s
-        }
+    format_target(
+        &target,
+        &opts.advanced_format,
+        opts.filesystem,
+        &opts.label,
+        opts.cluster_size,
+        opts.device.sector_size,
+    )?;
+
+    if opts.advanced_format.create_extended_label_and_icon {
+        mount_with_cleanup(&target, opts.filesystem, |dir| {
+            write_autorun(dir, &opts.label, opts.filesystem)
+        })?;
     }
+    if opts.use_uefi_ntfs && opts.scheme != PartitionScheme::SuperFloppyDisk {
+        let uefi_img = opts.uefi_ntfs_img.as_ref().context(
+            "UEFI:NTFS partition enabled, but no --uefi-ntfs-img path was supplied",
+        )?;
+        let part2 = partition_path(&opts.device.path, 2);
+        wait_for_partition_node(&part2, Duration::from_secs(10))?;
+        write_dd_image(uefi_img, &part2)?;
+    }
+    run_checked("sync", &[])?;
+    Ok(())
 }
 
-fn format_partition(part_path: &str, fs: TargetFilesystem, label: &str) -> Result<()> {
-    match fs {
-        TargetFilesystem::Fat32 => run_checked("mkfs.fat", &["-F", "32", "-n", label, part_path]),
-        TargetFilesystem::Ntfs => run_checked("mkfs.ntfs", &["-Q", "-F", "-L", label, part_path]),
-        TargetFilesystem::Exfat => run_checked("mkfs.exfat", &["-L", label, part_path]),
-        TargetFilesystem::Ext4 => run_checked("mkfs.ext4", &["-F", "-L", label, part_path]),
+/// Execute the write plan on Linux. Refuses system disks and requires root
+/// unless `--dry-run`.
+pub fn execute_write(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> Result<()> {
+    if opts.device.has_system_mount {
+        anyhow::bail!(
+            "REFUSED: {} contains a mounted system filesystem (/, /boot, /home, etc.)",
+            opts.device.path
+        );
     }
+    refuse_system_device(&opts.device.path)?;
+
+    let plan = build_write_plan(opts, iso_report);
+    if opts.dry_run {
+        println!("[DRY RUN] Planned operations (no disk writes performed):");
+        for (i, step) in plan.iter().enumerate() {
+            println!("  {}. {} — {}", i + 1, step.title, step.detail);
+        }
+        return Ok(());
+    }
+
+    ensure_root()?;
+    unmount_child_partitions(&opts.device)?;
+
+    if opts.is_dd() {
+        return write_dd_image(&opts.iso_path, &opts.device.path);
+    }
+
+    if opts.advanced_format.check_bad_blocks {
+        let report = crate::badblocks::run_bad_blocks_check(
+            &opts.device.path,
+            opts.device.size_bytes,
+            opts.advanced_format.bad_blocks_passes,
+        )?;
+        if !report.is_clean() {
+            anyhow::bail!(
+                "bad blocks found on {}: {} bad, {} read, {} write, {} corruption errors",
+                opts.device.path,
+                report.bad_blocks,
+                report.read_errors,
+                report.write_errors,
+                report.corruption_errors
+            );
+        }
+    }
+
+    let target = if opts.scheme == PartitionScheme::SuperFloppyDisk {
+        opts.device.path.clone()
+    } else {
+        wipefs(&opts.device.path);
+        clear_mbr_and_gpt(&opts.device.path, opts.device.size_bytes)?;
+        partition_disk(
+            &opts.device.path,
+            opts.device.size_bytes,
+            opts.scheme,
+            opts.filesystem,
+            opts.use_uefi_ntfs,
+            opts.persistence_mb(),
+        )?;
+        let part1 = partition_path(&opts.device.path, 1);
+        wait_for_partition_node(&part1, Duration::from_secs(10))?;
+        part1
+    };
+
+    format_target(
+        &target,
+        &opts.advanced_format,
+        opts.filesystem,
+        &opts.label,
+        opts.cluster_size,
+        opts.device.sector_size,
+    )?;
+
+    if opts.use_uefi_ntfs && opts.scheme != PartitionScheme::SuperFloppyDisk {
+        let uefi_img = opts.uefi_ntfs_img.as_ref().context(
+            "UEFI:NTFS partition enabled, but no --uefi-ntfs-img path was supplied",
+        )?;
+        let part2 = partition_path(&opts.device.path, 2);
+        wait_for_partition_node(&part2, Duration::from_secs(10))?;
+        write_dd_image(uefi_img, &part2)?;
+    }
+
+    if opts.persistence_mb() > 0 && opts.scheme != PartitionScheme::SuperFloppyDisk {
+        let part = partition_path(
+            &opts.device.path,
+            persistence_part_number(opts.use_uefi_ntfs),
+        );
+        wait_for_partition_node(&part, Duration::from_secs(10))?;
+        let label = persistence_label(iso_report);
+        run_checked("mkfs.ext4", &["-F", "-L", label, &part])?;
+        if label == "persistence" {
+            mount_with_cleanup(&part, FileSystem::Ext4, |dir| {
+                std::fs::write(dir.join("persistence.conf"), "/ union\n")
+                    .context("failed to write persistence.conf")?;
+                Ok(())
+            })?;
+        }
+    }
+
+    mount_with_cleanup(&target, opts.filesystem, |mount_dir| {
+        let out_arg = format!("-o{}", mount_dir.display());
+        run_checked(
+            "7z",
+            &["x", "-y", &out_arg, &opts.iso_path.to_string_lossy()],
+        )?;
+        if let Some(wue) = &opts.wue {
+            let arch = iso_report
+                .map(|r| r.detected_arch)
+                .unwrap_or(Architecture::Amd64);
+            write_unattend(mount_dir, wue, arch)?;
+        }
+        if opts.advanced_format.create_extended_label_and_icon {
+            write_autorun(mount_dir, &opts.label, opts.filesystem)?;
+        }
+        if let Some(drivers_src) = &opts.drivers_dir {
+            let dst = mount_dir.join("$WinPEDriver$");
+            std::fs::create_dir_all(&dst)?;
+            run_checked(
+                "cp",
+                &[
+                    "-r",
+                    &format!("{}/.", drivers_src.display()),
+                    &dst.to_string_lossy(),
+                ],
+            )?;
+        }
+        run_checked("sync", &[])
+    })
 }
 
-/// Stream an image to a raw device or partition in 4 MiB blocks with fsync.
+/// Fill `buf` up to `buf.len()` bytes before returning (fewer only at EOF),
+/// so raw block writes stay aligned to 4 MiB chunks.
+fn read_full_chunk(reader: &mut File, buf: &mut [u8]) -> Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = reader.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+/// Stream an image to a raw device or partition in 4 MiB aligned blocks with fsync.
 pub fn write_dd_image(src: &Path, dst_device: &str) -> Result<()> {
     let mut input =
         File::open(src).with_context(|| format!("failed to open image {}", src.display()))?;
@@ -724,10 +1186,9 @@ pub fn write_dd_image(src: &Path, dst_device: &str) -> Result<()> {
         .write(true)
         .open(dst_device)
         .with_context(|| format!("failed to open device {} for writing", dst_device))?;
-
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut buf = vec![0u8; COPY_CHUNK];
     loop {
-        let n = input.read(&mut buf)?;
+        let n = read_full_chunk(&mut input, &mut buf)?;
         if n == 0 {
             break;
         }
@@ -735,6 +1196,31 @@ pub fn write_dd_image(src: &Path, dst_device: &str) -> Result<()> {
     }
     output.sync_all()?;
     Ok(())
+}
+
+/// Stream a raw block device to a `.img`/`.vhd` file with fsync. Refuses
+/// system/mounted devices. Returns the number of bytes written.
+pub fn save_drive_to_image(device_path: &str, output_path: &Path) -> Result<u64> {
+    if device_path.starts_with("/dev/") {
+        ensure_root()?;
+    }
+    refuse_system_device(device_path)?;
+    let mut input = File::open(device_path)
+        .with_context(|| format!("failed to open device {} for reading", device_path))?;
+    let mut output = File::create(output_path)
+        .with_context(|| format!("failed to create image {}", output_path.display()))?;
+    let mut buf = vec![0u8; COPY_CHUNK];
+    let mut written = 0u64;
+    loop {
+        let n = read_full_chunk(&mut input, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buf[..n])?;
+        written += n as u64;
+    }
+    output.sync_all()?;
+    Ok(written)
 }
 
 fn run_checked(program: &str, args: &[&str]) -> Result<()> {
@@ -761,78 +1247,78 @@ mod tests {
     }
 
     #[test]
-    fn gpt_sfdisk_script_includes_uefi_ntfs_partition() {
-        let script = build_sfdisk_script(
-            32 * 1024 * 1024 * 1024,
-            PartitionScheme::Gpt,
-            TargetFilesystem::Ntfs,
+    fn sfdisk_scripts_cover_all_schemes() {
+        let size = 32 * 1024 * 1024 * 1024;
+        let gpt = build_sfdisk_script(size, PartitionScheme::Gpt, FileSystem::Ntfs, true);
+        assert!(gpt.starts_with("label: gpt\n"));
+        assert!(gpt.contains(GPT_EFI_SYSTEM_GUID));
+        assert!(gpt.contains("Main Data Partition"));
+
+        let mbr = build_sfdisk_script(size, PartitionScheme::Mbr, FileSystem::Fat32, false);
+        assert!(mbr.starts_with("label: dos\n"));
+        assert!(mbr.contains("type=c"));
+        assert!(!mbr.contains("type=ef"));
+
+        assert_eq!(
+            build_sfdisk_script(size, PartitionScheme::SuperFloppyDisk, FileSystem::Fat32, false),
+            ""
+        );
+    }
+
+    #[test]
+    fn mkfs_args_use_cluster_size_flags() {
+        let (prog, args) = format_command_args(
+            FileSystem::Fat32,
+            "WIN",
+            ClusterSize::Bytes(8192),
+            512,
             true,
         );
-        assert!(script.contains("label: gpt"));
-        assert!(script.contains("Main Data Partition"));
-        assert!(script.contains("UEFI:NTFS"));
-        assert!(script.contains("C12A7328-F81F-11D2-BA4B-00A0C93EC93B"));
+        assert_eq!(prog, "mkfs.fat");
+        assert_eq!(args, ["-F", "32", "-s", "16", "-n", "WIN"]);
+
+        let (prog, args) = format_command_args(
+            FileSystem::Ntfs,
+            "WIN",
+            ClusterSize::Bytes(4096),
+            512,
+            false,
+        );
+        assert_eq!(prog, "mkfs.ntfs");
+        assert!(!args.contains(&"-Q".to_string()));
+        assert!(args.contains(&"-c".to_string()));
+
+        let (_, args) = format_command_args(
+            FileSystem::Ext4,
+            "LINUX",
+            ClusterSize::Bytes(1024),
+            512,
+            true,
+        );
+        assert!(args.contains(&"-b".to_string()));
     }
 
     #[test]
-    fn volume_label_sanitizes_for_fat32() {
+    fn unattend_path_follows_winpe_need() {
+        let mut wue = WindowsUserExperience::default();
+        assert_eq!(unattend_xml_relpath(&wue), "sources/$OEM$/$$/Panther/unattend.xml");
+        wue.bypass_tpm_secureboot_ram = true;
+        assert_eq!(unattend_xml_relpath(&wue), "autounattend.xml");
+        wue = WindowsUserExperience::default();
+        wue.silent_install = true;
+        assert_eq!(unattend_xml_relpath(&wue), "autounattend.xml");
+    }
+
+    #[test]
+    fn volume_label_sanitizes_for_all_fs() {
         assert_eq!(
-            sanitize_volume_label("Windows 11 Pro!", TargetFilesystem::Fat32),
+            sanitize_volume_label("Windows 11 Pro!", FileSystem::Fat32),
             "WINDOWS 11"
         );
-    }
-
-    #[test]
-    fn find_binary_searches_fallback_system_dirs() {
-        // /sbin and /usr/sbin are frequently missing from $PATH; utilities
-        // such as sfdisk live there.
-        let sfdisk = find_binary("sfdisk");
-        assert!(sfdisk.exists(), "sfdisk not found at {}", sfdisk.display());
-        assert!(find_binary("sh").exists());
-        assert_eq!(find_binary("/dev/null"), PathBuf::from("/dev/null"));
-    }
-
-    #[test]
-    fn device_for_partition_handles_common_naming_schemes() {
         assert_eq!(
-            device_for_partition("/dev/sdb1").as_deref(),
-            Some("/dev/sdb")
+            sanitize_volume_label("A/B\\C", FileSystem::Ext4),
+            "ABC"
         );
-        assert_eq!(
-            device_for_partition("/dev/nvme0n1p2").as_deref(),
-            Some("/dev/nvme0n1")
-        );
-        assert_eq!(
-            device_for_partition("/dev/mmcblk0p1").as_deref(),
-            Some("/dev/mmcblk0")
-        );
-    }
-
-    #[test]
-    fn ext4_uses_linux_gpt_guid_and_mbr_type_83() {
-        let gpt = build_sfdisk_script(
-            32 * 1024 * 1024 * 1024,
-            PartitionScheme::Gpt,
-            TargetFilesystem::Ext4,
-            false,
-        );
-        assert!(gpt.contains("0FC63DAF-8483-4772-8E79-3D69D8477DE4"));
-        assert!(!gpt.contains("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"));
-
-        let mbr = build_sfdisk_script(
-            32 * 1024 * 1024 * 1024,
-            PartitionScheme::Mbr,
-            TargetFilesystem::Ext4,
-            false,
-        );
-        assert!(mbr.contains("type=83"));
-
-        let fat32 = build_sfdisk_script(
-            32 * 1024 * 1024 * 1024,
-            PartitionScheme::Mbr,
-            TargetFilesystem::Fat32,
-            false,
-        );
-        assert!(fat32.contains("type=c"));
+        assert_eq!(sanitize_volume_label("", FileSystem::Ntfs), "RUFIX");
     }
 }
