@@ -171,7 +171,7 @@ Rufix follows SemVer (`0.MINOR.PATCH[-dev.N]`) defined in [AGENTS.md](AGENTS.md)
 
 See [AGENTS.md](AGENTS.md) for the single-source versioning policy (`[workspace.package].version` in `Cargo.toml`), Conventional Commit guidelines, branch/release rules, and clean-room boundaries.
 
-Ideas, bug reports, and pull requests against `dev` are welcome!
+Ideas, bug reports, and pull requests against `dev` are welcome! **Before starting on something, check the open PRs and assigned issues. When you start, push a `wip/<you>/<topic>` branch and open a draft PR right away**, so everyone can see what's taken ([AGENTS.md §3](AGENTS.md#3-claiming-work-push-early-open-a-draft-pr)).
 
 ---
 
