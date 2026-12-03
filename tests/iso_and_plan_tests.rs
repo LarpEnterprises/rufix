@@ -664,3 +664,21 @@ fn split_wim_produces_parts_that_verify() {
         .unwrap();
     assert!(verify.status.success(), "{}", String::from_utf8_lossy(&verify.stderr));
 }
+
+#[test]
+fn uefi_ntfs_plan_builds_the_partition_when_no_image_is_given() {
+    let mut opts = write_options(
+        Path::new("/nonexistent/x.iso"),
+        fake_device("/dev/sdz", false),
+        PartitionScheme::Gpt,
+        FileSystem::Ntfs,
+        true,
+        WriteMode::IsoImage,
+        0,
+    );
+    opts.uefi_ntfs_img = None;
+    let plan = build_write_plan(&opts, None);
+    let step = plan.iter().find(|s| s.title == "Write UEFI:NTFS boot partition").unwrap();
+    assert!(step.detail.contains(&rufix::uefi_ntfs::payload_description()), "{}", step.detail);
+    assert!(!step.detail.contains("provide"), "{}", step.detail);
+}

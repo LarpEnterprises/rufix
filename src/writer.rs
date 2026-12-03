@@ -25,7 +25,7 @@ const GPT_EFI_SYSTEM_GUID: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
 const FALLBACK_BIN_DIRS: &[&str] = &["/sbin", "/usr/sbin", "/bin", "/usr/bin"];
 const SECTOR_SIZE: u64 = 512;
 const PART_ALIGN_SECTORS: u64 = 2048; // 1 MiB
-const UEFI_NTFS_SECTORS: u64 = 2048; // 1 MiB
+const UEFI_NTFS_SECTORS: u64 = crate::uefi_ntfs::IMAGE_BYTES / SECTOR_SIZE; // 1 MiB
 const GPT_BACKUP_SECTORS: u64 = 64;
 const COPY_CHUNK: usize = 4 * 1024 * 1024;
 
@@ -276,7 +276,7 @@ pub fn format_options_from_config(cfg: &RufusJobConfig, device: BlockDevice) -> 
         filesystem: cfg.file_system,
         cluster_size: cfg.cluster_size,
         label: cfg.volume_label.clone(),
-        use_uefi_ntfs: cfg.uefi_ntfs_img.is_some(),
+        use_uefi_ntfs: cfg.uefi_ntfs_img.is_some() || cfg.boot_selection == BootSelection::UefiNtfs,
         uefi_ntfs_img: cfg.uefi_ntfs_img.clone(),
         advanced_format: cfg.advanced_format,
         dry_run: cfg.dry_run,
@@ -382,11 +382,7 @@ pub fn build_format_plan(opts: &FormatOnlyOptions) -> Vec<WriteStep> {
         });
     }
     if opts.use_uefi_ntfs {
-        let img = opts
-            .uefi_ntfs_img
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "<provide --uefi-ntfs-img path>".into());
+        let img = crate::uefi_ntfs::resolve_source(opts.uefi_ntfs_img.as_deref()).describe();
         steps.push(WriteStep {
             title: "Write UEFI:NTFS boot partition".into(),
             detail: format!("Write {} to {}", img, partition_path(&opts.device.path, 2)),
@@ -505,11 +501,7 @@ pub fn build_write_plan(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> 
         ),
     });
     if opts.use_uefi_ntfs {
-        let img = opts
-            .uefi_ntfs_img
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "<provide --uefi-ntfs-img path>".into());
+        let img = crate::uefi_ntfs::resolve_source(opts.uefi_ntfs_img.as_deref()).describe();
         steps.push(WriteStep {
             title: "Write UEFI:NTFS boot partition".into(),
             detail: format!("Write {} to {}", img, partition_path(&opts.device.path, 2)),
@@ -1052,6 +1044,21 @@ fn format_target(
 
 /// Format a drive without writing an ISO. Refuses system disks; `--dry-run` is
 /// non-destructive.
+/// Get the UEFI:NTFS image ready (downloading its payload if needed) before
+/// the disk is touched, so a failure here leaves the drive as it was.
+fn prepare_uefi_ntfs(
+    use_uefi_ntfs: bool,
+    scheme: PartitionScheme,
+    supplied: Option<&Path>,
+    progress: ProgressCallback<'_>,
+) -> Result<Option<crate::uefi_ntfs::PreparedImage>> {
+    if !use_uefi_ntfs || scheme == PartitionScheme::SuperFloppyDisk {
+        return Ok(None);
+    }
+    progress(WriteProgress::Phase("Preparing UEFI:NTFS boot partition image".into()));
+    crate::uefi_ntfs::prepare_image(supplied, &mut |msg| progress(WriteProgress::Phase(msg.into()))).map(Some)
+}
+
 pub fn format_drive_only(opts: &FormatOnlyOptions) -> Result<()> {
     format_drive_only_with_progress(opts, &mut |_| {})
 }
@@ -1083,6 +1090,8 @@ pub fn format_drive_only_with_progress(
         progress(WriteProgress::Phase("Unmounting existing partitions".into()));
     }
     unmount_child_partitions(&opts.device)?;
+
+    let uefi_image = prepare_uefi_ntfs(opts.use_uefi_ntfs, opts.scheme, opts.uefi_ntfs_img.as_deref(), progress)?;
 
     if opts.advanced_format.check_bad_blocks {
         progress(WriteProgress::Phase("Checking device for bad blocks".into()));
@@ -1145,13 +1154,11 @@ pub fn format_drive_only_with_progress(
         })?;
     }
     if opts.use_uefi_ntfs && opts.scheme != PartitionScheme::SuperFloppyDisk {
-        let uefi_img = opts.uefi_ntfs_img.as_ref().context(
-            "UEFI:NTFS partition enabled, but no --uefi-ntfs-img path was supplied",
-        )?;
+        let uefi_img = uefi_image.as_ref().context("UEFI:NTFS image was not prepared")?;
         progress(WriteProgress::Phase("Writing UEFI:NTFS boot partition".into()));
         let part2 = partition_path(&opts.device.path, 2);
         wait_for_partition_node(&part2, Duration::from_secs(10))?;
-        write_dd_image_with_progress(uefi_img, &part2, progress)?;
+        write_dd_image_with_progress(&uefi_img.path, &part2, progress)?;
     }
     progress(WriteProgress::Phase("Syncing caches".into()));
     run_checked("sync", &[])?;
@@ -1254,6 +1261,8 @@ pub fn execute_write_with_progress(
         return write_dd_image_with_progress(&opts.iso_path, &opts.device.path, progress);
     }
 
+    let uefi_image = prepare_uefi_ntfs(opts.use_uefi_ntfs, opts.scheme, opts.uefi_ntfs_img.as_deref(), progress)?;
+
     if opts.advanced_format.check_bad_blocks {
         progress(WriteProgress::Phase("Checking device for bad blocks".into()));
         let report = crate::badblocks::run_bad_blocks_check(
@@ -1309,13 +1318,11 @@ pub fn execute_write_with_progress(
     )?;
 
     if opts.use_uefi_ntfs && opts.scheme != PartitionScheme::SuperFloppyDisk {
-        let uefi_img = opts.uefi_ntfs_img.as_ref().context(
-            "UEFI:NTFS partition enabled, but no --uefi-ntfs-img path was supplied",
-        )?;
+        let uefi_img = uefi_image.as_ref().context("UEFI:NTFS image was not prepared")?;
         progress(WriteProgress::Phase("Writing UEFI:NTFS boot partition".into()));
         let part2 = partition_path(&opts.device.path, 2);
         wait_for_partition_node(&part2, Duration::from_secs(10))?;
-        write_dd_image_with_progress(uefi_img, &part2, progress)?;
+        write_dd_image_with_progress(&uefi_img.path, &part2, progress)?;
     }
 
     if opts.persistence_mb() > 0 && opts.scheme != PartitionScheme::SuperFloppyDisk {

@@ -234,13 +234,18 @@ fn assert_no_leftover_image_mounts() {
 /// UDF mock Windows ISO (like real media) whose `sources/install.wim` is a
 /// genuine WIM, plus payload files with known hashes.
 fn make_windows_iso(dir: &Path) -> (PathBuf, Vec<(String, String)>) {
+    make_windows_iso_with_loader(dir, b"MOCK EFI BOOTLOADER")
+}
+
+/// Like [`make_windows_iso`], with `bootx64` as `efi/boot/bootx64.efi`.
+fn make_windows_iso_with_loader(dir: &Path, bootx64: &[u8]) -> (PathBuf, Vec<(String, String)>) {
     let stage = dir.join("stage");
     let tree = dir.join("wimtree");
     std::fs::create_dir_all(stage.join("efi/boot")).unwrap();
     std::fs::create_dir_all(stage.join("sources")).unwrap();
     std::fs::create_dir_all(&tree).unwrap();
 
-    std::fs::write(stage.join("efi/boot/bootx64.efi"), b"MOCK EFI BOOTLOADER").unwrap();
+    std::fs::write(stage.join("efi/boot/bootx64.efi"), bootx64).unwrap();
     std::fs::write(stage.join("bootmgr"), b"MOCK BOOTMGR").unwrap();
     std::fs::write(stage.join("sources/boot.wim"), vec![0x42u8; 64 * 1024]).unwrap();
     for i in 0..8u64 {
@@ -498,4 +503,257 @@ fn ramdisk_real_windows_iso_fat32_split() {
         ],
     );
     eprintln!("verified in {:.1?} total", started.elapsed());
+}
+
+// ---------------------------------------------------------------------------
+// UEFI:NTFS
+// ---------------------------------------------------------------------------
+
+/// The real, hash-checked UEFI:NTFS payload. `scripts/ramdisk-tests.sh`
+/// fetches it as your user first; running as root via sudo finds that cache.
+fn uefi_ntfs_payload() -> PathBuf {
+    rufix::uefi_ntfs::find_payload().unwrap_or_else(|| {
+        panic!("UEFI:NTFS payload not found: run `cargo run -- uefi-ntfs fetch` as your user first")
+    })
+}
+
+fn read_prefix(path: &str, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    std::fs::File::open(path).unwrap().read_exact(&mut buf).unwrap();
+    buf
+}
+
+fn assert_no_leftover_uefi_ntfs_temp() {
+    let leftovers: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&format!("rufix-uefi-ntfs-{}", std::process::id())))
+        .collect();
+    assert!(leftovers.is_empty(), "temporary UEFI:NTFS image left behind: {leftovers:?}");
+}
+
+/// NTFS write with no `--uefi-ntfs-img`: Rufix builds the partition itself.
+/// Partition 2 must hold exactly the image built from the pinned payload,
+/// pass fsck.fat, and expose the loader and drivers at the paths UEFI:NTFS
+/// expects.
+#[test]
+#[ignore]
+fn ramdisk_ntfs_write_builds_uefi_ntfs_partition() {
+    require_root!();
+    let payload = uefi_ntfs_payload();
+    let expected = rufix::uefi_ntfs::build_image(&payload).unwrap();
+    let work = RamDir::new();
+    let (iso, payloads) = make_windows_iso(&work.path);
+    let report = inspect_iso(&iso, false).unwrap();
+
+    for scheme in [PartitionScheme::Gpt, PartitionScheme::Mbr] {
+        let disk = RamDisk::new(GIB);
+        let mut opts = write_opts(&iso, disk.device(), FileSystem::Ntfs);
+        opts.scheme = scheme;
+        opts.use_uefi_ntfs = true;
+        execute_write(&opts, Some(&report)).unwrap_or_else(|e| panic!("{scheme:?} write failed: {e:#}"));
+        assert_no_leftover_image_mounts();
+        assert_no_leftover_uefi_ntfs_temp();
+
+        let part1 = disk.part(1);
+        let part2 = disk.part(2);
+        check_fs(&part1, FileSystem::Ntfs);
+        assert_eq!(read_prefix(&part2, expected.len()), expected, "{scheme:?}: partition 2 is not the built image");
+        run("fsck.fat", &["-n", &part2]);
+
+        let table = run("sfdisk", &["--json", &disk.dev]);
+        let want = if scheme == PartitionScheme::Gpt { "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" } else { "\"type\": \"ef\"" };
+        assert!(table.contains(want), "{scheme:?}: partition 2 is not an EFI System partition:\n{table}");
+
+        let esp = Mounted::new(&part2, FileSystem::Fat32, &work.path);
+        for f in rufix::uefi_ntfs::PAYLOAD {
+            let data = std::fs::read(esp.path.join(f.image_path)).unwrap_or_else(|e| panic!("{}: {e}", f.image_path));
+            assert_eq!(sha256_hex(&data), f.sha256, "{}", f.image_path);
+        }
+        drop(esp);
+
+        let usb = Mounted::new(&part1, FileSystem::Ntfs, &work.path);
+        assert!(usb.path.join("efi/boot/bootx64.efi").exists());
+        for (rel, want) in &payloads {
+            assert_eq!(&sha256_hex(&std::fs::read(usb.path.join(rel)).unwrap()), want, "payload {rel}");
+        }
+    }
+}
+
+/// Smallest possible x86-64 UEFI application: prints `msg` on the console,
+/// then spins (the test kills the VM). PE32+, one .text section, no
+/// relocations needed because the code only uses RIP-relative addressing.
+fn marker_efi_app(msg: &str) -> Vec<u8> {
+    let mut pe = vec![0u8; 0x400];
+    pe[0..2].copy_from_slice(b"MZ");
+    pe[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+    pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+    let put = |pe: &mut Vec<u8>, off: usize, bytes: &[u8]| pe[off..off + bytes.len()].copy_from_slice(bytes);
+    // COFF header
+    put(&mut pe, 0x44, &0x8664u16.to_le_bytes()); // AMD64
+    put(&mut pe, 0x46, &1u16.to_le_bytes()); // sections
+    put(&mut pe, 0x54, &0xF0u16.to_le_bytes()); // optional header size
+    put(&mut pe, 0x56, &0x0022u16.to_le_bytes()); // executable, large-address aware
+    // Optional header (PE32+)
+    let o = 0x58;
+    put(&mut pe, o, &0x20Bu16.to_le_bytes());
+    put(&mut pe, o + 4, &0x200u32.to_le_bytes()); // SizeOfCode
+    put(&mut pe, o + 16, &0x1000u32.to_le_bytes()); // AddressOfEntryPoint
+    put(&mut pe, o + 20, &0x1000u32.to_le_bytes()); // BaseOfCode
+    put(&mut pe, o + 24, &0x1000_0000u64.to_le_bytes()); // ImageBase
+    put(&mut pe, o + 32, &0x1000u32.to_le_bytes()); // SectionAlignment
+    put(&mut pe, o + 36, &0x200u32.to_le_bytes()); // FileAlignment
+    put(&mut pe, o + 56, &0x2000u32.to_le_bytes()); // SizeOfImage
+    put(&mut pe, o + 60, &0x200u32.to_le_bytes()); // SizeOfHeaders
+    put(&mut pe, o + 68, &10u16.to_le_bytes()); // EFI application
+    for (i, v) in [0x10000u64, 0x10000, 0x10000, 0x10000].iter().enumerate() {
+        put(&mut pe, o + 72 + i * 8, &v.to_le_bytes()); // stack/heap reserve+commit
+    }
+    put(&mut pe, o + 108, &16u32.to_le_bytes()); // NumberOfRvaAndSizes (all empty)
+    // Section header
+    let sh = o + 0xF0;
+    put(&mut pe, sh, b".text\0\0\0");
+    put(&mut pe, sh + 8, &0x200u32.to_le_bytes()); // VirtualSize
+    put(&mut pe, sh + 12, &0x1000u32.to_le_bytes()); // VirtualAddress
+    put(&mut pe, sh + 16, &0x200u32.to_le_bytes()); // SizeOfRawData
+    put(&mut pe, sh + 20, &0x200u32.to_le_bytes()); // PointerToRawData
+    put(&mut pe, sh + 36, &0x6000_0020u32.to_le_bytes()); // code, execute, read
+    // efi_main(ImageHandle = rcx, SystemTable = rdx)
+    let code: [u8; 20] = [
+        0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
+        0x48, 0x8B, 0x4A, 0x40, // mov rcx, [rdx+0x40]  ; SystemTable->ConOut
+        0x48, 0x8D, 0x15, 0x11, 0x00, 0x00, 0x00, // lea rdx, [rip+0x11] ; msg at +0x20
+        0xFF, 0x51, 0x08, // call [rcx+8]  ; ConOut->OutputString
+        0xEB, 0xFE, // jmp $
+    ];
+    put(&mut pe, 0x200, &code);
+    let text: Vec<u8> = format!("\r\n{msg}\r\n\0").encode_utf16().flat_map(u16::to_le_bytes).collect();
+    assert!(0x20 + text.len() <= 0x200);
+    put(&mut pe, 0x220, &text);
+    pe
+}
+
+fn find_ovmf() -> Option<(PathBuf, PathBuf)> {
+    [
+        ("/usr/share/edk2/x64/OVMF_CODE.4m.fd", "/usr/share/edk2/x64/OVMF_VARS.4m.fd"),
+        ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
+        ("/usr/share/edk2/ovmf/OVMF_CODE.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd"),
+        ("/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_VARS.fd"),
+    ]
+    .into_iter()
+    .map(|(c, v)| (PathBuf::from(c), PathBuf::from(v)))
+    .find(|(c, v)| c.is_file() && v.is_file())
+}
+
+/// Boot the RAM disk in QEMU/OVMF (Secure Boot off) and wait for `marker`
+/// on the serial console. Returns the console log.
+fn boot_in_qemu(backing: &Path, work: &Path, marker: &str) -> Result<String, String> {
+    use std::io::BufRead;
+    use std::sync::{Arc, Mutex};
+    let (code, vars) = find_ovmf().ok_or("OVMF firmware not found")?;
+    let vars_copy = work.join("OVMF_VARS.fd");
+    std::fs::copy(&vars, &vars_copy).unwrap();
+    let mut child = Command::new("qemu-system-x86_64")
+        .args(["-machine", "q35", "-accel", "kvm", "-accel", "tcg", "-m", "512"])
+        .args(["-nographic", "-nic", "none", "-no-reboot"])
+        .arg("-drive")
+        .arg(format!("if=pflash,format=raw,unit=0,readonly=on,file={}", code.display()))
+        .arg("-drive")
+        .arg(format!("if=pflash,format=raw,unit=1,file={}", vars_copy.display()))
+        .arg("-drive")
+        .arg(format!("file={},format=raw,if=virtio,snapshot=on", backing.display()))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start qemu-system-x86_64: {e}"))?;
+    let log = Arc::new(Mutex::new(String::new()));
+    let reader = {
+        let log = Arc::clone(&log);
+        let out = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(out).split(b'\n').map_while(Result::ok) {
+                log.lock().unwrap().push_str(&String::from_utf8_lossy(&line));
+                log.lock().unwrap().push('\n');
+            }
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let found = loop {
+        if log.lock().unwrap().contains(marker) {
+            break true;
+        }
+        if std::time::Instant::now() > deadline || child.try_wait().ok().flatten().is_some() {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
+    // Strip terminal escape sequences so the log is readable in failures.
+    let text = log.lock().unwrap().replace('\x1b', "^[");
+    if found { Ok(text) } else { Err(text) }
+}
+
+/// End-to-end: write an NTFS stick with an auto-built UEFI:NTFS partition,
+/// then boot it in QEMU with OVMF (no NTFS driver in the firmware). The
+/// firmware must start UEFI:NTFS from partition 2, which must load the NTFS
+/// driver, find partition 1 and start its `efi/boot/bootx64.efi`: a marker
+/// app that prints a known string.
+#[test]
+#[ignore]
+fn ramdisk_uefi_ntfs_partition_boots_ntfs_in_qemu() {
+    require_root!();
+    if find_ovmf().is_none() || Command::new("qemu-system-x86_64").arg("--version").output().is_err() {
+        panic!("needs qemu-system-x86_64 and OVMF (edk2-ovmf / ovmf package)");
+    }
+    let _ = uefi_ntfs_payload();
+    let marker = "RUFIX-NTFS-BOOT-OK";
+    let work = RamDir::new();
+    let (iso, _) = make_windows_iso_with_loader(&work.path, &marker_efi_app(marker));
+    let report = inspect_iso(&iso, false).unwrap();
+
+    let disk = RamDisk::new(GIB);
+    let mut opts = write_opts(&iso, disk.device(), FileSystem::Ntfs);
+    opts.use_uefi_ntfs = true;
+    execute_write(&opts, Some(&report)).unwrap_or_else(|e| panic!("write failed: {e:#}"));
+    run("sync", &[]);
+
+    match boot_in_qemu(&disk.backing, &work.path, marker) {
+        Ok(log) => {
+            assert!(log.contains("UEFI:NTFS"), "marker seen but no UEFI:NTFS banner:\n{log}");
+            let tail: String = log.chars().skip(log.chars().count().saturating_sub(1500)).collect();
+            println!("QEMU console (tail):\n{tail}");
+        }
+        Err(log) => panic!("{marker} never appeared on the QEMU console:\n{log}"),
+    }
+}
+
+/// Format-only jobs (boot selection "UEFI:NTFS", or an image given) also get
+/// the automatically built partition.
+#[test]
+#[ignore]
+fn ramdisk_format_only_builds_uefi_ntfs_partition() {
+    require_root!();
+    let expected = rufix::uefi_ntfs::build_image(&uefi_ntfs_payload()).unwrap();
+    let disk = RamDisk::new(GIB);
+    for (scheme, fs) in [(PartitionScheme::Gpt, FileSystem::Ntfs), (PartitionScheme::Mbr, FileSystem::Exfat)] {
+        let opts = FormatOnlyOptions {
+            device: disk.device(),
+            scheme,
+            filesystem: fs,
+            cluster_size: ClusterSize::Default,
+            label: "RUFIX".into(),
+            use_uefi_ntfs: true,
+            uefi_ntfs_img: None,
+            advanced_format: AdvancedFormatOptions::default(),
+            dry_run: false,
+        };
+        format_drive_only(&opts).unwrap_or_else(|e| panic!("{scheme:?}/{fs:?}: {e:#}"));
+        assert_no_leftover_uefi_ntfs_temp();
+        check_fs(&disk.part(1), fs);
+        assert_eq!(read_prefix(&disk.part(2), expected.len()), expected, "{scheme:?}/{fs:?}: partition 2");
+        run("fsck.fat", &["-n", &disk.part(2)]);
+    }
 }

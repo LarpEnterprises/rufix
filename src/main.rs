@@ -417,6 +417,31 @@ enum Commands {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Fetch or build the UEFI:NTFS boot partition used for NTFS/exFAT UEFI boot
+    UefiNtfs {
+        #[command(subcommand)]
+        action: UefiNtfsAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum UefiNtfsAction {
+    /// Show the pinned payload and where it is (or would be) found
+    Status,
+    /// Download the pinned, hash-checked payload into the user cache (no root needed)
+    Fetch {
+        /// Download here instead of ~/.cache/rufix/
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Write a 1 MiB UEFI:NTFS partition image (downloads the payload if needed)
+    Build {
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Use the payload in this directory instead of searching for one
+        #[arg(long)]
+        payload_dir: Option<PathBuf>,
+    },
 }
 
 fn parse_cluster(raw: Option<String>) -> Result<ClusterSize> {
@@ -447,6 +472,49 @@ fn confirm_destructive(device: &rufix::devices::BlockDevice, yes: bool, dry_run:
     io::stdin().read_line(&mut input)?;
     if input.trim() != device.name {
         anyhow::bail!("aborted");
+    }
+    Ok(())
+}
+
+fn run_uefi_ntfs(action: UefiNtfsAction) -> Result<()> {
+    use rufix::uefi_ntfs;
+    let mut log = |msg: &str| println!("{msg}");
+    match action {
+        UefiNtfsAction::Status => {
+            println!("Payload: {}", uefi_ntfs::payload_description());
+            for f in uefi_ntfs::PAYLOAD {
+                println!("  {:<24} {}  {}", f.image_path, &f.sha256[..16], f.url);
+            }
+            println!("Search order:");
+            for dir in uefi_ntfs::payload_search_dirs() {
+                println!("  {}", dir.display());
+            }
+            match uefi_ntfs::find_payload() {
+                Some(dir) => println!("Found: {}", dir.display()),
+                None => println!("Not found: run `rufix uefi-ntfs fetch` (or it is downloaded at write time)"),
+            }
+        }
+        UefiNtfsAction::Fetch { dir } => {
+            let dir = match dir {
+                Some(d) => d,
+                None => uefi_ntfs::user_cache_dir().context("HOME is not set; pass --dir")?,
+            };
+            uefi_ntfs::fetch_payload(&dir, &mut log)?;
+            println!("UEFI:NTFS payload ready in {}", dir.display());
+        }
+        UefiNtfsAction::Build { output, payload_dir } => {
+            let dir = match payload_dir.or_else(uefi_ntfs::find_payload) {
+                Some(d) => d,
+                None => {
+                    let d = uefi_ntfs::user_cache_dir().context("HOME is not set; pass --payload-dir")?;
+                    uefi_ntfs::fetch_payload(&d, &mut log)?;
+                    d
+                }
+            };
+            std::fs::write(&output, uefi_ntfs::build_image(&dir)?)
+                .with_context(|| format!("failed to write {}", output.display()))?;
+            println!("Wrote {} ({}) to {}", uefi_ntfs::IMAGE_LABEL, uefi_ntfs::payload_description(), output.display());
+        }
     }
     Ok(())
 }
@@ -741,6 +809,8 @@ fn main() -> Result<()> {
         Commands::Wizard { dry_run, yes } => {
             rufix::wizard::run_wizard(dry_run, yes)?;
         }
+
+        Commands::UefiNtfs { action } => run_uefi_ntfs(action)?,
     }
 
     Ok(())
