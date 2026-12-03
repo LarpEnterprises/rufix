@@ -70,6 +70,9 @@ if command -v strip >/dev/null 2>&1; then
     strip --strip-unneeded "$APPDIR/usr/bin/rufix" "$APPDIR/usr/bin/rufix-gui" || true
 fi
 
+# BIOS boot records (not packaged by Debian/Ubuntu/Fedora): build from source.
+"$SCRIPT_DIR/build-ms-sys.sh" "$APPDIR"
+
 if command -v desktop-file-validate >/dev/null 2>&1; then
     desktop-file-validate "$APPDIR/rufix.desktop"
 fi

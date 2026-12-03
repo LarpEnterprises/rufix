@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 static MOUNT_SEQ: AtomicUsize = AtomicUsize::new(0);
 
+use crate::bios_boot::BiosBootPlan;
 use crate::devices::{format_bytes, refuse_system_device, BlockDevice};
 use crate::iso::IsoReport;
 use crate::options::{
@@ -22,7 +23,9 @@ use crate::wue::{generate_unattend_xml, needs_winpe_pass};
 const GPT_BASIC_DATA_GUID: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
 const GPT_LINUX_FS_GUID: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
 const GPT_EFI_SYSTEM_GUID: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
-const FALLBACK_BIN_DIRS: &[&str] = &["/sbin", "/usr/sbin", "/bin", "/usr/bin"];
+// `/usr/local` too: pkexec resets PATH without it, and tools built from source
+// (like `ms-sys` on Debian/Ubuntu/Fedora) install there.
+const FALLBACK_BIN_DIRS: &[&str] = &["/sbin", "/usr/sbin", "/bin", "/usr/bin", "/usr/local/sbin", "/usr/local/bin"];
 const SECTOR_SIZE: u64 = 512;
 const PART_ALIGN_SECTORS: u64 = 2048; // 1 MiB
 const UEFI_NTFS_SECTORS: u64 = crate::uefi_ntfs::IMAGE_BYTES / SECTOR_SIZE; // 1 MiB
@@ -89,10 +92,25 @@ pub fn last_percent(bytes: &[u8]) -> Option<u8> {
     found
 }
 
+/// Tools the AppImage ships next to the `rufix` binary. A copy beside the
+/// running executable wins over `$PATH`: under `pkexec` the AppImage stages
+/// `rufix` and these tools together in one private directory.
+const BUNDLED_TOOLS: &[&str] = &["ms-sys"];
+
+/// The bundled copy of `name` beside `exe`, if `name` is a bundled tool and
+/// the copy is there.
+fn bundled_tool(exe: &Path, name: &str) -> Option<PathBuf> {
+    let sibling = exe.with_file_name(name);
+    (BUNDLED_TOOLS.contains(&name) && is_executable_file(&sibling)).then_some(sibling)
+}
+
 /// Locate an external utility even when `/sbin` is absent from `$PATH`.
 pub fn find_binary(name: &str) -> PathBuf {
     if name.contains(std::path::MAIN_SEPARATOR) {
         return PathBuf::from(name);
+    }
+    if let Some(bundled) = std::env::current_exe().ok().and_then(|exe| bundled_tool(&exe, name)) {
+        return bundled;
     }
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -500,6 +518,15 @@ pub fn build_write_plan(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> 
             sanitize_volume_label(&opts.label, opts.filesystem)
         ),
     });
+    let bios_plan = bios_boot_plan(opts, iso_report);
+    if let Some(detail) = crate::bios_boot::describe(bios_plan) {
+        let detail = if matches!(bios_plan, BiosBootPlan::Windows { .. }) && !detail.starts_with("ERROR:") {
+            format!("{detail} on {} and {part1}", opts.device.path)
+        } else {
+            detail
+        };
+        steps.push(WriteStep { title: "Write BIOS boot code".into(), detail });
+    }
     if opts.use_uefi_ntfs {
         let img = crate::uefi_ntfs::resolve_source(opts.uefi_ntfs_img.as_deref()).describe();
         steps.push(WriteStep {
@@ -1011,6 +1038,31 @@ fn write_unattend(mount_dir: &Path, wue: &WindowsUserExperience, arch: Architect
     Ok(())
 }
 
+/// Unmount `dir`, retrying for a few seconds: a desktop automounter or file
+/// indexer can hold a fresh file system open briefly. A target that stays
+/// mounted is an error, because the write is not finished until it's
+/// flushed and unmounted.
+fn unmount_retrying(dir: &Path) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let out = Command::new(find_binary("umount"))
+            .arg(dir)
+            .output()
+            .context("failed to run umount")?;
+        if out.status.success() {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            anyhow::bail!(
+                "could not unmount {}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 fn mount_with_cleanup<F>(part: &str, fs: FileSystem, action: F) -> Result<()>
 where
     F: FnOnce(&Path) -> Result<()>,
@@ -1023,9 +1075,11 @@ where
         Ok(()) => action(&mount_dir),
         Err(e) => Err(e),
     };
-    let _ = Command::new(find_binary("umount")).arg(&mount_dir).status();
-    let _ = std::fs::remove_dir(&mount_dir);
-    result
+    let unmounted = unmount_retrying(&mount_dir);
+    if unmounted.is_ok() {
+        let _ = std::fs::remove_dir(&mount_dir);
+    }
+    result.and(unmounted)
 }
 
 fn format_target(
@@ -1165,8 +1219,11 @@ pub fn format_drive_only_with_progress(
     Ok(())
 }
 
-/// Execute the write plan on Linux. Refuses system disks and requires root
-/// unless `--dry-run`.
+/// What BIOS boot code this write gets (see [`crate::bios_boot`]).
+pub fn bios_boot_plan(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> BiosBootPlan {
+    crate::bios_boot::plan_for_write(opts.write_mode, opts.scheme, opts.target, opts.filesystem, iso_report)
+}
+
 /// The install image (as listed inside the ISO) that this write must split
 /// into `.swm` parts, if any: ISO-mode FAT32 writes of an image whose only
 /// oversized file is a splittable `install.wim`.
@@ -1240,6 +1297,8 @@ pub fn execute_write_with_progress(
     refuse_system_device(&opts.device.path)?;
 
     check_large_files(opts, iso_report)?;
+    let bios_plan = bios_boot_plan(opts, iso_report);
+    crate::bios_boot::preflight(bios_plan)?;
 
     let plan = build_write_plan(opts, iso_report);
     if opts.dry_run {
@@ -1323,6 +1382,18 @@ pub fn execute_write_with_progress(
         let part2 = partition_path(&opts.device.path, 2);
         wait_for_partition_node(&part2, Duration::from_secs(10))?;
         write_dd_image_with_progress(&uefi_img.path, &part2, progress)?;
+    }
+
+    if let BiosBootPlan::Windows { pbr, required } = bios_plan {
+        if required || crate::bios_boot::ms_sys_available() {
+            progress(WriteProgress::Phase("Writing BIOS boot code (MBR and boot record)".into()));
+            crate::bios_boot::install_windows_boot_code(&opts.device.path, &target, PART_ALIGN_SECTORS, pbr)?;
+        } else {
+            progress(WriteProgress::Phase(format!(
+                "Skipping BIOS boot code: `{}` is not installed (the drive will boot on UEFI only)",
+                crate::bios_boot::MS_SYS
+            )));
+        }
     }
 
     if opts.persistence_mb() > 0 && opts.scheme != PartitionScheme::SuperFloppyDisk {
@@ -1505,9 +1576,11 @@ where
         Ok(()) => action(&mount_dir),
         Err(e) => Err(e.context(format!("failed to loop-mount {}", image.display()))),
     };
-    let _ = Command::new(find_binary("umount")).arg(&mount_dir).status();
-    let _ = std::fs::remove_dir(&mount_dir);
-    result
+    let unmounted = unmount_retrying(&mount_dir);
+    if unmounted.is_ok() {
+        let _ = std::fs::remove_dir(&mount_dir);
+    }
+    result.and(unmounted)
 }
 
 /// Run a tool that prints `NN%` progress on stdout (with `\r` overwrites),
@@ -1635,6 +1708,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("AUTORUN.INF")).unwrap(), shipped);
         assert!(!dir.join("autorun.inf").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_tools_are_found_beside_the_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rufix-bundled-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("rufix");
+        assert_eq!(bundled_tool(&exe, "ms-sys"), None, "nothing staged yet");
+        for name in ["ms-sys", "sfdisk"] {
+            std::fs::write(dir.join(name), "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(bundled_tool(&exe, "ms-sys"), Some(dir.join("ms-sys")));
+        assert_eq!(bundled_tool(&exe, "sfdisk"), None, "only bundled tools come from beside the exe");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

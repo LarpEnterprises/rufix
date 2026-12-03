@@ -6,7 +6,7 @@
 
 Rufix reproduces the exact **Rufus 4.17** drive, format, write-mode, checksum, bad-blocks, and Windows User Experience controls directly on Linux using an independent MIT-licensed Rust codebase (`rufix` CLI/core + `rufix-gui` GPUI desktop app) — with **zero synthetic presets**. Pick your ISO and USB drive, inspect dynamic partition/filesystem rules, configure any of the 12 explicit WUE checkboxes if installing Windows, review the generated execution plan, and write safely.
 
-> **Current status (`v0.2.0-dev.2` on `main`):** Rufus 4.17 parity option & cascade engine, single-pass MD5/SHA-1/SHA-256/SHA-512 hashing, hardware-tested multi-filesystem Linux writer & verifier (with automatic `install.wim` splitting for FAT32), 12-option WUE `autounattend.xml` / `unattend.xml` generator, [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
+> **Current status (`v0.2.0-dev.3` on `main`):** Rufus 4.17 parity option & cascade engine, single-pass MD5/SHA-1/SHA-256/SHA-512 hashing, hardware-tested multi-filesystem Linux writer & verifier (with automatic `install.wim` splitting for FAT32, a built-in UEFI:NTFS partition, and BIOS boot code for MBR Windows sticks), 12-option WUE `autounattend.xml` / `unattend.xml` generator, [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
 
 ---
 
@@ -25,7 +25,7 @@ See [docs/rufus-parity-spec.md](docs/rufus-parity-spec.md) for the complete cont
 | **Integrity Verification** | Read-only filesystem checks (`fsck.fat -n`, `ntfsfix -n`, `fsck.exfat -n`, `e2fsck -fn`, `udfinfo`), raw prefix SHA-256 check, write/sync/re-read payload test, and structural validation of generated XML across `windowsPE`, `specialize`, `oobeSystem`, and `offlineServicing`. |
 | **Interactive Terminal Wizard** | `rufix wizard` walks through target-drive selection (with USB hard-drive toggle), local image discovery, boot/image/write-mode options, partition scheme, target system, file system, cluster size, label, advanced drive/format properties, all 12 WUE flags, a destructive confirmation, and a live progress bar during partitioning, formatting, DD writing and ISO extraction. |
 
-> **Note:** Boot selections requiring external legacy BIOS bootloader payloads (`MS-DOS`, `FreeDOS`, `Syslinux`, `ReactOS`, `Grub 2`, `Grub4DOS`) and offline `boot.wim`/CA 2023 bootloader extraction are modeled in the option/cascade engine today; binary payload generation/bundling is scheduled for `v0.3.x`.
+> **Note:** Windows ISO-mode writes on MBR get BIOS boot code (see *Legacy BIOS Boot* below). The other legacy bootloaders (`FreeDOS`, `Syslinux`, `ReactOS`, `Grub 2`, `Grub4DOS`) are modeled in the option/cascade engine but refused at write time until their payloads land in `v0.3.x`; `MS-DOS` is refused permanently (Rufus takes it from Microsoft's own files). Offline `boot.wim`/CA 2023 bootloader extraction is also scheduled for `v0.3.x`.
 
 ---
 
@@ -68,13 +68,13 @@ chmod +x Rufix-*.AppImage
 ### Option 2: Build from Source
 
 Workspace layout:
-- `.` (`rufix`) — core Rust library (`src/{options,rules,devices,iso,hash,wue,badblocks,writer,verify,wizard,uefi_ntfs,fat12}.rs`) and CLI (`src/main.rs`)
+- `.` (`rufix`) — core Rust library (`src/{options,rules,devices,iso,hash,wue,badblocks,writer,verify,wizard,uefi_ntfs,fat12,bios_boot}.rs`) and CLI (`src/main.rs`)
 - `crates/rufix-gui` (`rufix-gui`) — clean dark-neutral GPUI desktop frontend (`src/{app,state,theme,main}.rs`)
 
 Prerequisites:
 - Rust toolchain (`cargo`)
-- Runtime/test tools: `lsblk`, `sfdisk`, `wipefs`, `partprobe`, `udevadm`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, `mkfs.ext4`, `fsck.fat`, `ntfsfix`, `fsck.exfat`, `e2fsck`, `badblocks`, `7z`, `mkisofs` (or `genisoimage`), `wimlib-imagex` (`wimtools`, to split >4 GiB `install.wim` for FAT32), `curl` (to fetch the UEFI:NTFS payload)
-- Optional, for the UEFI:NTFS boot test: `qemu-system-x86_64` and OVMF (`edk2-ovmf` / `ovmf`)
+- Runtime/test tools: `lsblk`, `sfdisk`, `wipefs`, `partprobe`, `udevadm`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, `mkfs.ext4`, `fsck.fat`, `ntfsfix`, `fsck.exfat`, `e2fsck`, `badblocks`, `7z`, `mkisofs` (or `genisoimage`), `wimlib-imagex` (`wimtools`, to split >4 GiB `install.wim` for FAT32), `curl` (to fetch the UEFI:NTFS payload), `ms-sys` (BIOS boot code for MBR Windows sticks; bundled in the AppImage, otherwise from [ms-sys.sourceforge.net](https://ms-sys.sourceforge.net/): packaged in the AUR, Gentoo and NixOS but not Debian/Ubuntu/Fedora, so build it from source there; `/usr/local/bin` is searched even under `pkexec`)
+- Optional, for the boot tests: `qemu-system-x86_64` (SeaBIOS is built in) and OVMF (`edk2-ovmf` / `ovmf`) for UEFI
 - Native libs for `gpui`: `libxkbcommon`, `libxcb`, `libwayland`, `vulkan`, `fontconfig`, `freetype`, `openssl`, `zstd`, `alsa`, `glib`
 
 ```bash
@@ -169,6 +169,17 @@ rufix uefi-ntfs build -o uefi-ntfs.img # write the 1 MiB partition image
 
 `RUFIX_UEFI_NTFS_DIR` or `<prefix>/share/rufix/uefi-ntfs` can also supply the payload (same hash check).
 
+### Legacy BIOS Boot
+
+`mkfs` leaves a "This is not a bootable disk" stub in each new file system, and a fresh partition table has no MBR boot code, so on its own an MBR stick only boots on UEFI. For ISO-mode Windows writes on MBR, Rufix runs [`ms-sys`](https://ms-sys.sourceforge.net/) after formatting to write the boot code below. The AppImage carries its own `ms-sys` (2.8.0, built from the pinned, hash-checked upstream source by `packaging/appimage/build-ms-sys.sh`); other installs use the system's.
+
+- a Windows 7 MBR, which starts the active partition, and
+- a Windows NT6 boot record for that partition (NTFS or FAT32), which starts `\bootmgr`.
+
+Rufix then writes the partition's real start sector and BIOS drive number into the boot record (loop devices and some USB bridges don't report them to `mkfs`), and copies FAT32's boot sector to its backup.
+
+When the target system is `BIOS (or UEFI-CSM)` or `BIOS or UEFI`, a missing `ms-sys` stops the write before the drive is touched (the plan shows it as an `ERROR:` step). exFAT has no Windows boot record Rufix can write: a BIOS-only target refuses it, and `BIOS or UEFI` writes it without BIOS boot code (UEFI only, via UEFI:NTFS). With `UEFI (non CSM)` the boot code is added when `ms-sys` is installed and skipped otherwise. GPT, super floppy and DD-mode writes are left alone.
+
 ### RAM-Disk "Virtual USB" Test Suite (Root — Opt-In, No Hardware)
 
 `tests/ramdisk_tests.rs` runs real partition/format/write/verify jobs against a loop device backed by a sparse file in RAM (`/dev/shm`, tmpfs). It covers everything a USB stick would except USB detection and flash-media quirks, without wearing out real hardware. Prefer it over the hardware suite for day-to-day testing.
@@ -177,9 +188,12 @@ rufix uefi-ntfs build -o uefi-ntfs.img # write the 1 MiB partition image
 ./scripts/ramdisk-tests.sh            # builds as you, runs the test binary under sudo
 ./scripts/ramdisk-tests.sh wim        # only tests whose name contains "wim"
 ./scripts/ramdisk-tests.sh uefi_ntfs  # NTFS + UEFI:NTFS writes, including a QEMU/OVMF boot
+./scripts/ramdisk-tests.sh bios       # MBR Windows BIOS boot code, including a QEMU/SeaBIOS boot
 ```
 
 The UEFI:NTFS boot test writes an NTFS stick whose `efi/boot/bootx64.efi` is a tiny marker app, then boots the RAM disk in QEMU with OVMF (no NTFS driver in firmware). It passes only if UEFI:NTFS starts from partition 2, loads the NTFS driver, and launches the marker from partition 1.
+
+The BIOS boot test does the same on legacy BIOS: `bootmgr` is a 16-bit marker program that writes to COM1, and QEMU's SeaBIOS must reach it through the MBR and the NTFS or FAT32 boot record.
 
 Each test attaches its own loop device, refuses any device not backed by its own RAM file, and detaches and deletes it afterwards (even on failure). `RUFIX_RAMDISK_DIR` overrides the backing directory, which must be tmpfs.
 
@@ -203,7 +217,7 @@ Rufix follows SemVer (`0.MINOR.PATCH[-dev.N]`) defined in [AGENTS.md](AGENTS.md)
 - **`v0.2` — Rufus 4.17 Parity Engine, GPUI App & AppImage CI** 🚧 *(in progress on `main`)*
   - Rufus 4.17 option model & dynamic cascade rules (`src/options.rs`, `src/rules.rs`, **zero presets**), single-pass 4-hash calculator (`src/hash.rs`), `badblocks` integration, Linux persistence partition formatting, `save-image`, 12-option WUE XML engine (`src/wue.rs`), interactive terminal wizard (`src/wizard.rs`) with live write/extraction progress, clean dark-neutral GPUI desktop app (`crates/rufix-gui`) with WUE / Checksums `#` / ISOHybrid / Confirm modals, portable x86_64 AppImage CI.
 - **`v0.3` — Bundled Bootloaders, WIM Splitting & ISO Downloader**
-  - ✅ UEFI:NTFS partition builder (pinned, hash-checked upstream payload), ✅ automatic `install.wim` splitting for FAT32 (`wimlib`), Fido-style Windows ISO downloader + checksum database checks, FreeDOS / Syslinux / GRUB legacy BIOS MBR/PBR bootloader payloads, CA 2023 `boot.wim` patching.
+  - ✅ UEFI:NTFS partition builder (pinned, hash-checked upstream payload), ✅ automatic `install.wim` splitting for FAT32 (`wimlib`), Fido-style Windows ISO downloader + checksum database checks, ✅ BIOS boot code for MBR Windows sticks, FreeDOS / Syslinux / GRUB legacy BIOS bootloader payloads, CA 2023 `boot.wim` patching.
 - **`v0.4` — Extended Unattend Customization & Config Import/Export**
   - Portable `.rufix.json` config import/export in GUI, extra unattended customization panels, Wi-Fi profiles, custom script hooks, raw XML escape hatch, and hardware-test polish.
 - **`v1.0` — Stable Release**
@@ -224,5 +238,6 @@ Ideas, bug reports, and pull requests against `main` are welcome! **Before start
 - [Rufus](https://github.com/pbatard/rufus) by Pete Batard — Rufix is an independent clean-room implementation inspired by Rufus's feature set and does **not** include Rufus GPLv3 code or binaries.
 - [Unattend generator](https://github.com/cschneegans/unattend-generator) by Christoph Schneegans (MIT licensed) for unattended Windows XML reference concepts.
 - Rufix is licensed under the **MIT License**.
+- The AppImage bundles [ms-sys](https://ms-sys.sourceforge.net/) (GPL-2.0-or-later) as a separate, unmodified program; its licence and exact source tarball are in `usr/share/rufix/third-party/ms-sys/` inside the AppImage.
 
 Rufix is not affiliated with Microsoft or Rufus.

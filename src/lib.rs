@@ -4,6 +4,7 @@
 //! controls, compatibility rules and Windows User Experience options of Rufus.
 
 pub mod badblocks;
+pub mod bios_boot;
 pub mod devices;
 pub mod fat12;
 pub mod hash;

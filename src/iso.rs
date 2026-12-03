@@ -144,7 +144,7 @@ pub fn inspect_iso(path: &Path, compute_hash: bool) -> Result<IsoReport> {
     Ok(report)
 }
 
-fn raw_image_report(path: &str, size_bytes: u64) -> IsoReport {
+pub(crate) fn raw_image_report(path: &str, size_bytes: u64) -> IsoReport {
     IsoReport {
         path: path.to_string(),
         size_bytes,

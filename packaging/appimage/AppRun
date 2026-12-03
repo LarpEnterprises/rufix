@@ -10,15 +10,20 @@ if [ "${1:-}" = "--cli" ]; then
 fi
 
 # Root (via pkexec) cannot traverse a user-owned FUSE AppImage mountpoint.
-# Stage the CLI helper in /tmp with 0755 permissions and clean it up on exit.
-TMP_RUFIX="$(mktemp /tmp/rufix-cli.XXXXXX)"
+# Stage the CLI helper, and the bundled tools it runs from its own directory
+# (ms-sys), in a private /tmp directory and clean it up on exit.
+TMP_CLI_DIR="$(mktemp -d /tmp/rufix-cli.XXXXXX)"
 cleanup() {
-    rm -f "$TMP_RUFIX"
+    rm -rf "$TMP_CLI_DIR"
 }
 trap cleanup EXIT INT TERM
 
-cp "$APPDIR/usr/bin/rufix" "$TMP_RUFIX"
-chmod 0755 "$TMP_RUFIX"
-export RUFIX_CLI_BIN="$TMP_RUFIX"
+for tool in rufix ms-sys; do
+    if [ -x "$APPDIR/usr/bin/$tool" ]; then
+        cp "$APPDIR/usr/bin/$tool" "$TMP_CLI_DIR/$tool"
+        chmod 0755 "$TMP_CLI_DIR/$tool"
+    fi
+done
+export RUFIX_CLI_BIN="$TMP_CLI_DIR/rufix"
 
 "$APPDIR/usr/bin/rufix-gui" "$@"

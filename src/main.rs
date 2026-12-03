@@ -747,6 +747,7 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
             reconcile_config(&mut cfg, Some(&dev), Some(&report));
+            rufix::bios_boot::check_boot_selection_supported(cfg.boot_selection)?;
 
             if cfg.wue.silent_install && !cfg.confirm_silent_wipe {
                 anyhow::bail!(
@@ -771,6 +772,7 @@ fn main() -> Result<()> {
             for (i, step) in build_write_plan(&opts, Some(&report)).iter().enumerate() {
                 println!("  {}. {} — {}", i + 1, step.title, step.detail);
             }
+            rufix::bios_boot::preflight(rufix::writer::bios_boot_plan(&opts, Some(&report)))?;
             confirm_destructive(&dev, yes, dry_run)?;
             execute_write(&opts, Some(&report))?;
             if !dry_run {
