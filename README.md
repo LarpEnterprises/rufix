@@ -1,12 +1,12 @@
 # Rufix
 
-[![AppImage Build & Test](https://github.com/LarpEnterprises/rufix/actions/workflows/appimage.yml/badge.svg?branch=dev)](https://github.com/LarpEnterprises/rufix/actions/workflows/appimage.yml)
+[![AppImage Build & Test](https://github.com/LarpEnterprises/rufix/actions/workflows/appimage.yml/badge.svg?branch=main)](https://github.com/LarpEnterprises/rufix/actions/workflows/appimage.yml)
 
 **Clean-room Linux bootable USB creator with Rufus 4.17 option parity and a built-in Windows User Experience (WUE) unattended setup studio.**
 
 Rufix reproduces the exact **Rufus 4.17** drive, format, write-mode, checksum, bad-blocks, and Windows User Experience controls directly on Linux using an independent MIT-licensed Rust codebase (`rufix` CLI/core + `rufix-gui` GPUI desktop app) — with **zero synthetic presets**. Pick your ISO and USB drive, inspect dynamic partition/filesystem rules, configure any of the 12 explicit WUE checkboxes if installing Windows, review the generated execution plan, and write safely.
 
-> **Current status (`v0.2.0-dev.1` on `dev`):** Rufus 4.17 parity option & cascade engine, single-pass MD5/SHA-1/SHA-256/SHA-512 hashing, hardware-tested multi-filesystem Linux writer & verifier, 12-option WUE `autounattend.xml` / `unattend.xml` generator, [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
+> **Current status (`v0.2.0-dev.1` on `main`):** Rufus 4.17 parity option & cascade engine, single-pass MD5/SHA-1/SHA-256/SHA-512 hashing, hardware-tested multi-filesystem Linux writer & verifier, 12-option WUE `autounattend.xml` / `unattend.xml` generator, [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
 
 ---
 
@@ -51,7 +51,7 @@ See [docs/rufus-parity-spec.md](docs/rufus-parity-spec.md) for the complete cont
 
 ### Option 1: AppImage (Linux x86_64)
 
-Automated x86_64 AppImage builds are produced by [GitHub Actions](.github/workflows/appimage.yml) on pushes to `dev`/`main` (workflow artifacts) and published to GitHub Releases on `v*` tags.
+Automated x86_64 AppImage builds are produced by [GitHub Actions](.github/workflows/appimage.yml) on pushes to `main` (workflow artifacts) and published to GitHub Releases on `v*` tags.
 
 ```bash
 chmod +x Rufix-*.AppImage
@@ -156,7 +156,7 @@ Rufix follows SemVer (`0.MINOR.PATCH[-dev.N]`) defined in [AGENTS.md](AGENTS.md)
 
 - **`v0.1` — Core Engine & Initial Hardware Tests** ✅
   - Linux USB discovery with system-disk guards, GPT/MBR formatting (FAT32/NTFS/exFAT/ext4), DD mode, filesystem/SHA-256 verification, hardware USB test suite.
-- **`v0.2` — Rufus 4.17 Parity Engine, GPUI App & AppImage CI** 🚧 *(in progress on `dev`)*
+- **`v0.2` — Rufus 4.17 Parity Engine, GPUI App & AppImage CI** 🚧 *(in progress on `main`)*
   - Rufus 4.17 option model & dynamic cascade rules (`src/options.rs`, `src/rules.rs`, **zero presets**), single-pass 4-hash calculator (`src/hash.rs`), `badblocks` integration, Linux persistence partition formatting, `save-image`, 12-option WUE XML engine (`src/wue.rs`), clean dark-neutral GPUI desktop app (`crates/rufix-gui`) with WUE / Checksums `#` / ISOHybrid / Confirm modals, portable x86_64 AppImage CI.
 - **`v0.3` — Bundled Bootloaders, WIM Splitting & ISO Downloader**
   - Bundled open-source `uefi-ntfs.img` builder/payload, automatic `install.wim` splitting for FAT32 (`wimlib`), Fido-style Windows ISO downloader + checksum database checks, FreeDOS / Syslinux / GRUB legacy BIOS MBR/PBR bootloader payloads, CA 2023 `boot.wim` patching.
@@ -171,7 +171,7 @@ Rufix follows SemVer (`0.MINOR.PATCH[-dev.N]`) defined in [AGENTS.md](AGENTS.md)
 
 See [AGENTS.md](AGENTS.md) for the single-source versioning policy (`[workspace.package].version` in `Cargo.toml`), Conventional Commit guidelines, branch/release rules, and clean-room boundaries.
 
-Ideas, bug reports, and pull requests against `dev` are welcome! **Before starting on something, check the open PRs and assigned issues. When you start, push a `wip/<you>/<topic>` branch and open a draft PR right away**, so everyone can see what's taken ([AGENTS.md §3](AGENTS.md#3-claiming-work-push-early-open-a-draft-pr)).
+Ideas, bug reports, and pull requests against `main` are welcome! **Before starting on something, check the open PRs and assigned issues. When you start, push a `wip/<you>/<topic>` branch and open a draft PR right away**, so everyone can see what's taken ([AGENTS.md §3](AGENTS.md#3-claiming-work-push-early-open-a-draft-pr)).
 
 ---
 
