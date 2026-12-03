@@ -73,7 +73,7 @@ Workspace layout:
 
 Prerequisites:
 - Rust toolchain (`cargo`)
-- Runtime/test tools: `lsblk`, `sfdisk`, `wipefs`, `partprobe`, `udevadm`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, `mkfs.ext4`, `fsck.fat`, `ntfsfix`, `fsck.exfat`, `e2fsck`, `badblocks`, `7z`, `mkisofs` (or `genisoimage`), `wimlib-imagex` (`wimtools`, to split >4 GiB `install.wim` for FAT32), `curl` (to fetch the UEFI:NTFS payload), `ms-sys` (BIOS boot code for MBR Windows sticks; bundled in the AppImage, otherwise from [ms-sys.sourceforge.net](https://ms-sys.sourceforge.net/): packaged in the AUR, Gentoo and NixOS but not Debian/Ubuntu/Fedora, so build it from source there; `/usr/local/bin` is searched even under `pkexec`), `syslinux` and GRUB with BIOS support (`grub-install` plus its `i386-pc` files) for BIOS boot of Linux ISOs
+- Runtime/test tools: `lsblk`, `sfdisk`, `wipefs`, `partprobe`, `udevadm`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, `mkfs.ext4`, `fsck.fat`, `ntfsfix`, `fsck.exfat`, `e2fsck`, `badblocks`, `7z`, `mkisofs` (or `genisoimage`), `wimlib-imagex` (`wimtools`, to split >4 GiB `install.wim` for FAT32), `curl` (to fetch the UEFI:NTFS payload), `ms-sys` (BIOS boot code for MBR Windows sticks; bundled in the AppImage, otherwise from [ms-sys.sourceforge.net](https://ms-sys.sourceforge.net/): packaged in the AUR, Gentoo and NixOS but not Debian/Ubuntu/Fedora, so build it from source there; `/usr/local/bin` is searched even under `pkexec`), `syslinux` and GRUB with BIOS support (`grub-install` plus its `i386-pc` files) for BIOS boot of Linux ISOs (both bundled in the AppImage)
 - Optional, for the boot tests: `qemu-system-x86_64` (SeaBIOS is built in) and OVMF (`edk2-ovmf` / `ovmf`) for UEFI
 - Native libs for `gpui`: `libxkbcommon`, `libxcb`, `libwayland`, `vulkan`, `fontconfig`, `freetype`, `openssl`, `zstd`, `alsa`, `glib`
 
@@ -193,7 +193,7 @@ Syslinux's `.c32` modules only work with the `ldlinux.sys` of the same release, 
 
 Live ISOs find their files again by volume label (`root=live:CDLABEL=…`, `archisolabel=…`, `search --label …`), but a FAT label holds only 11 upper-case characters: `Fedora-KDE-Live-42` becomes `FEDORA-KDE-`. For every Linux ISO-mode write (BIOS or UEFI), Rufix points those references in the boot configs at the drive's label. Menu titles are left alone.
 
-With the default `BIOS or UEFI` target, a missing `syslinux` or GRUB only means no BIOS boot (the plan says so and the drive boots on UEFI); a `BIOS (or UEFI-CSM)` target stops the write before the drive is touched. Syslinux and GRUB are installed on FAT only; the same `ERROR:`/UEFI-only rules as exFAT above apply to other file systems. ISOs that rely on symbolic links (Proxmox VE) can't be copied to FAT at all: write those in DD mode, as their makers say. Neither tool is bundled in the AppImage yet: install `syslinux`, and GRUB with BIOS support (`grub` on Arch, `grub-pc-bin` on Debian/Ubuntu, `grub2-pc-modules` on Fedora).
+With the default `BIOS or UEFI` target, a missing `syslinux` or GRUB only means no BIOS boot (the plan says so and the drive boots on UEFI); a `BIOS (or UEFI-CSM)` target stops the write before the drive is touched. Syslinux and GRUB are installed on FAT only; the same `ERROR:`/UEFI-only rules as exFAT above apply to other file systems. ISOs that rely on symbolic links (Proxmox VE) can't be copied to FAT at all: write those in DD mode, as their makers say. The AppImage carries both, built from pinned, hash-checked upstream releases: Syslinux 6.03 (`packaging/appimage/build-syslinux.sh`: the installer is compiled from source, the BIOS boot files are the release's own) and GRUB 2.14 for BIOS (`packaging/appimage/build-grub.sh`). CI boots both from the extracted AppImage on a RAM disk in QEMU. Other installs use the system's `syslinux`, and GRUB with BIOS support (`grub` on Arch, `grub-pc-bin` on Debian/Ubuntu, `grub2-pc-modules` on Fedora).
 
 ### RAM-Disk "Virtual USB" Test Suite (Root — Opt-In, No Hardware)
 
@@ -260,5 +260,6 @@ Ideas, bug reports, and pull requests against `main` are welcome! **Before start
 - [Unattend generator](https://github.com/cschneegans/unattend-generator) by Christoph Schneegans (MIT licensed) for unattended Windows XML reference concepts.
 - Rufix is licensed under the **MIT License**.
 - The AppImage bundles [ms-sys](https://ms-sys.sourceforge.net/) (GPL-2.0-or-later) as a separate, unmodified program; its licence and exact source tarball are in `usr/share/rufix/third-party/ms-sys/` inside the AppImage.
+- The AppImage also bundles [Syslinux](https://www.syslinux.org/) 6.03 (GPL-2.0-or-later) and [GNU GRUB](https://www.gnu.org/software/grub/) 2.14 for BIOS (GPL-3.0-or-later), likewise as separate, unmodified programs, with their licences and source tarballs in `usr/share/rufix/third-party/{syslinux,grub}/`.
 
 Rufix is not affiliated with Microsoft or Rufus.

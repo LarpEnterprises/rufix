@@ -915,8 +915,21 @@ fn ramdisk_mbr_windows_stick_boots_bootmgr_on_bios_in_qemu() {
 // ---------------------------------------------------------------------------
 
 fn require_linux_loader(loader: &rufix::linux_boot::LinuxLoader) {
+    use rufix::linux_boot::LinuxLoader;
     if let Some(missing) = rufix::linux_boot::missing_for(loader) {
         panic!("{} BIOS boot test needs {missing}", loader.name());
+    }
+    let (tool, data) = match loader {
+        LinuxLoader::Syslinux { .. } => (find_binary("syslinux"), rufix::linux_boot::syslinux_module_dir().unwrap()),
+        LinuxLoader::Grub { .. } => (rufix::linux_boot::grub_install().unwrap(), rufix::linux_boot::grub_bios_platform_dir().unwrap()),
+    };
+    println!("{}: {} with {}", loader.name(), tool.display(), data.display());
+    // CI runs this binary from inside the extracted AppImage to test what ships.
+    if std::env::var_os("RUFIX_EXPECT_BUNDLED").is_some() {
+        let exe = std::env::current_exe().unwrap();
+        let bin_dir = exe.parent().unwrap();
+        assert_eq!(tool.parent(), Some(bin_dir), "{} is not the bundled copy", tool.display());
+        assert!(data.starts_with(bin_dir.parent().unwrap().join("share/rufix")), "{} is not bundled", data.display());
     }
 }
 
@@ -943,7 +956,7 @@ fn make_isolinux_iso(dir: &Path, label: &str, marker: &str) -> PathBuf {
         .iter()
         .map(|n| modules.join(n))
         .find(|p| p.is_file())
-        .or_else(|| ["/usr/lib/ISOLINUX/isolinux.bin", "/usr/share/syslinux/isolinux.bin"].iter().map(PathBuf::from).find(|p| p.is_file()))
+        .or_else(|| ["/usr/lib/ISOLINUX/isolinux.bin", "/usr/lib/syslinux/bios/isolinux.bin", "/usr/share/syslinux/isolinux.bin"].iter().map(PathBuf::from).find(|p| p.is_file()))
         .expect("isolinux.bin");
     std::fs::copy(&isolinux_bin, stage.join("isolinux/isolinux.bin")).unwrap();
     // The menu needs libutil/libcom32 from the same release; the ISO's

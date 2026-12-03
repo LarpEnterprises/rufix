@@ -111,10 +111,7 @@ fn runs(program: &Path) -> bool {
 /// Directories holding Syslinux's BIOS modules (`ldlinux.c32` and friends)
 /// on common distributions, bundled copy first.
 fn syslinux_module_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(prefix) = std::env::current_exe().ok().and_then(|e| e.parent()?.parent().map(Path::to_path_buf)) {
-        dirs.push(prefix.join("share/rufix/syslinux"));
-    }
+    let mut dirs: Vec<PathBuf> = crate::writer::bundled_data_dir("syslinux").into_iter().collect();
     for d in ["/usr/lib/syslinux/bios", "/usr/lib/syslinux/modules/bios", "/usr/share/syslinux", "/usr/lib/syslinux"] {
         dirs.push(PathBuf::from(d));
     }
@@ -139,11 +136,12 @@ pub fn grub_install() -> Option<PathBuf> {
     GRUB_INSTALL_NAMES.iter().map(|n| find_binary(n)).find(|p| runs(p))
 }
 
-/// GRUB's BIOS (`i386-pc`) platform files, which `grub-install` needs.
+/// GRUB's BIOS (`i386-pc`) platform files, which `grub-install` needs. The
+/// AppImage's own copy comes first, matching its bundled `grub-install`.
 pub fn grub_bios_platform_dir() -> Option<PathBuf> {
-    ["/usr/lib/grub/i386-pc", "/usr/lib64/grub/i386-pc", "/usr/share/grub2/i386-pc"]
-        .iter()
-        .map(PathBuf::from)
+    crate::writer::bundled_data_dir("grub/i386-pc")
+        .into_iter()
+        .chain(["/usr/lib/grub/i386-pc", "/usr/lib64/grub/i386-pc", "/usr/share/grub2/i386-pc"].iter().map(PathBuf::from))
         .find(|d| d.join("kernel.img").is_file())
 }
 
@@ -265,11 +263,13 @@ pub fn write_mbr_code(disk: &str, code: &[u8]) -> Result<()> {
 /// `boot/grub/grub.cfg` hands over to it.
 pub fn install_grub(disk: &str, root: &Path, config: &str) -> Result<()> {
     let grub_install = grub_install().context("`grub-install` was not found")?;
+    let platform = grub_bios_platform_dir().context("GRUB's BIOS files (i386-pc) were not found")?;
     let boot = root.join("boot");
     let boot_arg = format!("--boot-directory={}", boot.display());
+    let dir_arg = format!("--directory={}", platform.display());
     run(
         &grub_install,
-        &["--target=i386-pc", &boot_arg, "--locales=", "--themes=", "--fonts=", "--force", disk],
+        &["--target=i386-pc", &dir_arg, &boot_arg, "--locales=", "--themes=", "--fonts=", "--force", disk],
     )?;
     let default_cfg = boot.join("grub/grub.cfg");
     if !default_cfg.exists() {

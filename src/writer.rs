@@ -94,8 +94,16 @@ pub fn last_percent(bytes: &[u8]) -> Option<u8> {
 
 /// Tools the AppImage ships next to the `rufix` binary. A copy beside the
 /// running executable wins over `$PATH`: under `pkexec` the AppImage stages
-/// `rufix` and these tools together in one private directory.
-const BUNDLED_TOOLS: &[&str] = &["ms-sys"];
+/// `rufix` and these tools together in one private `usr/bin`, with their data
+/// files in the matching `usr/share/rufix` (see [`bundled_data_dir`]).
+const BUNDLED_TOOLS: &[&str] = &["ms-sys", "syslinux", "grub-install"];
+
+/// `<prefix>/share/rufix/<name>` for the running executable at
+/// `<prefix>/bin/`: where the AppImage keeps bundled tools' data files.
+pub fn bundled_data_dir(name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.parent()?.join("share/rufix").join(name))
+}
 
 /// The bundled copy of `name` beside `exe`, if `name` is a bundled tool and
 /// the copy is there.
@@ -1798,11 +1806,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("rufix");
         assert_eq!(bundled_tool(&exe, "ms-sys"), None, "nothing staged yet");
-        for name in ["ms-sys", "sfdisk"] {
+        for name in ["ms-sys", "syslinux", "grub-install", "sfdisk"] {
             std::fs::write(dir.join(name), "#!/bin/sh\n").unwrap();
             std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         assert_eq!(bundled_tool(&exe, "ms-sys"), Some(dir.join("ms-sys")));
+        assert_eq!(bundled_tool(&exe, "syslinux"), Some(dir.join("syslinux")));
+        assert_eq!(bundled_tool(&exe, "grub-install"), Some(dir.join("grub-install")));
         assert_eq!(bundled_tool(&exe, "sfdisk"), None, "only bundled tools come from beside the exe");
         std::fs::remove_dir_all(&dir).unwrap();
     }
