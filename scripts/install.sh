@@ -45,7 +45,8 @@ BIN_DIR="$PREFIX/bin"
 LIB_DIR="$PREFIX/lib/rufix"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 APP_DIR="$DATA_HOME/applications"
-ICON_DIR="$DATA_HOME/icons/hicolor/scalable/apps"
+ICON_ROOT_DIR="$DATA_HOME/icons/hicolor"
+LEGACY_ICON_FILE="$ICON_ROOT_DIR/scalable/apps/rufix.svg"
 
 MODE="${RUFIX_INSTALL_MODE:-auto}"
 VERSION="${RUFIX_VERSION:-}"
@@ -405,24 +406,47 @@ EOF
 }
 
 install_desktop_entry() {
-    local desktop_src="$1" icon_src="$2" exec_path
+    local desktop_src="$1" icon_root="$2" exec_path size src target installed_any=0
 
     if [ ! -f "$desktop_src" ]; then
         printf 'warning: desktop entry not found at %s; skipping desktop integration.\n' "$desktop_src" >&2
         return 0
     fi
 
-    install -d "$APP_DIR" "$ICON_DIR"
+    install -d "$APP_DIR"
     # Use an absolute Exec path: rofi/launchers may inherit a PATH that does
     # not contain ~/.local/bin even when the interactive shell does.
     exec_path=$(printf '%s\n' "$BIN_DIR/rufix-gui" | sed -e 's/[\\&|]/\\&/g')
     sed -e "s|^Exec=.*|Exec=$exec_path|" "$desktop_src" > "$APP_DIR/rufix.desktop"
     chmod 0644 "$APP_DIR/rufix.desktop"
+    add_installed "$APP_DIR/rufix.desktop"
 
-    if [ -f "$icon_src" ]; then
-        install -m 644 "$icon_src" "$ICON_DIR/rufix.svg"
-    else
-        printf 'warning: application icon not found at %s; skipping icon.\n' "$icon_src" >&2
+    # Icons are shipped as PNGs at the standard hicolor sizes. Source builds
+    # keep them in packaging/appimage/icons/, an extracted AppImage in
+    # usr/share/icons/hicolor/<size>x<size>/apps/.
+    for size in 512 256 128 64 48 32; do
+        src="$icon_root/rufix-$size.png"
+        if [ ! -f "$src" ]; then
+            src="$icon_root/${size}x${size}/apps/rufix.png"
+        fi
+        if [ ! -f "$src" ]; then
+            continue
+        fi
+        target="$ICON_ROOT_DIR/${size}x${size}/apps"
+        install -d "$target"
+        install -m 644 "$src" "$target/rufix.png"
+        add_installed "$target/rufix.png"
+        installed_any=1
+    done
+
+    if [ "$installed_any" -eq 0 ]; then
+        printf 'warning: no application icons found under %s; skipping icon install.\n' "$icon_root" >&2
+    fi
+
+    # Drop the SVG icon older versions installed; it would win over the PNGs.
+    rm -f "$LEGACY_ICON_FILE"
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -f -t "$ICON_ROOT_DIR" >/dev/null 2>&1 || true
     fi
 
     if command -v desktop-file-validate >/dev/null 2>&1; then
@@ -468,13 +492,7 @@ install_from_source() {
     if [ "$INSTALL_DESKTOP" -eq 1 ]; then
         install_desktop_entry \
             "$REPO_ROOT/packaging/appimage/rufix.desktop" \
-            "$REPO_ROOT/packaging/appimage/rufix.svg"
-        if [ -f "$APP_DIR/rufix.desktop" ]; then
-            add_installed "$APP_DIR/rufix.desktop"
-        fi
-        if [ -f "$ICON_DIR/rufix.svg" ]; then
-            add_installed "$ICON_DIR/rufix.svg"
-        fi
+            "$REPO_ROOT/packaging/appimage/icons"
     fi
 
     version=$(workspace_version || true)
@@ -523,7 +541,7 @@ download_asset() {
 
 install_from_appimage() {
     local version tag asset base expected actual version_dir
-    local desktop_src icon_src
+    local desktop_src
 
     printf 'Mode: appimage (prebuilt release)\n'
 
@@ -626,16 +644,8 @@ EOF
 
     if [ "$INSTALL_DESKTOP" -eq 1 ]; then
         desktop_src="$version_dir/usr/share/applications/rufix.desktop"
-        icon_src="$version_dir/usr/share/icons/hicolor/scalable/apps/rufix.svg"
         [ -f "$desktop_src" ] || desktop_src="$version_dir/rufix.desktop"
-        [ -f "$icon_src" ] || icon_src="$version_dir/rufix.svg"
-        install_desktop_entry "$desktop_src" "$icon_src"
-        if [ -f "$APP_DIR/rufix.desktop" ]; then
-            add_installed "$APP_DIR/rufix.desktop"
-        fi
-        if [ -f "$ICON_DIR/rufix.svg" ]; then
-            add_installed "$ICON_DIR/rufix.svg"
-        fi
+        install_desktop_entry "$desktop_src" "$version_dir/usr/share/icons/hicolor"
     fi
 
     printf '\nInstalled:\n'
@@ -674,6 +684,7 @@ remove_managed_path() {
 }
 
 uninstall_rufix() {
+    local size icon_file
     printf 'Uninstalling Rufix from %s ...\n' "$PREFIX"
 
     remove_managed_path "$BIN_DIR/rufix"
@@ -689,9 +700,19 @@ uninstall_rufix() {
         printf 'removed: %s\n' "$APP_DIR/rufix.desktop"
     fi
 
-    if [ -f "$ICON_DIR/rufix.svg" ]; then
-        rm -f "$ICON_DIR/rufix.svg"
-        printf 'removed: %s\n' "$ICON_DIR/rufix.svg"
+    for size in 512 256 128 64 48 32; do
+        icon_file="$ICON_ROOT_DIR/${size}x${size}/apps/rufix.png"
+        if [ -f "$icon_file" ]; then
+            rm -f "$icon_file"
+            printf 'removed: %s\n' "$icon_file"
+        fi
+    done
+    if [ -f "$LEGACY_ICON_FILE" ]; then
+        rm -f "$LEGACY_ICON_FILE"
+        printf 'removed: %s\n' "$LEGACY_ICON_FILE"
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -f -t "$ICON_ROOT_DIR" >/dev/null 2>&1 || true
     fi
 
     if command -v update-desktop-database >/dev/null 2>&1; then
