@@ -62,13 +62,14 @@ Install the latest release AppImage for the current user — no `sudo`, no Rust 
 curl -fsSL https://raw.githubusercontent.com/LarpEnterprises/rufix/main/install | bash
 ```
 
-The installer downloads the AppImage from GitHub Releases, verifies its SHA-256 checksum, extracts it to `${PREFIX:-$HOME/.local}/lib/rufix` (so no `libfuse2` is needed), and creates the stable wrappers `rufix` and `rufix-gui` in `${PREFIX:-$HOME/.local}/bin` plus the desktop entry and icon.
+The installer is a single POSIX `sh` script, so it runs under `sh`, `dash`, `bash` and `zsh`. It downloads the AppImage from GitHub Releases, verifies its SHA-256 checksum, extracts it to `${PREFIX:-$HOME/.local}/lib/rufix` (so no `libfuse2` is needed), and creates the stable wrappers `rufix` and `rufix-gui` in `${PREFIX:-$HOME/.local}/bin` plus the desktop entry and icon.
 
 ```bash
 INSTALL_URL=https://raw.githubusercontent.com/LarpEnterprises/rufix/main/install
 
-# Latest release
+# Latest release (bash, zsh, sh and dash all work)
 curl -fsSL "$INSTALL_URL" | bash
+curl -fsSL "$INSTALL_URL" | zsh
 
 # Pin a specific release
 curl -fsSL "$INSTALL_URL" | bash -s -- --version 0.2.0
