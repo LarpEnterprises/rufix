@@ -17,7 +17,7 @@ See [docs/rufus-parity-spec.md](docs/rufus-parity-spec.md) for the complete cont
 | Area | Implemented Capabilities |
 |---|---|
 | **Drive Properties** | Removable USB discovery (`lsblk --json -b`), *List USB Hard Drives* toggle, sector-size tracking, automatic system-mount refusal (`/`, `/boot`, `/home`, etc.), *Save Drive to Image* (raw `.img` backup with `fsync`), *Boot selection* (`Non bootable`, `Disk or ISO image`, `MS-DOS`, `FreeDOS`, and advanced `Syslinux 4.x`/`6.x`, `ReactOS`, `Grub 2`, `Grub4DOS`, `UEFI:NTFS`), contextual *Image option* (`Standard Windows installation`, `Windows To Go`, Linux `Persistence` in MB), *Partition scheme* (`MBR`, `GPT`, `Super Floppy Disk`), *Target system* (`BIOS (or UEFI-CSM)`, `UEFI (non CSM)`, `BIOS or UEFI`). |
-| **Advanced Drive Properties** | *List USB Hard Drives*, *Add fixes for old BIOSes*, *Enable UEFI media validation*, *Allow dual UEFI/BIOS (Alt-E)*, *Expert mode* (unlocks S-Mode in WUE), optional `uefi-ntfs.img` override, extra drivers folder (`$WinPEDriver$`). |
+| **Advanced Drive Properties** | *List USB Hard Drives*, *Add fixes for old BIOSes*, *Enable UEFI media validation*, *Allow dual UEFI/BIOS (Alt-E)*, *Expert mode* (unlocks S-Mode in WUE), UEFI:NTFS boot partition built automatically (optional `uefi-ntfs.img` override), extra drivers folder (`$WinPEDriver$`). |
 | **Format Options** | *File system* (`FAT16`, `FAT32` / `Large FAT32` >32 GiB, `NTFS`, `UDF`, `exFAT`, `ext2`, `ext3`, `ext4`), Rufus-exact *Cluster size* tables masked by device sector size, FS-aware *Volume label* sanitization, *Quick format*, *Create extended label and icon files* (`autorun.inf`), *Check device for bad blocks* (`badblocks -w -s -v`: 1 pass, 2 passes, 4 passes SLC/MLC/TLC). |
 | **Image Inspection & Checksums (`#`)** | Detects UEFI/BIOS bootability, `ISOHybrid`, raw DD-only `.img`/`.vhd`/`.raw`, Windows install WIM/ESD files `>4 GiB`, Linux `casper`/Debian persistence layouts, architecture (`amd64`/`arm64`/`x86`); computes **MD5**, **SHA-1**, **SHA-256**, and **SHA-512** in a single streaming pass (`src/hash.rs`). |
 | **ISOHybrid Dialog** | Offers *Write in ISO Image mode (Recommended)* vs *Write in DD Image mode* before writing hybrid images (auto-selects DD mode for raw images). |
@@ -68,12 +68,13 @@ chmod +x Rufix-*.AppImage
 ### Option 2: Build from Source
 
 Workspace layout:
-- `.` (`rufix`) — core Rust library (`src/{options,rules,devices,iso,hash,wue,badblocks,writer,verify,wizard}.rs`) and CLI (`src/main.rs`)
+- `.` (`rufix`) — core Rust library (`src/{options,rules,devices,iso,hash,wue,badblocks,writer,verify,wizard,uefi_ntfs,fat12}.rs`) and CLI (`src/main.rs`)
 - `crates/rufix-gui` (`rufix-gui`) — clean dark-neutral GPUI desktop frontend (`src/{app,state,theme,main}.rs`)
 
 Prerequisites:
 - Rust toolchain (`cargo`)
-- Runtime/test tools: `lsblk`, `sfdisk`, `wipefs`, `partprobe`, `udevadm`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, `mkfs.ext4`, `fsck.fat`, `ntfsfix`, `fsck.exfat`, `e2fsck`, `badblocks`, `7z`, `mkisofs` (or `genisoimage`), `wimlib-imagex` (`wimtools`, to split >4 GiB `install.wim` for FAT32)
+- Runtime/test tools: `lsblk`, `sfdisk`, `wipefs`, `partprobe`, `udevadm`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, `mkfs.ext4`, `fsck.fat`, `ntfsfix`, `fsck.exfat`, `e2fsck`, `badblocks`, `7z`, `mkisofs` (or `genisoimage`), `wimlib-imagex` (`wimtools`, to split >4 GiB `install.wim` for FAT32), `curl` (to fetch the UEFI:NTFS payload)
+- Optional, for the UEFI:NTFS boot test: `qemu-system-x86_64` and OVMF (`edk2-ovmf` / `ovmf`)
 - Native libs for `gpui`: `libxkbcommon`, `libxcb`, `libwayland`, `vulkan`, `fontconfig`, `freetype`, `openssl`, `zstd`, `alsa`, `glib`
 
 ```bash
@@ -146,6 +147,26 @@ Requires `appimagetool` (in `PATH` or via `APPIMAGETOOL=/path/to/appimagetool`):
 
 Outputs `dist/Rufix-<version>-x86_64.AppImage` and `.sha256`.
 
+### UEFI:NTFS Boot Partition
+
+UEFI firmware usually reads only FAT, so an NTFS or exFAT stick gets a 1 MiB FAT partition at its end holding the [UEFI:NTFS](https://github.com/pbatard/uefi-ntfs) loader and NTFS/exFAT UEFI drivers. Rufix builds that partition itself (pure-Rust FAT12 writer, `src/fat12.rs`) from pinned upstream releases, checking every file's SHA-256 each time it is used:
+
+| File in partition | Source | License | Secure Boot |
+|---|---|---|---|
+| `efi/boot/boot{x64,ia32,aa64}.efi` | [pbatard/uefi-ntfs](https://github.com/pbatard/uefi-ntfs) v2.9 (`*_signed.efi`) | GPLv2 | Signed |
+| `efi/rufus/ntfs_{x64,ia32,aa64}.efi` | [pbatard/ntfs-3g](https://github.com/pbatard/ntfs-3g) 1.9 (`*_signed.efi`) | GPLv2 | Signed |
+| `efi/rufus/exfat_{x64,ia32,aa64}.efi` | [pbatard/efifs](https://github.com/pbatard/efifs) v1.13 | GPLv3 | **Not signed**: exFAT + UEFI:NTFS needs Secure Boot off |
+
+Rufix does not ship these binaries. They are downloaded once into `~/.cache/rufix/` and found there even when the write runs under `sudo`/`pkexec`. Writes download them automatically if needed, before the drive is touched. `--uefi-ntfs-img` still overrides everything.
+
+```bash
+rufix uefi-ntfs status                 # pinned versions, hashes, search path, cache state
+rufix uefi-ntfs fetch                  # pre-download as your user (no root)
+rufix uefi-ntfs build -o uefi-ntfs.img # write the 1 MiB partition image
+```
+
+`RUFIX_UEFI_NTFS_DIR` or `<prefix>/share/rufix/uefi-ntfs` can also supply the payload (same hash check).
+
 ### RAM-Disk "Virtual USB" Test Suite (Root — Opt-In, No Hardware)
 
 `tests/ramdisk_tests.rs` runs real partition/format/write/verify jobs against a loop device backed by a sparse file in RAM (`/dev/shm`, tmpfs). It covers everything a USB stick would except USB detection and flash-media quirks, without wearing out real hardware. Prefer it over the hardware suite for day-to-day testing.
@@ -153,7 +174,10 @@ Outputs `dist/Rufix-<version>-x86_64.AppImage` and `.sha256`.
 ```bash
 ./scripts/ramdisk-tests.sh            # builds as you, runs the test binary under sudo
 ./scripts/ramdisk-tests.sh wim        # only tests whose name contains "wim"
+./scripts/ramdisk-tests.sh uefi_ntfs  # NTFS + UEFI:NTFS writes, including a QEMU/OVMF boot
 ```
+
+The UEFI:NTFS boot test writes an NTFS stick whose `efi/boot/bootx64.efi` is a tiny marker app, then boots the RAM disk in QEMU with OVMF (no NTFS driver in firmware). It passes only if UEFI:NTFS starts from partition 2, loads the NTFS driver, and launches the marker from partition 1.
 
 Each test attaches its own loop device, refuses any device not backed by its own RAM file, and detaches and deletes it afterwards (even on failure). `RUFIX_RAMDISK_DIR` overrides the backing directory, which must be tmpfs.
 
@@ -177,7 +201,7 @@ Rufix follows SemVer (`0.MINOR.PATCH[-dev.N]`) defined in [AGENTS.md](AGENTS.md)
 - **`v0.2` — Rufus 4.17 Parity Engine, GPUI App & AppImage CI** 🚧 *(in progress on `main`)*
   - Rufus 4.17 option model & dynamic cascade rules (`src/options.rs`, `src/rules.rs`, **zero presets**), single-pass 4-hash calculator (`src/hash.rs`), `badblocks` integration, Linux persistence partition formatting, `save-image`, 12-option WUE XML engine (`src/wue.rs`), interactive terminal wizard (`src/wizard.rs`) with live write/extraction progress, clean dark-neutral GPUI desktop app (`crates/rufix-gui`) with WUE / Checksums `#` / ISOHybrid / Confirm modals, portable x86_64 AppImage CI.
 - **`v0.3` — Bundled Bootloaders, WIM Splitting & ISO Downloader**
-  - Bundled open-source `uefi-ntfs.img` builder/payload, automatic `install.wim` splitting for FAT32 (`wimlib`), Fido-style Windows ISO downloader + checksum database checks, FreeDOS / Syslinux / GRUB legacy BIOS MBR/PBR bootloader payloads, CA 2023 `boot.wim` patching.
+  - ✅ UEFI:NTFS partition builder (pinned, hash-checked upstream payload), ✅ automatic `install.wim` splitting for FAT32 (`wimlib`), Fido-style Windows ISO downloader + checksum database checks, FreeDOS / Syslinux / GRUB legacy BIOS MBR/PBR bootloader payloads, CA 2023 `boot.wim` patching.
 - **`v0.4` — Extended Unattend Customization & Config Import/Export**
   - Portable `.rufix.json` config import/export in GUI, extra unattended customization panels, Wi-Fi profiles, custom script hooks, raw XML escape hatch, and hardware-test polish.
 - **`v1.0` — Stable Release**
