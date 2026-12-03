@@ -175,6 +175,7 @@ fn format_options(
             quick_format: quick,
             ..Default::default()
         },
+        boot: None,
         dry_run: true,
     }
 }
@@ -493,6 +494,7 @@ fn execute_write_and_format_drive_only_refuse_system_mounts() {
         use_uefi_ntfs: false,
         uefi_ntfs_img: None,
         advanced_format: AdvancedFormatOptions::default(),
+        boot: None,
         dry_run: false,
     };
     let err = format_drive_only(&format_opts).unwrap_err();

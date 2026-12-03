@@ -340,6 +340,7 @@ fn ramdisk_format_matrix_passes_fsck() {
             use_uefi_ntfs: false,
             uefi_ntfs_img: None,
             advanced_format: AdvancedFormatOptions::default(),
+            boot: None,
             dry_run: false,
         };
         format_drive_only(&opts).unwrap_or_else(|e| panic!("{scheme:?}/{fs:?}: {e:#}"));
@@ -753,6 +754,7 @@ fn ramdisk_format_only_builds_uefi_ntfs_partition() {
             use_uefi_ntfs: true,
             uefi_ntfs_img: None,
             advanced_format: AdvancedFormatOptions::default(),
+            boot: None,
             dry_run: false,
         };
         format_drive_only(&opts).unwrap_or_else(|e| panic!("{scheme:?}/{fs:?}: {e:#}"));

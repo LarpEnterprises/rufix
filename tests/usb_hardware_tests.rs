@@ -118,6 +118,7 @@ fn format_usb(
         use_uefi_ntfs: uefi_img.is_some(),
         uefi_ntfs_img: uefi_img,
         advanced_format: AdvancedFormatOptions::default(),
+        boot: None,
         dry_run: false,
     };
     format_drive_only(&opts).expect("format_drive_only failed");

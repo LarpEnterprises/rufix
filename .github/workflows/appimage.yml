@@ -148,13 +148,15 @@ jobs:
           test -f /tmp/squashfs-root/usr/share/rufix/third-party/ms-sys/ms-sys-2.8.0.tar.gz
           # Bundled Syslinux and GRUB (BIOS boot of Linux ISOs), with their GPL sources.
           /tmp/squashfs-root/usr/bin/syslinux --version
+          /tmp/squashfs-root/usr/bin/syslinux4 --version
+          test -f /tmp/squashfs-root/usr/share/rufix/third-party/syslinux4/syslinux-4.07.tar.xz
           /tmp/squashfs-root/usr/bin/grub-install --version
           test -f /tmp/squashfs-root/usr/share/rufix/syslinux/ldlinux.c32
           test -f /tmp/squashfs-root/usr/share/rufix/syslinux/mbr.bin
           test -f /tmp/squashfs-root/usr/share/rufix/grub/i386-pc/normal.mod
           test -f /tmp/squashfs-root/usr/share/rufix/third-party/syslinux/syslinux-6.03.tar.xz
           test -f /tmp/squashfs-root/usr/share/rufix/third-party/grub/grub-2.14.tar.xz
-          ldd /tmp/squashfs-root/usr/bin/syslinux /tmp/squashfs-root/usr/bin/grub-install
+          ldd /tmp/squashfs-root/usr/bin/syslinux /tmp/squashfs-root/usr/bin/syslinux4 /tmp/squashfs-root/usr/bin/grub-install
 
       - name: Boot-test the bundled Syslinux and GRUB (RAM disk + QEMU)
         run: |

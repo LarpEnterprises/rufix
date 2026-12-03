@@ -96,7 +96,7 @@ pub fn last_percent(bytes: &[u8]) -> Option<u8> {
 /// running executable wins over `$PATH`: under `pkexec` the AppImage stages
 /// `rufix` and these tools together in one private `usr/bin`, with their data
 /// files in the matching `usr/share/rufix` (see [`bundled_data_dir`]).
-const BUNDLED_TOOLS: &[&str] = &["ms-sys", "syslinux", "grub-install"];
+const BUNDLED_TOOLS: &[&str] = &["ms-sys", "syslinux", "syslinux4", "grub-install"];
 
 /// `<prefix>/share/rufix/<name>` for the running executable at
 /// `<prefix>/bin/`: where the AppImage keeps bundled tools' data files.
@@ -228,6 +228,9 @@ pub struct FormatOnlyOptions {
     pub use_uefi_ntfs: bool,
     pub uefi_ntfs_img: Option<PathBuf>,
     pub advanced_format: AdvancedFormatOptions,
+    /// Boot loader to install after formatting (FreeDOS, Syslinux, ...);
+    /// `None` leaves the drive non-bootable.
+    pub boot: Option<crate::standalone_boot::Loader>,
     pub dry_run: bool,
 }
 
@@ -305,6 +308,7 @@ pub fn format_options_from_config(cfg: &RufusJobConfig, device: BlockDevice) -> 
         use_uefi_ntfs: cfg.uefi_ntfs_img.is_some() || cfg.boot_selection == BootSelection::UefiNtfs,
         uefi_ntfs_img: cfg.uefi_ntfs_img.clone(),
         advanced_format: cfg.advanced_format,
+        boot: crate::standalone_boot::Loader::for_selection(cfg.boot_selection),
         dry_run: cfg.dry_run,
     }
 }
@@ -401,6 +405,14 @@ pub fn build_format_plan(opts: &FormatOnlyOptions) -> Vec<WriteStep> {
         ),
     });
 
+    if let Some(loader) = opts.boot {
+        let detail = if opts.scheme == PartitionScheme::Mbr {
+            crate::standalone_boot::describe(loader, opts.filesystem)
+        } else {
+            format!("ERROR: {} boot needs an MBR partition scheme", loader.name())
+        };
+        steps.push(WriteStep { title: format!("Install {} boot loader", loader.name()), detail });
+    }
     if opts.advanced_format.create_extended_label_and_icon {
         steps.push(WriteStep {
             title: "Write extended label".into(),
@@ -1153,6 +1165,13 @@ pub fn format_drive_only_with_progress(
         return Ok(());
     }
 
+    if let Some(loader) = opts.boot {
+        if opts.scheme != PartitionScheme::Mbr {
+            anyhow::bail!("{} boot needs an MBR partition scheme", loader.name());
+        }
+        crate::standalone_boot::preflight(loader, opts.filesystem)?;
+    }
+
     ensure_root()?;
     if !mounted_devices(&opts.device).is_empty() {
         progress(WriteProgress::Phase("Unmounting existing partitions".into()));
@@ -1160,6 +1179,15 @@ pub fn format_drive_only_with_progress(
     unmount_child_partitions(&opts.device)?;
 
     let uefi_image = prepare_uefi_ntfs(opts.use_uefi_ntfs, opts.scheme, opts.uefi_ntfs_img.as_deref(), progress)?;
+    let boot_files = match opts.boot {
+        Some(loader) => {
+            progress(WriteProgress::Phase(format!("Preparing {} boot files", loader.name())));
+            Some(crate::standalone_boot::prepare(loader, opts.filesystem, &mut |msg| {
+                progress(WriteProgress::Phase(msg.into()))
+            })?)
+        }
+        None => None,
+    };
 
     if opts.advanced_format.check_bad_blocks {
         progress(WriteProgress::Phase("Checking device for bad blocks".into()));
@@ -1214,6 +1242,18 @@ pub fn format_drive_only_with_progress(
         opts.cluster_size,
         opts.device.sector_size,
     )?;
+
+    if let Some(prepared) = &boot_files {
+        progress(WriteProgress::Phase(format!("Installing {} boot loader", prepared.loader.name())));
+        crate::standalone_boot::install(
+            prepared,
+            &opts.device.path,
+            &target,
+            PART_ALIGN_SECTORS,
+            opts.filesystem,
+            &mut |action| mount_with_cleanup(&target, opts.filesystem, |dir| action(dir)),
+        )?;
+    }
 
     if opts.advanced_format.create_extended_label_and_icon {
         progress(WriteProgress::Phase("Writing extended volume label".into()));
@@ -1513,7 +1553,7 @@ pub fn execute_write_with_progress(
             }
             Some(crate::linux_boot::LinuxLoader::Grub { config }) => {
                 progress(WriteProgress::Phase("Installing GRUB (BIOS boot)".into()));
-                crate::linux_boot::install_grub(&opts.device.path, mount_dir, config)?;
+                crate::linux_boot::install_grub(&opts.device.path, mount_dir, Some(config))?;
             }
             None => {}
         }

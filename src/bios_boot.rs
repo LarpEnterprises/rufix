@@ -59,18 +59,59 @@ impl WindowsPbr {
         }
     }
 
-    /// BPB offset of the BIOS drive number.
-    fn drive_number_offset(self) -> usize {
+    /// The file system of the boot record, for patching it.
+    pub fn pbr_fs(self) -> PbrFs {
         match self {
-            Self::Ntfs => 0x24,
-            Self::Fat32 => 0x40,
+            Self::Ntfs => PbrFs::Ntfs,
+            Self::Fat32 => PbrFs::Fat32,
         }
     }
 
     fn name(self) -> &'static str {
+        self.pbr_fs().name()
+    }
+}
+
+/// File system of a partition boot record whose BPB Rufix patches with the
+/// partition's position (Windows, FreeDOS and ReactOS boot records alike).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PbrFs {
+    Fat16,
+    Fat32,
+    Ntfs,
+}
+
+impl PbrFs {
+    pub fn for_fs(fs: FileSystem) -> Option<Self> {
+        match fs {
+            FileSystem::Fat16 => Some(Self::Fat16),
+            FileSystem::Fat32 => Some(Self::Fat32),
+            FileSystem::Ntfs => Some(Self::Ntfs),
+            _ => None,
+        }
+    }
+
+    /// BPB offset of the BIOS drive number.
+    fn drive_number_offset(self) -> usize {
         match self {
-            Self::Ntfs => "NTFS",
+            Self::Ntfs | Self::Fat16 => 0x24,
+            Self::Fat32 => 0x40,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fat16 => "FAT16",
             Self::Fat32 => "FAT32",
+            Self::Ntfs => "NTFS",
+        }
+    }
+
+    fn matches(self, sector: &[u8; SECTOR]) -> bool {
+        match self {
+            Self::Ntfs => &sector[3..11] == b"NTFS    ",
+            Self::Fat32 => &sector[82..90] == b"FAT32   ",
+            Self::Fat16 => &sector[54..62] == b"FAT16   ",
         }
     }
 }
@@ -210,10 +251,11 @@ pub fn describe(plan: BiosBootPlan) -> Option<String> {
 pub fn install_windows_boot_code(disk: &str, part: &str, part_start_lba: u64, pbr: WindowsPbr) -> Result<()> {
     run_ms_sys(&["--force", "--mbr7", disk])?;
     run_ms_sys(&["--force", pbr.ms_sys_flag(), part])?;
-    fix_partition_info(part, part_start_lba, pbr)
+    fix_partition_info(part, part_start_lba, pbr.pbr_fs())
 }
 
-fn run_ms_sys(args: &[&str]) -> Result<()> {
+/// Run `ms-sys` with `args`, failing with its output if it fails.
+pub fn run_ms_sys(args: &[&str]) -> Result<()> {
     let exe = find_binary(MS_SYS);
     let out = Command::new(&exe)
         .args(args)
@@ -233,7 +275,7 @@ fn run_ms_sys(args: &[&str]) -> Result<()> {
 
 /// Write hidden sectors and the BIOS drive number into the boot record, and
 /// keep the backup boot sector (FAT32 and NTFS both have one) in step with it.
-fn fix_partition_info(part: &str, part_start_lba: u64, pbr: WindowsPbr) -> Result<()> {
+pub fn fix_partition_info(part: &str, part_start_lba: u64, pbr: PbrFs) -> Result<()> {
     let mut dev = OpenOptions::new()
         .read(true)
         .write(true)
@@ -241,7 +283,7 @@ fn fix_partition_info(part: &str, part_start_lba: u64, pbr: WindowsPbr) -> Resul
         .with_context(|| format!("cannot open {part}"))?;
     let mut sector = [0u8; SECTOR];
     dev.read_exact(&mut sector).with_context(|| format!("cannot read the boot record of {part}"))?;
-    let backup = patch_boot_sector(&mut sector, part_start_lba, pbr)?;
+    let backup = patch_boot_sector_for(&mut sector, part_start_lba, pbr)?;
     for lba in std::iter::once(0).chain(backup) {
         dev.seek(SeekFrom::Start(lba * SECTOR as u64))?;
         dev.write_all(&sector)?;
@@ -253,14 +295,15 @@ fn fix_partition_info(part: &str, part_start_lba: u64, pbr: WindowsPbr) -> Resul
 /// Patch a boot sector in place. Returns the backup boot sector (as a
 /// 512-byte sector number within the partition) to rewrite as well, if any.
 pub fn patch_boot_sector(sector: &mut [u8; SECTOR], part_start_lba: u64, pbr: WindowsPbr) -> Result<Option<u64>> {
+    patch_boot_sector_for(sector, part_start_lba, pbr.pbr_fs())
+}
+
+/// [`patch_boot_sector`] for any [`PbrFs`].
+pub fn patch_boot_sector_for(sector: &mut [u8; SECTOR], part_start_lba: u64, pbr: PbrFs) -> Result<Option<u64>> {
     if sector[510..512] != [0x55, 0xAA] {
         bail!("the partition has no boot sector signature");
     }
-    let oem_ok = match pbr {
-        WindowsPbr::Ntfs => &sector[3..11] == b"NTFS    ",
-        WindowsPbr::Fat32 => &sector[82..90] == b"FAT32   ",
-    };
-    if !oem_ok {
+    if !pbr.matches(sector) {
         bail!("the partition is not {} after formatting", pbr.name());
     }
     let bytes_per_sector = u16::from_le_bytes([sector[11], sector[12]]) as u64;
@@ -272,32 +315,29 @@ pub fn patch_boot_sector(sector: &mut [u8; SECTOR], part_start_lba: u64, pbr: Wi
     sector[HIDDEN_SECTORS_OFFSET..HIDDEN_SECTORS_OFFSET + 4].copy_from_slice(&hidden.to_le_bytes());
     sector[pbr.drive_number_offset()] = BIOS_DRIVE_HDD0;
     Ok(match pbr {
-        WindowsPbr::Fat32 => match u16::from_le_bytes([sector[50], sector[51]]) {
+        PbrFs::Fat16 => None,
+        PbrFs::Fat32 => match u16::from_le_bytes([sector[50], sector[51]]) {
             0 | 0xFFFF => None,
             bk => Some(bk as u64 * bytes_per_sector / SECTOR as u64),
         },
         // NTFS keeps its backup boot sector just past the volume, in the
         // partition's last sector; `ntfsfix` checks that it matches.
-        WindowsPbr::Ntfs => {
+        PbrFs::Ntfs => {
             let total = u64::from_le_bytes(sector[0x28..0x30].try_into().unwrap());
             (total > 0).then(|| total * bytes_per_sector / SECTOR as u64)
         }
     })
 }
 
-/// Refuse boot selections Rufix can't produce yet, instead of quietly making a
+/// Refuse boot selections Rufix can't produce, instead of quietly making a
 /// drive that doesn't boot.
 pub fn check_boot_selection_supported(sel: BootSelection) -> Result<()> {
     match sel {
-        BootSelection::NonBootable | BootSelection::DiskOrIsoImage | BootSelection::UefiNtfs => Ok(()),
         BootSelection::MsDos => bail!(
             "MS-DOS boot is not available: Rufus takes MS-DOS from Microsoft's own Windows \
-             files, which Rufix can't legally ship. Use FreeDOS instead once it's supported."
+             files, which Rufix can't legally ship. Use FreeDOS instead."
         ),
-        other => bail!(
-            "boot selection \"{}\" is not supported yet; it's planned for a 0.3.x release",
-            other.display_name()
-        ),
+        _ => Ok(()),
     }
 }
 
@@ -401,20 +441,21 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_boot_selections_refuse() {
-        for ok in [BootSelection::NonBootable, BootSelection::DiskOrIsoImage, BootSelection::UefiNtfs] {
-            assert!(check_boot_selection_supported(ok).is_ok());
+    fn only_ms_dos_is_refused() {
+        use BootSelection::*;
+        for ok in [NonBootable, DiskOrIsoImage, UefiNtfs, FreeDos, Syslinux4, Syslinux6, ReactOs, Grub2, Grub4Dos] {
+            assert!(check_boot_selection_supported(ok).is_ok(), "{ok:?}");
         }
-        for no in [
-            BootSelection::MsDos,
-            BootSelection::FreeDos,
-            BootSelection::Syslinux4,
-            BootSelection::Syslinux6,
-            BootSelection::ReactOs,
-            BootSelection::Grub2,
-            BootSelection::Grub4Dos,
-        ] {
-            assert!(check_boot_selection_supported(no).is_err(), "{no:?}");
-        }
+        assert!(check_boot_selection_supported(MsDos).unwrap_err().to_string().contains("FreeDOS"));
+    }
+
+    #[test]
+    fn patch_handles_fat16() {
+        let mut fat16 = sector(b"mkfs.fat", None);
+        fat16[54..62].copy_from_slice(b"FAT16   ");
+        assert_eq!(patch_boot_sector_for(&mut fat16, 2048, PbrFs::Fat16).unwrap(), None);
+        assert_eq!(&fat16[0x1C..0x20], &2048u32.to_le_bytes());
+        assert_eq!(fat16[0x24], 0x80);
+        assert!(patch_boot_sector_for(&mut fat16, 2048, PbrFs::Fat32).is_err());
     }
 }

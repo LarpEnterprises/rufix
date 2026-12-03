@@ -322,10 +322,15 @@ enum Commands {
         #[arg(long)]
         summary: bool,
     },
-    /// Format a drive only (partition + filesystem, no ISO written)
+    /// Format a drive only (partition + filesystem, no ISO written); with
+    /// --boot, also make it boot FreeDOS, Syslinux, GRUB, Grub4DOS or ReactOS
     Format {
         #[arg(long)]
         device: String,
+        /// Boot selection (default: non-bootable). The scheme, target and file
+        /// system are adjusted to what the selection allows, as in Rufus.
+        #[arg(long, value_enum)]
+        boot: Option<CliBoot>,
         #[arg(long, value_enum)]
         scheme: CliScheme,
         #[arg(long, value_enum)]
@@ -422,6 +427,23 @@ enum Commands {
         #[command(subcommand)]
         action: UefiNtfsAction,
     },
+    /// Show or download the pinned boot files of the FreeDOS, Grub4DOS and ReactOS boot selections
+    BootFiles {
+        #[command(subcommand)]
+        action: BootFilesAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum BootFilesAction {
+    /// Show the pinned files, the tools each boot selection needs, and what is missing
+    Status,
+    /// Download the pinned, hash-checked files into the user cache (no root needed)
+    Fetch {
+        /// Only this boot selection (default: all that download files)
+        #[arg(long, value_enum)]
+        boot: Option<CliBoot>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -472,6 +494,56 @@ fn confirm_destructive(device: &rufix::devices::BlockDevice, yes: bool, dry_run:
     io::stdin().read_line(&mut input)?;
     if input.trim() != device.name {
         anyhow::bail!("aborted");
+    }
+    Ok(())
+}
+
+fn run_boot_files(action: BootFilesAction) -> Result<()> {
+    use rufix::options::FileSystem;
+    use rufix::standalone_boot::{missing, Loader};
+    let mut log = |msg: &str| println!("{msg}");
+    match action {
+        BootFilesAction::Status => {
+            for loader in Loader::ALL {
+                println!("{}:", loader.name());
+                if let Some(set) = loader.payload() {
+                    println!("  Files: {}", set.description);
+                    for f in set.files {
+                        println!("    {:<12} {}  {}", f.image_path, &f.sha256[..16], f.url);
+                    }
+                    match set.find() {
+                        Some(dir) => println!("  Found: {}", dir.display()),
+                        None => println!("  Not downloaded yet: run `rufix boot-files fetch` (or it is downloaded at write time)"),
+                    }
+                }
+                let fs = if loader.supports(FileSystem::Fat32) { FileSystem::Fat32 } else { FileSystem::Fat16 };
+                let missing = missing(loader, fs);
+                if missing.is_empty() {
+                    println!("  Ready");
+                } else {
+                    for m in missing {
+                        println!("  Missing: {m}");
+                    }
+                }
+            }
+        }
+        BootFilesAction::Fetch { boot } => {
+            let loaders: Vec<Loader> = match boot {
+                Some(b) => vec![Loader::for_selection(b.into()).context("that boot selection installs no boot files")?],
+                None => Loader::ALL.to_vec(),
+            };
+            for loader in loaders {
+                let Some(set) = loader.payload() else {
+                    if boot.is_some() {
+                        println!("{} uses installed tools and downloads nothing.", loader.name());
+                    }
+                    continue;
+                };
+                let dir = set.user_cache_dir().context("HOME is not set")?;
+                set.fetch(&dir, &mut log)?;
+                println!("{} ready in {}", set.description, dir.display());
+            }
+        }
     }
     Ok(())
 }
@@ -626,6 +698,7 @@ fn main() -> Result<()> {
 
         Commands::Format {
             device,
+            boot,
             scheme,
             fs,
             label,
@@ -638,9 +711,14 @@ fn main() -> Result<()> {
             yes,
         } => {
             let dev = find_device(&device)?;
+            let boot_selection = boot.map(Into::into).unwrap_or(BootSelection::NonBootable);
+            if boot_selection == BootSelection::DiskOrIsoImage {
+                anyhow::bail!("to write an ISO or disk image, use `rufix write --iso ...`");
+            }
+            rufix::bios_boot::check_boot_selection_supported(boot_selection)?;
             let mut cfg = RufusJobConfig {
                 device_path: dev.path.clone(),
-                boot_selection: BootSelection::NonBootable,
+                boot_selection,
                 partition_scheme: scheme.into(),
                 file_system: fs.into(),
                 cluster_size: parse_cluster(cluster_size)?,
@@ -652,6 +730,7 @@ fn main() -> Result<()> {
                 dry_run,
                 ..Default::default()
             };
+            let fs_requested: rufix::options::FileSystem = fs.into();
             reconcile_config(&mut cfg, Some(&dev), None);
             if cfg.partition_scheme == PartitionScheme::SuperFloppyDisk {
                 cfg.file_system = fs.into();
@@ -660,7 +739,24 @@ fn main() -> Result<()> {
             let opts = format_options_from_config(&cfg, dev.clone());
             println!("=== Rufix Format Summary ===");
             println!("  Target: {} ({})", dev.path, format_bytes(dev.size_bytes));
-            println!("  Layout: {} / {} ({})", cfg.partition_scheme.display_name(), cfg.file_system.display_name(dev.size_bytes), cfg.cluster_size.display_name());
+            println!(
+                "  Layout: {} / {} / {} ({})",
+                cfg.boot_selection.display_name(),
+                cfg.partition_scheme.display_name(),
+                cfg.file_system.display_name(dev.size_bytes),
+                cfg.cluster_size.display_name()
+            );
+            if let Some(loader) = opts.boot {
+                if fs_requested != cfg.file_system {
+                    println!(
+                        "  Note:   {} boots from {}, not {}; using {}",
+                        loader.name(),
+                        cfg.file_system.display_name(dev.size_bytes),
+                        fs_requested.display_name(dev.size_bytes),
+                        cfg.file_system.display_name(dev.size_bytes)
+                    );
+                }
+            }
             for (i, step) in build_format_plan(&opts).iter().enumerate() {
                 println!("  {}. {} — {}", i + 1, step.title, step.detail);
             }
@@ -813,6 +909,7 @@ fn main() -> Result<()> {
         }
 
         Commands::UefiNtfs { action } => run_uefi_ntfs(action)?,
+        Commands::BootFiles { action } => run_boot_files(action)?,
     }
 
     Ok(())
