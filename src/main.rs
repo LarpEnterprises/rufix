@@ -747,6 +747,7 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
             reconcile_config(&mut cfg, Some(&dev), Some(&report));
+            rufix::bios_boot::check_boot_selection_supported(cfg.boot_selection)?;
 
             if cfg.wue.silent_install && !cfg.confirm_silent_wipe {
                 anyhow::bail!(

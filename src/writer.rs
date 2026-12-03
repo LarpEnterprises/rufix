@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 static MOUNT_SEQ: AtomicUsize = AtomicUsize::new(0);
 
+use crate::bios_boot::BiosBootPlan;
 use crate::devices::{format_bytes, refuse_system_device, BlockDevice};
 use crate::iso::IsoReport;
 use crate::options::{
@@ -500,6 +501,20 @@ pub fn build_write_plan(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> 
             sanitize_volume_label(&opts.label, opts.filesystem)
         ),
     });
+    match bios_boot_plan(opts, iso_report) {
+        BiosBootPlan::UnsupportedFs(fs) => steps.push(WriteStep {
+            title: "Write BIOS boot code".into(),
+            detail: format!("ERROR: BIOS boot of Windows needs NTFS or FAT32, not {fs:?}"),
+        }),
+        plan => {
+            if let Some(detail) = crate::bios_boot::describe(plan) {
+                steps.push(WriteStep {
+                    title: "Write BIOS boot code".into(),
+                    detail: format!("{detail} on {} and {part1}", opts.device.path),
+                });
+            }
+        }
+    }
     if opts.use_uefi_ntfs {
         let img = crate::uefi_ntfs::resolve_source(opts.uefi_ntfs_img.as_deref()).describe();
         steps.push(WriteStep {
@@ -1165,8 +1180,11 @@ pub fn format_drive_only_with_progress(
     Ok(())
 }
 
-/// Execute the write plan on Linux. Refuses system disks and requires root
-/// unless `--dry-run`.
+/// What BIOS boot code this write gets (see [`crate::bios_boot`]).
+pub fn bios_boot_plan(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> BiosBootPlan {
+    crate::bios_boot::plan_for_write(opts.write_mode, opts.scheme, opts.target, opts.filesystem, iso_report)
+}
+
 /// The install image (as listed inside the ISO) that this write must split
 /// into `.swm` parts, if any: ISO-mode FAT32 writes of an image whose only
 /// oversized file is a splittable `install.wim`.
@@ -1240,6 +1258,8 @@ pub fn execute_write_with_progress(
     refuse_system_device(&opts.device.path)?;
 
     check_large_files(opts, iso_report)?;
+    let bios_plan = bios_boot_plan(opts, iso_report);
+    crate::bios_boot::preflight(bios_plan)?;
 
     let plan = build_write_plan(opts, iso_report);
     if opts.dry_run {
@@ -1323,6 +1343,18 @@ pub fn execute_write_with_progress(
         let part2 = partition_path(&opts.device.path, 2);
         wait_for_partition_node(&part2, Duration::from_secs(10))?;
         write_dd_image_with_progress(&uefi_img.path, &part2, progress)?;
+    }
+
+    if let BiosBootPlan::Windows { pbr, required } = bios_plan {
+        if required || crate::bios_boot::ms_sys_available() {
+            progress(WriteProgress::Phase("Writing BIOS boot code (MBR and boot record)".into()));
+            crate::bios_boot::install_windows_boot_code(&opts.device.path, &target, PART_ALIGN_SECTORS, pbr)?;
+        } else {
+            progress(WriteProgress::Phase(format!(
+                "Skipping BIOS boot code: `{}` is not installed (the drive will boot on UEFI only)",
+                crate::bios_boot::MS_SYS
+            )));
+        }
     }
 
     if opts.persistence_mb() > 0 && opts.scheme != PartitionScheme::SuperFloppyDisk {
