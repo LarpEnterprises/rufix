@@ -5,7 +5,7 @@ set -eu
 #
 # Written in POSIX sh so the same file runs under sh, dash, bash and zsh.
 # Two modes, selected automatically:
-#   source   - the script sits next to a repository checkout (./install):
+#   source   - the script sits in a repository checkout (scripts/install.sh):
 #              build the workspace with cargo and install the binaries.
 #   appimage - the script is piped into a shell (curl ... | bash) or no
 #              checkout is around: download the prebuilt release AppImage,
@@ -25,6 +25,17 @@ case "${0##*/}" in
         fi
         ;;
 esac
+
+# The script may live in <repo>/scripts or directly in <repo>.
+REPO_ROOT=""
+if [ -n "$SCRIPT_DIR" ]; then
+    for candidate in "$SCRIPT_DIR" "$SCRIPT_DIR/.."; do
+        if [ -f "$candidate/Cargo.toml" ] && [ -f "$candidate/src/main.rs" ]; then
+            REPO_ROOT=$(cd "$candidate" && pwd)
+            break
+        fi
+    done
+fi
 
 REPO_SLUG="${RUFIX_REPO:-LarpEnterprises/rufix}"
 RELEASE_BASE_URL="${RUFIX_RELEASE_BASE_URL:-https://github.com/$REPO_SLUG/releases}"
@@ -50,7 +61,7 @@ GUI_RUNTIME_HINT="libxkbcommon0, libwayland-client0, libxcb1, libfontconfig1, li
 
 usage() {
     cat <<'EOF'
-Usage: ./install [OPTIONS]
+Usage: ./scripts/install.sh [OPTIONS]
        curl -fsSL <installer-url> | bash -s -- [OPTIONS]
        curl -fsSL <installer-url> | zsh -s -- [OPTIONS]
 
@@ -89,14 +100,14 @@ Environment:
                          (default: https://github.com/<repo>/releases)
 
 Examples:
-  curl -fsSL https://raw.githubusercontent.com/LarpEnterprises/rufix/main/install | bash
-  curl -fsSL https://raw.githubusercontent.com/LarpEnterprises/rufix/main/install | zsh
-  curl -fsSL https://raw.githubusercontent.com/LarpEnterprises/rufix/main/install \
+  curl -fsSL https://raw.githubusercontent.com/LarpEnterprises/rufix/main/scripts/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/LarpEnterprises/rufix/main/scripts/install.sh | zsh
+  curl -fsSL https://raw.githubusercontent.com/LarpEnterprises/rufix/main/scripts/install.sh \
       | bash -s -- --version 0.2.0
-  curl -fsSL https://raw.githubusercontent.com/LarpEnterprises/rufix/main/install \
+  curl -fsSL https://raw.githubusercontent.com/LarpEnterprises/rufix/main/scripts/install.sh \
       | bash -s -- --uninstall
-  ./install
-  PREFIX="$HOME/.local" ./install --no-desktop
+  ./scripts/install.sh
+  PREFIX="$HOME/.local" ./scripts/install.sh --no-desktop
 EOF
 }
 
@@ -105,7 +116,7 @@ EOF
 require_value() {
     if [ $# -lt 2 ]; then
         printf 'error: %s requires a value\n' "$1" >&2
-        printf "Try './install --help' for usage.\n" >&2
+        printf "Try './scripts/install.sh --help' for usage.\n" >&2
         exit 2
     fi
 }
@@ -137,7 +148,7 @@ while [ $# -gt 0 ]; do
         -h|--help) usage; exit 0 ;;
         *)
             printf 'error: unknown option: %s\n' "$1" >&2
-            printf "Try './install --help' for usage.\n" >&2
+            printf "Try './scripts/install.sh --help' for usage.\n" >&2
             exit 2
             ;;
     esac
@@ -223,17 +234,14 @@ is_version() {
 detect_mode() {
     case "$MODE" in
         auto)
-            if [ -n "$SCRIPT_DIR" ] \
-                && [ -f "$SCRIPT_DIR/Cargo.toml" ] \
-                && [ -f "$SCRIPT_DIR/src/main.rs" ]; then
+            if [ -n "$REPO_ROOT" ]; then
                 MODE=source
             else
                 MODE=appimage
             fi
             ;;
         source)
-            if [ -z "$SCRIPT_DIR" ] || [ ! -f "$SCRIPT_DIR/Cargo.toml" ] \
-                || [ ! -f "$SCRIPT_DIR/src/main.rs" ]; then
+            if [ -z "$REPO_ROOT" ]; then
                 printf "error: mode 'source' requires running the script from a repository checkout.\n" >&2
                 printf 'Pipe mode can only install the prebuilt AppImage.\n' >&2
                 exit 1
@@ -373,7 +381,7 @@ workspace_version() {
             print
             exit
         }
-    ' "$SCRIPT_DIR/Cargo.toml"
+    ' "$REPO_ROOT/Cargo.toml"
 }
 
 write_wrappers() {
@@ -430,37 +438,37 @@ install_desktop_entry() {
 install_from_source() {
     local version bin
 
-    printf 'Mode: source (building from %s)\n' "$SCRIPT_DIR"
+    printf 'Mode: source (building from %s)\n' "$REPO_ROOT"
     if [ "$SKIP_DEPS" -eq 1 ]; then
         printf 'Dependencies: checks skipped (--skip-deps).\n'
     else
         check_build_deps || exit 1
     fi
 
-    printf 'Building release binaries in %s ...\n' "$SCRIPT_DIR"
+    printf 'Building release binaries in %s ...\n' "$REPO_ROOT"
     (
-        cd "$SCRIPT_DIR"
+        cd "$REPO_ROOT"
         cargo build --release --workspace
     )
 
     for bin in rufix rufix-gui; do
-        if [ ! -x "$SCRIPT_DIR/target/release/$bin" ]; then
+        if [ ! -x "$REPO_ROOT/target/release/$bin" ]; then
             printf 'error: expected build artifact not found: target/release/%s\n' "$bin" >&2
             exit 1
         fi
     done
 
     install -d "$BIN_DIR"
-    install -m 755 "$SCRIPT_DIR/target/release/rufix" "$BIN_DIR/rufix"
-    install -m 755 "$SCRIPT_DIR/target/release/rufix-gui" "$BIN_DIR/rufix-gui"
+    install -m 755 "$REPO_ROOT/target/release/rufix" "$BIN_DIR/rufix"
+    install -m 755 "$REPO_ROOT/target/release/rufix-gui" "$BIN_DIR/rufix-gui"
 
     add_installed "$BIN_DIR/rufix"
     add_installed "$BIN_DIR/rufix-gui"
 
     if [ "$INSTALL_DESKTOP" -eq 1 ]; then
         install_desktop_entry \
-            "$SCRIPT_DIR/packaging/appimage/rufix.desktop" \
-            "$SCRIPT_DIR/packaging/appimage/rufix.svg"
+            "$REPO_ROOT/packaging/appimage/rufix.desktop" \
+            "$REPO_ROOT/packaging/appimage/rufix.svg"
         if [ -f "$APP_DIR/rufix.desktop" ]; then
             add_installed "$APP_DIR/rufix.desktop"
         fi
@@ -537,7 +545,7 @@ reached. Pass a version explicitly, for example:
 
     curl -fsSL <installer-url> | bash -s -- --version 0.2.0
 
-If you are working from a repository checkout, run './install' to build from
+If you are working from a repository checkout, run './scripts/install.sh' to build from
 source instead.
 EOF
             exit 1

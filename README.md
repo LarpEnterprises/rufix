@@ -59,13 +59,13 @@ See [docs/rufus-parity-spec.md](docs/rufus-parity-spec.md) for the complete cont
 Install the latest release AppImage for the current user — no `sudo`, no Rust toolchain, no build dependencies:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/LarpEnterprises/rufix/main/install | bash
+curl -fsSL https://raw.githubusercontent.com/LarpEnterprises/rufix/main/scripts/install.sh | bash
 ```
 
 The installer is a single POSIX `sh` script, so it runs under `sh`, `dash`, `bash` and `zsh`. It downloads the AppImage from GitHub Releases, verifies its SHA-256 checksum, extracts it to `${PREFIX:-$HOME/.local}/lib/rufix` (so no `libfuse2` is needed), and creates the stable wrappers `rufix` and `rufix-gui` in `${PREFIX:-$HOME/.local}/bin` plus the desktop entry and icon.
 
 ```bash
-INSTALL_URL=https://raw.githubusercontent.com/LarpEnterprises/rufix/main/install
+INSTALL_URL=https://raw.githubusercontent.com/LarpEnterprises/rufix/main/scripts/install.sh
 
 # Latest release (bash, zsh, sh and dash all work)
 curl -fsSL "$INSTALL_URL" | bash
@@ -81,12 +81,12 @@ curl -fsSL "$INSTALL_URL" | bash -s -- --no-desktop
 curl -fsSL "$INSTALL_URL" | bash -s -- --uninstall
 ```
 
-> **Note:** this path requires a published GitHub Release. Until the first `v*` tag exists, use `./install` from a checkout (Option 2).
+> **Note:** this path requires a published GitHub Release. Until the first `v*` tag exists, use `./scripts/install.sh` from a checkout (Option 2).
 
 Prefer not to pipe a script into bash? Download it first and inspect it:
 
 ```bash
-curl -fsSL -o rufix-install.sh https://raw.githubusercontent.com/LarpEnterprises/rufix/main/install
+curl -fsSL -o rufix-install.sh https://raw.githubusercontent.com/LarpEnterprises/rufix/main/scripts/install.sh
 less rufix-install.sh
 bash rufix-install.sh
 ```
@@ -98,17 +98,17 @@ Build and install Rufix for the current user from a repository clone, without `s
 ```bash
 git clone https://github.com/LarpEnterprises/rufix.git
 cd rufix
-./install
+./scripts/install.sh
 ```
 
 The script verifies build and runtime dependencies (Rust toolchain, `pkg-config` modules, USB/filesystem tools), builds the workspace in release mode, installs `rufix` and `rufix-gui` to `${PREFIX:-$HOME/.local}/bin`, and adds the desktop entry and icon under `${XDG_DATA_HOME:-$HOME/.local/share}`.
 
 ```bash
-PREFIX=/custom ./install   # install binaries into /custom/bin
-./install --skip-deps      # skip the dependency checks
-./install --no-desktop     # skip the .desktop entry and icon
-./install --uninstall      # remove the user-local installation
-./install --help           # show all options
+PREFIX=/custom ./scripts/install.sh   # install binaries into /custom/bin
+./scripts/install.sh --skip-deps      # skip the dependency checks
+./scripts/install.sh --no-desktop     # skip the .desktop entry and icon
+./scripts/install.sh --uninstall      # remove the user-local installation
+./scripts/install.sh --help           # show all options
 ```
 
 Running the same script through a pipe (`curl ... | bash`) switches to the prebuilt AppImage path automatically; force it with `--mode appimage`.
