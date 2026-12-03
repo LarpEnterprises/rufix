@@ -3,13 +3,11 @@ name: AppImage Build & Test
 on:
   push:
     branches:
-      - dev
       - main
     tags:
       - "v*"
   pull_request:
     branches:
-      - dev
       - main
   workflow_dispatch:
 
@@ -22,6 +20,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # CI never uses debug info; skipping it makes test builds faster and caches smaller.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   test:
@@ -60,6 +60,10 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          # Only main saves caches; PRs and tags restore main's. Keeps PR copies
+          # from evicting main's cache (GitHub allows 10 GB per repo).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run workspace test suite
         run: cargo test --workspace
@@ -67,7 +71,6 @@ jobs:
   build-appimage:
     name: Build x86_64 AppImage
     runs-on: ubuntu-22.04
-    needs: test
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -104,6 +107,10 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          # Only main saves caches; PRs and tags restore main's. Keeps PR copies
+          # from evicting main's cache (GitHub allows 10 GB per repo).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release binaries
         run: cargo build --release --workspace
@@ -139,8 +146,20 @@ jobs:
             dist/*.sha256
           retention-days: 30
 
-      - name: Publish GitHub Release assets on version tags
-        if: startsWith(github.ref, 'refs/tags/v')
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-22.04
+    # Tests and the AppImage build run in parallel; a release needs both to pass.
+    needs: [test, build-appimage]
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download AppImage artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: rufix-linux-x86_64-appimage
+          path: dist
+
+      - name: Publish GitHub Release assets
         uses: softprops/action-gh-release@v2
         with:
           files: |
