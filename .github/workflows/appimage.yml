@@ -162,8 +162,9 @@ jobs:
           # use exactly the bundled tools and boot files (RUFIX_EXPECT_BUNDLED
           # fails them if anything comes from the runner instead).
           sudo apt-get install -y --no-install-recommends qemu-system-x86 isolinux
-          cargo test --release --test ramdisk_tests --no-run 2>&1 | tee /tmp/ramdisk-build.log
-          bin=$(sed -n 's/.*Executable tests\/ramdisk_tests\.rs (\(.*\))/\1/p' /tmp/ramdisk-build.log | tail -n1)
+          bin=$(cargo test --release --test ramdisk_tests --no-run --message-format=json \
+            | jq -r 'select(.target.name == "ramdisk_tests" and .executable != null) | .executable' | tail -n1)
+          test -x "$bin"
           cp "$bin" /tmp/squashfs-root/usr/bin/ramdisk_tests
           sudo RUFIX_EXPECT_BUNDLED=1 /tmp/squashfs-root/usr/bin/ramdisk_tests \
             --ignored --test-threads=1 --nocapture isolinux_iso_boots grub_iso_boots
