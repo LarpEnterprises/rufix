@@ -56,7 +56,40 @@ Use concise Conventional Commit headers so release notes and changelogs remain c
 
 ---
 
-## 3. Clean-Room & Safety Rules
+## 3. Claiming Work: Push Early, Open a Draft PR
+
+Work that only exists on your machine is invisible. Others can't tell it's taken, so they either duplicate it or hold off. To avoid both, every piece of work is visible on GitHub from the start.
+
+**Before you start:**
+1. Check what's already taken: open PRs (drafts included) and assigned issues.
+   ```bash
+   gh pr list --state open
+   gh issue list --assignee "*"
+   ```
+2. If there's an issue for it, assign yourself (`gh issue edit <N> --add-assignee @me`). If there isn't, the draft PR below is your claim.
+
+**When you start (before writing much code):**
+1. Branch off `dev` as `wip/<github-user>/<short-topic>`, e.g. `wip/piske/wim-split`.
+2. Push it and open a **draft PR** against `dev`. An empty commit is fine:
+   ```bash
+   git switch -c wip/<github-user>/<short-topic> origin/dev
+   git commit --allow-empty -m "feat: start <short-topic>"
+   git push -u origin HEAD
+   gh pr create --draft --base dev --fill
+   ```
+3. Use a Conventional Commit title, and put `Closes #N` in the description if there's an issue. In a sentence or two, say what you're doing and what's out of scope, so others know where the edges are.
+
+**While you work:**
+- Push at the end of every session, even if it doesn't build yet. Draft PRs don't have to pass the checklist in section 5.
+- If you stop or change direction, say so in the PR and close it, so the work is free again.
+
+**Stale claims:** A draft PR or assigned issue with no push or comment for **14 days** is stale. Anyone may ask in the PR to take it over. If there's no reply within 3 days, they can take it, building on the existing branch where that makes sense.
+
+**When it's ready:** Run the checklist in section 5, then mark the PR ready for review (`gh pr ready`).
+
+---
+
+## 4. Clean-Room & Safety Rules
 
 1. **GPLv3 Clean-Room Boundary**: `/rufus/` (if present locally) is a read-only reference clone and is ignored by `.gitignore`. **Never** copy source code, icons, or binary blobs from `/rufus/` into Rufix.
 2. **Hardware Safety Guards**:
@@ -67,9 +100,9 @@ Use concise Conventional Commit headers so release notes and changelogs remain c
 
 ---
 
-## 4. Pre-Push Verification Checklist
+## 5. Pre-Push Verification Checklist
 
-Before committing and pushing to `dev`:
+Before pushing to `dev` or marking a PR ready for review (`wip/` branches with draft PRs are exempt):
 1. `cargo test --workspace` passes with zero errors.
 2. Any modified shell scripts pass `bash -n`.
 3. `packaging/appimage/rufix.desktop` passes `desktop-file-validate` (if available).
