@@ -1,5 +1,5 @@
 {
-  "_comment": "Official SHA-256 values Microsoft publishes under 'Verify your download' on https://www.microsoft.com/en-us/software-download/windows11 and /windows11arm64 (captured 2026-12-03). Languages use the download API's LocalizedLanguage names. See README 'Updating the checksum database'.",
+  "_comment": "Official SHA-256 values Microsoft publishes under 'Verify your download' on https://www.microsoft.com/en-us/software-download/windows11 and /windows11arm64. Languages use the download API's LocalizedLanguage names. Regenerate with scripts/update-iso-checksums.py; see README 'Updating the checksum database'.",
   "entries": [
     {
       "file_name": null,
