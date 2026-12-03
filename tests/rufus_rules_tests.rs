@@ -268,7 +268,8 @@ fn filesystem_matrix_covers_all_eight_types() {
         vec![Ntfs, Exfat]
     );
 
-    // >4 GiB file forces NTFS even on an otherwise FAT32-capable disk.
+    // A >4 GiB install.wim keeps NTFS first, but FAT32 stays available
+    // because the writer splits the WIM into .swm parts.
     let big = iso(true, true, true, true, false);
     assert_eq!(
         allowed_filesystems(
@@ -276,6 +277,37 @@ fn filesystem_matrix_covers_all_eight_types() {
             64 * GIB,
             TargetSystem::UefiNonCsm,
             Some(&big),
+            &ADV_DEFAULT,
+            &ImageOption::default()
+        ),
+        vec![Ntfs, Fat32]
+    );
+
+    // A >4 GiB solid install.esd cannot be split: NTFS is forced.
+    let mut big_esd = iso(true, true, true, true, false);
+    big_esd.install_image_path = Some("sources/install.esd".into());
+    big_esd.largest_file_path = Some("sources/install.esd".into());
+    assert_eq!(
+        allowed_filesystems(
+            BootSelection::DiskOrIsoImage,
+            64 * GIB,
+            TargetSystem::UefiNonCsm,
+            Some(&big_esd),
+            &ADV_DEFAULT,
+            &ImageOption::default()
+        ),
+        vec![Ntfs]
+    );
+
+    // Any other oversized file (not the install image) also forces NTFS.
+    let mut big_other = iso(true, true, true, true, false);
+    big_other.largest_file_path = Some("sources/huge.bin".into());
+    assert_eq!(
+        allowed_filesystems(
+            BootSelection::DiskOrIsoImage,
+            64 * GIB,
+            TargetSystem::UefiNonCsm,
+            Some(&big_other),
             &ADV_DEFAULT,
             &ImageOption::default()
         ),
@@ -563,4 +595,30 @@ fn checksum_vectors_cover_md5_sha1_sha256_sha512() {
     assert!(sums.sha512.starts_with("ddaf35a193617abacc417349ae204131"));
     assert_eq!(sums.sha512.len(), 128);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn reconcile_keeps_fat32_for_splittable_install_wim() {
+    let stick = disk(64 * GIB, 512);
+    let big = iso(true, true, true, true, false);
+    let mut cfg = RufusJobConfig {
+        boot_selection: BootSelection::DiskOrIsoImage,
+        partition_scheme: PartitionScheme::Gpt,
+        target_system: TargetSystem::UefiNonCsm,
+        file_system: FileSystem::Fat32,
+        ..Default::default()
+    };
+    reconcile_config(&mut cfg, Some(&stick), Some(&big));
+    assert_eq!(cfg.file_system, FileSystem::Fat32);
+
+    // The recommendation for such an image is still NTFS + UEFI:NTFS.
+    let rec = recommend_config_defaults(
+        BootSelection::DiskOrIsoImage,
+        Some(&stick),
+        Some(&big),
+        &ADV_DEFAULT,
+        &ImageOption::default(),
+    );
+    assert_eq!(rec.filesystem, FileSystem::Ntfs);
+    assert!(rec.needs_uefi_ntfs);
 }

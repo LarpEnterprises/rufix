@@ -174,8 +174,15 @@ pub fn allowed_filesystems(
             }
             let mut v = Vec::new();
             if has_4gb {
-                // FAT32 cannot hold a >4 GiB file: NTFS + UEFI:NTFS is forced.
+                // FAT32 cannot hold a >4 GiB file: NTFS + UEFI:NTFS stays the
+                // default, but FAT32 remains possible when the oversized file
+                // is an install.wim that the writer can split into .swm parts.
                 v.push(Ntfs);
+                if iso.is_some_and(|r| r.fat32_needs_wim_split())
+                    && (32 * MIB..2 * TIB).contains(&disk_size)
+                {
+                    v.push(Fat32);
+                }
             } else if target == TargetSystem::UefiNonCsm {
                 v.push(Fat32); // default for UEFI Windows without a 4 GiB file
                 v.push(Ntfs);

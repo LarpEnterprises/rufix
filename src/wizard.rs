@@ -468,9 +468,14 @@ fn print_iso_summary(report: &IsoReport) {
     }
     if report.has_4gb_file {
         println!(
-            "  Large file: {} ({}) — FAT32 needs NTFS + UEFI:NTFS",
+            "  Large file: {} ({}) — {}",
             report.largest_file_path.as_deref().unwrap_or("unknown"),
-            format_bytes(report.largest_file_size)
+            format_bytes(report.largest_file_size),
+            if report.fat32_needs_wim_split() {
+                "use NTFS + UEFI:NTFS, or FAT32 with install.wim split into .swm parts"
+            } else {
+                "too large for FAT32: use NTFS + UEFI:NTFS"
+            }
         );
     }
     if report.uses_casper || report.has_persistence {
@@ -687,7 +692,8 @@ fn configure_image_options(
 fn will_use_uefi_ntfs(cfg: &RufusJobConfig, report: Option<&IsoReport>) -> bool {
     cfg.uefi_ntfs_img.is_some()
         || cfg.boot_selection == BootSelection::UefiNtfs
-        || report.is_some_and(|report| report.needs_uefi_ntfs)
+        || (report.is_some_and(|report| report.needs_uefi_ntfs)
+            && matches!(cfg.file_system, FileSystem::Ntfs | FileSystem::Exfat))
         || ((cfg.file_system == FileSystem::Ntfs || cfg.file_system == FileSystem::Exfat)
             && matches!(
                 cfg.target_system,

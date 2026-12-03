@@ -97,6 +97,7 @@ Work that only exists on your machine is invisible. Others can't tell it's taken
 2. **Hardware Safety Guards**:
    - Never run destructive disk writes unless explicitly confirmed by the user or gated behind `#[ignore]` + `RUFIX_TEST_USB_DEVICE` in `tests/usb_hardware_tests.rs`.
    - Always assert `transport == "usb" || removable` and `!has_system_mount` before writing to any block device.
+   - Prefer the RAM-disk suite (`tests/ramdisk_tests.rs`, run with `./scripts/ramdisk-tests.sh`) for testing real writes: it uses tmpfs-backed loop devices that each test creates and destroys itself, so no physical drive is touched. Add new write/format/verify paths there first; save real USB runs for release checks and USB-specific behaviour.
 3. **Never Run `cargo` as Root**: Build binaries as a normal user first (`cargo test --no-run` / `cargo build`), then run only the compiled executable under `sudo` or `pkexec` if privileged disk access is needed.
 4. **Clear Build Cache**: Run `cargo clean` after finishing local verification so multi-gigabyte `target/` artifacts do not linger on disk.
 
