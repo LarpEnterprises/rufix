@@ -560,14 +560,17 @@ fn fat32_write_plan_splits_oversized_install_wim() {
     assert_eq!(wim_split_source(&opts, Some(&report)), Some("sources/install.wim"));
     let plan = build_write_plan(&opts, Some(&report));
     let extract = plan.iter().find(|s| s.title == "Extract ISO contents").unwrap();
-    assert!(extract.detail.contains("excluding sources/install.wim"), "{}", extract.detail);
+    if have_wimlib() {
+        assert!(extract.detail.contains("excluding sources/install.wim"), "{}", extract.detail);
+        check_large_files(&opts, Some(&report)).unwrap();
+    } else {
+        assert!(extract.detail.contains("ERROR") && extract.detail.contains("wimlib-imagex"), "{}", extract.detail);
+        assert!(check_large_files(&opts, Some(&report)).is_err());
+    }
     let split_idx = plan.iter().position(|s| s.title == "Split install.wim for FAT32").expect("split step");
     let extract_idx = plan.iter().position(|s| s.title == "Extract ISO contents").unwrap();
     assert_eq!(split_idx, extract_idx + 1);
     assert!(plan[split_idx].detail.contains("sources/install.swm"));
-    if have_wimlib() {
-        check_large_files(&opts, Some(&report)).unwrap();
-    }
 
     // NTFS and DD writes never split.
     let ntfs = write_options(&iso, fake_device("/dev/sdb", false), PartitionScheme::Gpt, FileSystem::Ntfs, true, WriteMode::IsoImage, 0);
