@@ -23,7 +23,9 @@ use crate::wue::{generate_unattend_xml, needs_winpe_pass};
 const GPT_BASIC_DATA_GUID: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
 const GPT_LINUX_FS_GUID: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
 const GPT_EFI_SYSTEM_GUID: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
-const FALLBACK_BIN_DIRS: &[&str] = &["/sbin", "/usr/sbin", "/bin", "/usr/bin"];
+// `/usr/local` too: pkexec resets PATH without it, and tools built from source
+// (like `ms-sys` on Debian/Ubuntu/Fedora) install there.
+const FALLBACK_BIN_DIRS: &[&str] = &["/sbin", "/usr/sbin", "/bin", "/usr/bin", "/usr/local/sbin", "/usr/local/bin"];
 const SECTOR_SIZE: u64 = 512;
 const PART_ALIGN_SECTORS: u64 = 2048; // 1 MiB
 const UEFI_NTFS_SECTORS: u64 = crate::uefi_ntfs::IMAGE_BYTES / SECTOR_SIZE; // 1 MiB
@@ -501,19 +503,14 @@ pub fn build_write_plan(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> 
             sanitize_volume_label(&opts.label, opts.filesystem)
         ),
     });
-    match bios_boot_plan(opts, iso_report) {
-        BiosBootPlan::UnsupportedFs(fs) => steps.push(WriteStep {
-            title: "Write BIOS boot code".into(),
-            detail: format!("ERROR: BIOS boot of Windows needs NTFS or FAT32, not {fs:?}"),
-        }),
-        plan => {
-            if let Some(detail) = crate::bios_boot::describe(plan) {
-                steps.push(WriteStep {
-                    title: "Write BIOS boot code".into(),
-                    detail: format!("{detail} on {} and {part1}", opts.device.path),
-                });
-            }
-        }
+    let bios_plan = bios_boot_plan(opts, iso_report);
+    if let Some(detail) = crate::bios_boot::describe(bios_plan) {
+        let detail = if matches!(bios_plan, BiosBootPlan::Windows { .. }) && !detail.starts_with("ERROR:") {
+            format!("{detail} on {} and {part1}", opts.device.path)
+        } else {
+            detail
+        };
+        steps.push(WriteStep { title: "Write BIOS boot code".into(), detail });
     }
     if opts.use_uefi_ntfs {
         let img = crate::uefi_ntfs::resolve_source(opts.uefi_ntfs_img.as_deref()).describe();

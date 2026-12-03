@@ -772,6 +772,7 @@ fn main() -> Result<()> {
             for (i, step) in build_write_plan(&opts, Some(&report)).iter().enumerate() {
                 println!("  {}. {} — {}", i + 1, step.title, step.detail);
             }
+            rufix::bios_boot::preflight(rufix::writer::bios_boot_plan(&opts, Some(&report)))?;
             confirm_destructive(&dev, yes, dry_run)?;
             execute_write(&opts, Some(&report))?;
             if !dry_run {

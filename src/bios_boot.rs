@@ -82,9 +82,12 @@ pub enum BiosBootPlan {
     /// the target is UEFI only: then the boot code is a bonus, written when
     /// `ms-sys` is installed and skipped (with a note) when it isn't.
     Windows { pbr: WindowsPbr, required: bool },
-    /// The user asked for BIOS boot, but the file system has no Windows boot
-    /// record Rufix can write.
+    /// The target is BIOS only, but the file system has no Windows boot
+    /// record Rufix can write: the write is refused.
     UnsupportedFs(FileSystem),
+    /// The target is "BIOS or UEFI" on a file system with no Windows boot
+    /// record: the drive gets no BIOS boot code and boots on UEFI only.
+    SkippedFs(FileSystem),
 }
 
 /// Decide what BIOS boot code an ISO-mode write gets.
@@ -100,10 +103,11 @@ pub fn plan_for_write(
         return BiosBootPlan::None;
     }
     let required = target != TargetSystem::UefiNonCsm;
-    match WindowsPbr::for_fs(fs) {
-        Some(pbr) => BiosBootPlan::Windows { pbr, required },
-        None if required => BiosBootPlan::UnsupportedFs(fs),
-        None => BiosBootPlan::None,
+    match (WindowsPbr::for_fs(fs), target) {
+        (Some(pbr), _) => BiosBootPlan::Windows { pbr, required },
+        (None, TargetSystem::BiosOrUefiCsm) => BiosBootPlan::UnsupportedFs(fs),
+        (None, TargetSystem::BiosOrUefi) => BiosBootPlan::SkippedFs(fs),
+        (None, TargetSystem::UefiNonCsm) => BiosBootPlan::None,
     }
 }
 
@@ -120,26 +124,35 @@ pub fn preflight(plan: BiosBootPlan) -> Result<()> {
     match plan {
         BiosBootPlan::Windows { required: true, .. } if !ms_sys_available() => bail!(
             "BIOS boot needs the `{MS_SYS}` tool, which was not found. Install it \
-             (https://ms-sys.sourceforge.net/, packaged as `ms-sys` on Arch/AUR and some \
-             other distributions), or choose \"UEFI (non CSM)\" as the target system."
+             (https://ms-sys.sourceforge.net/; packaged in the AUR, Gentoo and NixOS, \
+             otherwise build it from source), or choose \"UEFI (non CSM)\" as the target system."
         ),
         BiosBootPlan::UnsupportedFs(fs) => bail!(
             "BIOS boot of Windows needs NTFS or FAT32; {fs:?} has no Windows boot record \
-             Rufix can write. Choose NTFS or FAT32, or \"UEFI (non CSM)\" as the target system."
+             Rufix can write. Choose NTFS or FAT32, or a target system that includes UEFI."
         ),
         _ => Ok(()),
     }
 }
 
-/// Short description for write plans, or `None` when there is nothing to do.
+/// Short description for write plans, or `None` when there is nothing to
+/// say. Problems that will stop the write start with `ERROR:`.
 pub fn describe(plan: BiosBootPlan) -> Option<String> {
     match plan {
+        BiosBootPlan::Windows { required: true, .. } | BiosBootPlan::UnsupportedFs(_)
+            if preflight(plan).is_err() =>
+        {
+            Some(format!("ERROR: {}", preflight(plan).unwrap_err()))
+        }
         BiosBootPlan::Windows { pbr, required } => Some(format!(
             "Windows 7 MBR + {} NT6 boot record (bootmgr) via {MS_SYS}{}",
             pbr.name(),
             if required { "" } else { ", if installed" }
         )),
-        _ => None,
+        BiosBootPlan::SkippedFs(fs) => Some(format!(
+            "None: {fs:?} has no Windows boot record, so the drive boots on UEFI only"
+        )),
+        BiosBootPlan::UnsupportedFs(_) | BiosBootPlan::None => None,
     }
 }
 
@@ -274,7 +287,10 @@ mod tests {
         let mut linux = windows_iso();
         linux.is_windows_iso = false;
         assert_eq!(plan_for_write(iso, Mbr, BiosOrUefiCsm, Fat32, Some(&linux)), BiosBootPlan::None);
-        assert_eq!(plan_for_write(iso, Mbr, BiosOrUefi, Exfat, Some(&w)), BiosBootPlan::UnsupportedFs(Exfat));
+        assert_eq!(plan_for_write(iso, Mbr, BiosOrUefiCsm, Exfat, Some(&w)), BiosBootPlan::UnsupportedFs(Exfat));
+        assert_eq!(plan_for_write(iso, Mbr, BiosOrUefi, Exfat, Some(&w)), BiosBootPlan::SkippedFs(Exfat));
+        assert!(preflight(BiosBootPlan::SkippedFs(Exfat)).is_ok());
+        assert!(describe(BiosBootPlan::UnsupportedFs(Exfat)).unwrap().starts_with("ERROR:"));
         assert_eq!(plan_for_write(iso, Mbr, UefiNonCsm, Exfat, Some(&w)), BiosBootPlan::None);
         assert!(preflight(BiosBootPlan::UnsupportedFs(Exfat)).is_err());
     }

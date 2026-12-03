@@ -73,7 +73,7 @@ Workspace layout:
 
 Prerequisites:
 - Rust toolchain (`cargo`)
-- Runtime/test tools: `lsblk`, `sfdisk`, `wipefs`, `partprobe`, `udevadm`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, `mkfs.ext4`, `fsck.fat`, `ntfsfix`, `fsck.exfat`, `e2fsck`, `badblocks`, `7z`, `mkisofs` (or `genisoimage`), `wimlib-imagex` (`wimtools`, to split >4 GiB `install.wim` for FAT32), `curl` (to fetch the UEFI:NTFS payload), `ms-sys` (BIOS boot code for MBR Windows sticks; [ms-sys.sourceforge.net](https://ms-sys.sourceforge.net/), AUR `ms-sys`; not packaged by Debian/Ubuntu/Fedora, so build it from source there)
+- Runtime/test tools: `lsblk`, `sfdisk`, `wipefs`, `partprobe`, `udevadm`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, `mkfs.ext4`, `fsck.fat`, `ntfsfix`, `fsck.exfat`, `e2fsck`, `badblocks`, `7z`, `mkisofs` (or `genisoimage`), `wimlib-imagex` (`wimtools`, to split >4 GiB `install.wim` for FAT32), `curl` (to fetch the UEFI:NTFS payload), `ms-sys` (BIOS boot code for MBR Windows sticks; [ms-sys.sourceforge.net](https://ms-sys.sourceforge.net/), packaged in the AUR, Gentoo and NixOS but not Debian/Ubuntu/Fedora, so build it from source there; `/usr/local/bin` is searched even under `pkexec`)
 - Optional, for the boot tests: `qemu-system-x86_64` (SeaBIOS is built in) and OVMF (`edk2-ovmf` / `ovmf`) for UEFI
 - Native libs for `gpui`: `libxkbcommon`, `libxcb`, `libwayland`, `vulkan`, `fontconfig`, `freetype`, `openssl`, `zstd`, `alsa`, `glib`
 
@@ -178,7 +178,7 @@ rufix uefi-ntfs build -o uefi-ntfs.img # write the 1 MiB partition image
 
 Rufix then writes the partition's real start sector and BIOS drive number into the boot record (loop devices and some USB bridges don't report them to `mkfs`), and copies FAT32's boot sector to its backup.
 
-When the target system is `BIOS (or UEFI-CSM)` or `BIOS or UEFI`, a missing `ms-sys` stops the write before the drive is touched, and so does exFAT, which has no Windows boot record Rufix can write. With `UEFI (non CSM)` the boot code is added when `ms-sys` is installed and skipped otherwise. GPT, super floppy and DD-mode writes are left alone.
+When the target system is `BIOS (or UEFI-CSM)` or `BIOS or UEFI`, a missing `ms-sys` stops the write before the drive is touched (the plan shows it as an `ERROR:` step). exFAT has no Windows boot record Rufix can write: a BIOS-only target refuses it, and `BIOS or UEFI` writes it without BIOS boot code (UEFI only, via UEFI:NTFS). With `UEFI (non CSM)` the boot code is added when `ms-sys` is installed and skipped otherwise. GPT, super floppy and DD-mode writes are left alone.
 
 ### RAM-Disk "Virtual USB" Test Suite (Root — Opt-In, No Hardware)
 

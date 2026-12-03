@@ -682,3 +682,44 @@ fn uefi_ntfs_plan_builds_the_partition_when_no_image_is_given() {
     assert!(step.detail.contains(&rufix::uefi_ntfs::payload_description()), "{}", step.detail);
     assert!(!step.detail.contains("provide"), "{}", step.detail);
 }
+
+// ---------------------------------------------------------------------------
+// Legacy BIOS boot code
+// ---------------------------------------------------------------------------
+
+fn bios_step(opts: &WriteOptions, report: &IsoReport) -> Option<String> {
+    build_write_plan(opts, Some(report))
+        .into_iter()
+        .find(|s| s.title == "Write BIOS boot code")
+        .map(|s| s.detail)
+}
+
+#[test]
+fn mbr_windows_plans_show_bios_boot_code() {
+    let report = oversized_windows_report("sources/install.wim");
+    let iso = Path::new("/tmp/mock.iso");
+    let dev = || fake_device("/dev/sdz", false);
+    let opts = |scheme, fs, target, mode| {
+        let mut o = write_options(iso, dev(), scheme, fs, false, mode, 0);
+        o.target = target;
+        o
+    };
+    use FileSystem::*;
+    use PartitionScheme::*;
+    use TargetSystem::*;
+
+    let ntfs = bios_step(&opts(Mbr, Ntfs, BiosOrUefiCsm, WriteMode::IsoImage), &report).expect("MBR/NTFS step");
+    if rufix::bios_boot::ms_sys_available() {
+        assert!(ntfs.contains("NTFS NT6 boot record") && ntfs.contains("/dev/sdz1"), "{ntfs}");
+    } else {
+        assert!(ntfs.starts_with("ERROR:") && ntfs.contains("ms-sys"), "{ntfs}");
+    }
+    let exfat_bios = bios_step(&opts(Mbr, Exfat, BiosOrUefiCsm, WriteMode::IsoImage), &report).unwrap();
+    assert!(exfat_bios.starts_with("ERROR:"), "{exfat_bios}");
+    let exfat_dual = bios_step(&opts(Mbr, Exfat, BiosOrUefi, WriteMode::IsoImage), &report).unwrap();
+    assert!(exfat_dual.contains("UEFI only"), "{exfat_dual}");
+
+    assert!(bios_step(&opts(Gpt, Ntfs, BiosOrUefiCsm, WriteMode::IsoImage), &report).is_none());
+    assert!(bios_step(&opts(Mbr, Ntfs, BiosOrUefiCsm, WriteMode::DdImage), &report).is_none());
+    assert!(bios_step(&opts(Mbr, Exfat, UefiNonCsm, WriteMode::IsoImage), &report).is_none());
+}
