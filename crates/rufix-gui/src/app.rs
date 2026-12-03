@@ -374,7 +374,14 @@ impl RufixApp {
                             view.state.push_log(format!("SHA-256 {} ({verdict})", verified.sha256));
                             view.state.status_message = format!("Downloaded {}", verified.path.display());
                             view.state.download.finish(None);
-                            view.load_image(verified.path, cx);
+                            if view.state.is_running {
+                                view.state.push_log(format!(
+                                    "Downloaded {}; select it when the current write finishes.",
+                                    verified.path.display()
+                                ));
+                            } else {
+                                view.load_image(verified.path, cx);
+                            }
                         }
                         DlEvent::Done(Err(error)) => {
                             finished = true;
