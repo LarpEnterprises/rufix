@@ -64,7 +64,24 @@ chmod +x Rufix-*.AppImage
 ./Rufix-*.AppImage --cli inspect /path/to/Win11.iso --hash
 ```
 
-### Option 2: Build from Source
+### Option 2: Install (user-local)
+
+Build and install Rufix for the current user, without `sudo` and without writing outside your home directory:
+
+```bash
+./install
+```
+
+The script verifies build and runtime dependencies (Rust toolchain, `pkg-config` modules, USB/filesystem tools), builds the workspace in release mode, installs `rufix` and `rufix-gui` to `${PREFIX:-$HOME/.local}/bin`, and adds the desktop entry and icon under `${XDG_DATA_HOME:-$HOME/.local/share}`.
+
+```bash
+PREFIX=/custom ./install   # install binaries into /custom/bin
+./install --skip-deps      # skip the dependency checks
+./install --no-desktop     # skip the .desktop entry and icon
+./install --help           # show all options
+```
+
+### Option 3: Build from Source
 
 Workspace layout:
 - `.` (`rufix`) — core Rust library (`src/{options,rules,devices,iso,hash,wue,badblocks,writer,verify}.rs`) and CLI (`src/main.rs`)
