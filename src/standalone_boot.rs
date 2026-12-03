@@ -33,7 +33,7 @@ use crate::writer::find_binary;
 pub const SYSLINUX4: &str = "syslinux4";
 
 /// A boot loader installed by an ISO-less boot selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Loader {
     FreeDos,
     Syslinux4,
@@ -215,9 +215,27 @@ pub fn syslinux4() -> Option<PathBuf> {
     runs(&p, "--version").then_some(p)
 }
 
+/// (loader, file system) pairs found ready. The GUI asks on every redraw,
+/// and checking runs several programs; only "ready" is remembered, so a tool
+/// installed while Rufix runs is noticed at once.
+static READY: std::sync::Mutex<Vec<(Loader, FileSystem)>> = std::sync::Mutex::new(Vec::new());
+
 /// What is missing to install `loader` on `fs`: tools now, and the tools to
 /// fetch the payload when it isn't on disk yet.
 pub fn missing(loader: Loader, fs: FileSystem) -> Vec<String> {
+    if READY.lock().is_ok_and(|r| r.contains(&(loader, fs))) {
+        return Vec::new();
+    }
+    let missing = check_missing(loader, fs);
+    if missing.is_empty() {
+        if let Ok(mut r) = READY.lock() {
+            r.push((loader, fs));
+        }
+    }
+    missing
+}
+
+fn check_missing(loader: Loader, fs: FileSystem) -> Vec<String> {
     let mut missing = Vec::new();
     if !loader.supports(fs) {
         missing.push(format!("{} can't boot from {fs:?}", loader.name()));
