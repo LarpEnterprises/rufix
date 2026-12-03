@@ -73,7 +73,7 @@ Workspace layout:
 
 Prerequisites:
 - Rust toolchain (`cargo`)
-- Runtime/test tools: `lsblk`, `sfdisk`, `wipefs`, `partprobe`, `udevadm`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, `mkfs.ext4`, `fsck.fat`, `ntfsfix`, `fsck.exfat`, `e2fsck`, `badblocks`, `7z`, `mkisofs` (or `genisoimage`), `wimlib-imagex` (`wimtools`, to split >4 GiB `install.wim` for FAT32), `curl` (to fetch the UEFI:NTFS payload), `ms-sys` (BIOS boot code for MBR Windows sticks; [ms-sys.sourceforge.net](https://ms-sys.sourceforge.net/), packaged in the AUR, Gentoo and NixOS but not Debian/Ubuntu/Fedora, so build it from source there; `/usr/local/bin` is searched even under `pkexec`)
+- Runtime/test tools: `lsblk`, `sfdisk`, `wipefs`, `partprobe`, `udevadm`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, `mkfs.ext4`, `fsck.fat`, `ntfsfix`, `fsck.exfat`, `e2fsck`, `badblocks`, `7z`, `mkisofs` (or `genisoimage`), `wimlib-imagex` (`wimtools`, to split >4 GiB `install.wim` for FAT32), `curl` (to fetch the UEFI:NTFS payload), `ms-sys` (BIOS boot code for MBR Windows sticks; bundled in the AppImage, otherwise from [ms-sys.sourceforge.net](https://ms-sys.sourceforge.net/): packaged in the AUR, Gentoo and NixOS but not Debian/Ubuntu/Fedora, so build it from source there; `/usr/local/bin` is searched even under `pkexec`)
 - Optional, for the boot tests: `qemu-system-x86_64` (SeaBIOS is built in) and OVMF (`edk2-ovmf` / `ovmf`) for UEFI
 - Native libs for `gpui`: `libxkbcommon`, `libxcb`, `libwayland`, `vulkan`, `fontconfig`, `freetype`, `openssl`, `zstd`, `alsa`, `glib`
 
@@ -171,7 +171,7 @@ rufix uefi-ntfs build -o uefi-ntfs.img # write the 1 MiB partition image
 
 ### Legacy BIOS Boot
 
-`mkfs` leaves a "This is not a bootable disk" stub in each new file system, and a fresh partition table has no MBR boot code, so on its own an MBR stick only boots on UEFI. For ISO-mode Windows writes on MBR, Rufix runs [`ms-sys`](https://ms-sys.sourceforge.net/) after formatting to write:
+`mkfs` leaves a "This is not a bootable disk" stub in each new file system, and a fresh partition table has no MBR boot code, so on its own an MBR stick only boots on UEFI. For ISO-mode Windows writes on MBR, Rufix runs [`ms-sys`](https://ms-sys.sourceforge.net/) after formatting to write the boot code below. The AppImage carries its own `ms-sys` (2.8.0, built from the pinned, hash-checked upstream source by `packaging/appimage/build-ms-sys.sh`); other installs use the system's.
 
 - a Windows 7 MBR, which starts the active partition, and
 - a Windows NT6 boot record for that partition (NTFS or FAT32), which starts `\bootmgr`.
@@ -238,5 +238,6 @@ Ideas, bug reports, and pull requests against `main` are welcome! **Before start
 - [Rufus](https://github.com/pbatard/rufus) by Pete Batard — Rufix is an independent clean-room implementation inspired by Rufus's feature set and does **not** include Rufus GPLv3 code or binaries.
 - [Unattend generator](https://github.com/cschneegans/unattend-generator) by Christoph Schneegans (MIT licensed) for unattended Windows XML reference concepts.
 - Rufix is licensed under the **MIT License**.
+- The AppImage bundles [ms-sys](https://ms-sys.sourceforge.net/) (GPL-2.0-or-later) as a separate, unmodified program; its licence and exact source tarball are in `usr/share/rufix/third-party/ms-sys/` inside the AppImage.
 
 Rufix is not affiliated with Microsoft or Rufus.

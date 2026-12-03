@@ -138,6 +138,11 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE" --cli hash README.md | grep -q "SHA-256:"
           APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE" --cli wue --bypass-tpm-secureboot-ram --bypass-online-account --disable-data-collection | grep -q "<unattend"
           (cd dist && sha256sum -c *.sha256)
+          # Bundled ms-sys (BIOS boot records) runs, and its GPL source ships with it.
+          (cd /tmp && "$OLDPWD/$APPIMAGE" --appimage-extract >/dev/null)
+          /tmp/squashfs-root/usr/bin/ms-sys --version
+          test -f /tmp/squashfs-root/usr/share/rufix/third-party/ms-sys/COPYING
+          test -f /tmp/squashfs-root/usr/share/rufix/third-party/ms-sys/ms-sys-2.8.0.tar.gz
 
       - name: Upload AppImage artifact
         uses: actions/upload-artifact@v4

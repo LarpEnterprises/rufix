@@ -92,10 +92,25 @@ pub fn last_percent(bytes: &[u8]) -> Option<u8> {
     found
 }
 
+/// Tools the AppImage ships next to the `rufix` binary. A copy beside the
+/// running executable wins over `$PATH`: under `pkexec` the AppImage stages
+/// `rufix` and these tools together in one private directory.
+const BUNDLED_TOOLS: &[&str] = &["ms-sys"];
+
+/// The bundled copy of `name` beside `exe`, if `name` is a bundled tool and
+/// the copy is there.
+fn bundled_tool(exe: &Path, name: &str) -> Option<PathBuf> {
+    let sibling = exe.with_file_name(name);
+    (BUNDLED_TOOLS.contains(&name) && is_executable_file(&sibling)).then_some(sibling)
+}
+
 /// Locate an external utility even when `/sbin` is absent from `$PATH`.
 pub fn find_binary(name: &str) -> PathBuf {
     if name.contains(std::path::MAIN_SEPARATOR) {
         return PathBuf::from(name);
+    }
+    if let Some(bundled) = std::env::current_exe().ok().and_then(|exe| bundled_tool(&exe, name)) {
+        return bundled;
     }
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -1693,6 +1708,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("AUTORUN.INF")).unwrap(), shipped);
         assert!(!dir.join("autorun.inf").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_tools_are_found_beside_the_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rufix-bundled-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("rufix");
+        assert_eq!(bundled_tool(&exe, "ms-sys"), None, "nothing staged yet");
+        for name in ["ms-sys", "sfdisk"] {
+            std::fs::write(dir.join(name), "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(bundled_tool(&exe, "ms-sys"), Some(dir.join("ms-sys")));
+        assert_eq!(bundled_tool(&exe, "sfdisk"), None, "only bundled tools come from beside the exe");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
