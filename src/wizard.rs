@@ -779,9 +779,13 @@ fn configure_advanced_drive(
             .uefi_ntfs_img
             .as_ref()
             .map(|path| path.display().to_string());
-        println!("\nThis layout needs a `uefi-ntfs.img` UEFI:NTFS boot payload.");
+        println!(
+            "\nThis layout needs a UEFI:NTFS boot partition. Rufix builds it from {} \
+             (downloaded once and hash-checked); you can supply your own image instead.",
+            crate::uefi_ntfs::payload_description()
+        );
         if let Some(raw) = prompt_optional(
-            "UEFI:NTFS image path (empty = keep, '-' = clear)",
+            "Custom UEFI:NTFS image path (empty = keep, '-' = build automatically)",
             current.as_deref(),
         )? {
             let path = expand_path(&raw);
@@ -1112,7 +1116,7 @@ fn review(
             cfg.uefi_ntfs_img
                 .as_ref()
                 .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "REQUIRED BUT NOT PROVIDED".to_string())
+                .unwrap_or_else(|| crate::uefi_ntfs::resolve_source(None).describe())
         );
     }
     for line in wue_summary(&cfg.wue) {
@@ -1131,14 +1135,6 @@ fn review(
         println!("  {}. {} — {}", index + 1, step.title, step.detail);
     }
 
-    if will_use_uefi_ntfs(cfg, report) && cfg.uefi_ntfs_img.is_none() {
-        println!(
-            "\nWARNING: this layout needs a UEFI:NTFS boot payload, but no image was provided."
-        );
-        if !prompt_bool("Continue anyway? (the write will likely fail)", false)? {
-            bail!("aborted");
-        }
-    }
 
     if dry_run {
         return Ok(());
