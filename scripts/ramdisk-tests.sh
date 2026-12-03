@@ -33,4 +33,4 @@ if ! cargo run --quiet --bin rufix -- uefi-ntfs fetch >/dev/null; then
     echo "warning: could not fetch the UEFI:NTFS payload; the UEFI:NTFS tests will fail" >&2
 fi
 
-exec sudo --preserve-env=RUFIX_RAMDISK_DIR,RUFIX_TEST_ISO "$bin" --ignored --test-threads=1 --nocapture "$@"
+exec sudo --preserve-env=RUFIX_RAMDISK_DIR,RUFIX_TEST_ISO,RUFIX_TEST_LINUX_ISO,RUFIX_TEST_SCREENSHOT_DIR "$bin" --ignored --test-threads=1 --nocapture "$@"

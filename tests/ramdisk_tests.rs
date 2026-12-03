@@ -909,3 +909,283 @@ fn ramdisk_mbr_windows_stick_boots_bootmgr_on_bios_in_qemu() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Linux ISOs: Syslinux / GRUB for BIOS
+// ---------------------------------------------------------------------------
+
+fn require_linux_loader(loader: &rufix::linux_boot::LinuxLoader) {
+    if let Some(missing) = rufix::linux_boot::missing_for(loader) {
+        panic!("{} BIOS boot test needs {missing}", loader.name());
+    }
+}
+
+/// Write options for a Linux ISO the way the GUI sets them up: MBR, "BIOS or
+/// UEFI", FAT32 and the ISO's own label (which FAT then shortens).
+fn linux_write_opts(iso: &Path, report: &IsoReport, device: BlockDevice) -> WriteOptions {
+    let mut opts = write_opts(iso, device, FileSystem::Fat32);
+    opts.scheme = PartitionScheme::Mbr;
+    opts.target = if report.has_efi_boot { TargetSystem::BiosOrUefi } else { TargetSystem::BiosOrUefiCsm };
+    opts.label = report.volume_label.clone().unwrap_or_else(|| "RUFIX".into());
+    opts.image_option = ImageOption::Persistence { size_mb: 0 };
+    opts
+}
+
+/// A small ISOLINUX ISO. Its menu (menu.c32) shows `marker` as its title on
+/// COM1, and refers to the ISO by label the way live ISOs do.
+/// It ships a stale `menu.c32` that a write must replace.
+fn make_isolinux_iso(dir: &Path, label: &str, marker: &str) -> PathBuf {
+    let stage = dir.join("isolinux-stage");
+    std::fs::create_dir_all(stage.join("isolinux")).unwrap();
+    std::fs::create_dir_all(stage.join("EFI/BOOT")).unwrap();
+    let modules = rufix::linux_boot::syslinux_module_dir().expect("Syslinux BIOS modules");
+    let isolinux_bin = ["isolinux.bin"]
+        .iter()
+        .map(|n| modules.join(n))
+        .find(|p| p.is_file())
+        .or_else(|| ["/usr/lib/ISOLINUX/isolinux.bin", "/usr/share/syslinux/isolinux.bin"].iter().map(PathBuf::from).find(|p| p.is_file()))
+        .expect("isolinux.bin");
+    std::fs::copy(&isolinux_bin, stage.join("isolinux/isolinux.bin")).unwrap();
+    // The menu needs libutil/libcom32 from the same release; the ISO's
+    // menu.c32 itself is stale and only works once a write replaces it.
+    for lib in ["libutil.c32", "libcom32.c32"] {
+        std::fs::copy(modules.join(lib), stage.join("isolinux").join(lib)).unwrap();
+    }
+    std::fs::write(stage.join("isolinux/menu.c32"), b"STALE MODULE FROM ANOTHER SYSLINUX RELEASE").unwrap();
+    std::fs::write(
+        stage.join("isolinux/isolinux.cfg"),
+        format!(
+            "SERIAL 0 115200\nUI menu.c32\nMENU TITLE {marker}\nTIMEOUT 600\nDEFAULT live\nLABEL live\n  \
+             MENU LABEL Live\n  KERNEL /casper/vmlinuz\n  APPEND root=live:CDLABEL={label} rd.live.image quiet\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(stage.join("EFI/BOOT/BOOTX64.EFI"), b"MOCK EFI LOADER").unwrap();
+    let iso = dir.join("mock-isolinux.iso");
+    run(
+        "mkisofs",
+        &[
+            "-quiet", "-R", "-J", "-V", label, "-b", "isolinux/isolinux.bin", "-c", "isolinux/boot.cat",
+            "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table", "-o", iso.to_str().unwrap(),
+            stage.to_str().unwrap(),
+        ],
+    );
+    iso
+}
+
+/// A small GRUB ISO laid out like Fedora's (config in `boot/grub2`). Its
+/// menu prints `marker` on COM1 only if `search --label` finds the stick.
+fn make_grub_iso(dir: &Path, label: &str, marker: &str) -> PathBuf {
+    let stage = dir.join("grub-stage");
+    std::fs::create_dir_all(stage.join("boot/x86_64/loader")).unwrap();
+    std::fs::create_dir_all(stage.join("boot/grub2")).unwrap();
+    std::fs::create_dir_all(stage.join("EFI/BOOT")).unwrap();
+    std::fs::write(stage.join("boot/x86_64/loader/eltorito.img"), b"MOCK GRUB ELTORITO IMAGE").unwrap();
+    std::fs::write(
+        stage.join("boot/grub2/grub.cfg"),
+        format!(
+            "serial --unit=0 --speed=115200\nterminal_input serial\nterminal_output serial\n\
+             if search --no-floppy --set=root --label '{label}'; then\n  echo {marker}\nelse\n  \
+             echo RUFIX-GRUB-LABEL-NOT-FOUND\nfi\nsleep 60\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(stage.join("EFI/BOOT/BOOTX64.EFI"), b"MOCK EFI LOADER").unwrap();
+    let iso = dir.join("mock-grub.iso");
+    run("mkisofs", &["-quiet", "-R", "-J", "-V", label, "-o", iso.to_str().unwrap(), stage.to_str().unwrap()]);
+    iso
+}
+
+/// An ISOLINUX ISO written in ISO mode boots on BIOS through Syslinux: the
+/// config is found, its menu module runs, the ISO's stale module is replaced and the label
+/// reference follows the (shortened) FAT label.
+#[test]
+#[ignore]
+fn ramdisk_isolinux_iso_boots_syslinux_on_bios_in_qemu() {
+    require_root!();
+    require_linux_loader(&rufix::linux_boot::LinuxLoader::Syslinux { dir: String::new() });
+    let marker = "RUFIX-SYSLINUX-MENU-OK";
+    let label = "Rufix-Linux-Test-Live";
+    let work = RamDir::new();
+    let iso = make_isolinux_iso(&work.path, label, marker);
+    let report = inspect_iso(&iso, false).unwrap();
+    assert!(report.has_bios_boot && !report.is_windows_iso, "{report:?}");
+    assert_eq!(report.recommended_scheme, PartitionScheme::Mbr);
+
+    let disk = RamDisk::new(GIB);
+    let opts = linux_write_opts(&iso, &report, disk.device());
+    execute_write(&opts, Some(&report)).unwrap_or_else(|e| panic!("write failed: {e:#}"));
+    assert_no_leftover_image_mounts();
+    let part = disk.part(1);
+    check_fs(&part, FileSystem::Fat32);
+    let stick_label = run("blkid", &["-o", "value", "-s", "LABEL", &part]).trim().to_string();
+    assert_eq!(stick_label, "RUFIX-LINUX");
+    {
+        let usb = Mounted::new(&part, FileSystem::Fat32, &work.path);
+        let dir = usb.path.join("isolinux");
+        assert!(dir.join("ldlinux.sys").is_file(), "ldlinux.sys missing");
+        let modules = rufix::linux_boot::syslinux_module_dir().unwrap();
+        assert_eq!(std::fs::read(dir.join("menu.c32")).unwrap(), std::fs::read(modules.join("menu.c32")).unwrap());
+        let cfg = std::fs::read_to_string(dir.join("syslinux.cfg")).expect("syslinux.cfg");
+        assert!(cfg.contains("root=live:CDLABEL=RUFIX-LINUX rd.live.image"), "{cfg}");
+    }
+    let mbr = read_prefix(&disk.dev, 512);
+    let syslinux_mbr = std::fs::read(rufix::linux_boot::syslinux_mbr().unwrap()).unwrap();
+    assert_eq!(&mbr[..440], &syslinux_mbr[..440.min(syslinux_mbr.len())], "MBR is not Syslinux's");
+    assert_eq!(mbr[446], 0x80, "partition 1 is not active");
+
+    run("sync", &[]);
+    match boot_in_qemu_bios(&disk.backing, &work.path, marker) {
+        Ok(_) => println!("Syslinux loaded its config on BIOS"),
+        Err(log) => panic!("{marker} never appeared on COM1:\n{log}"),
+    }
+}
+
+/// A GRUB ISO with its config in `boot/grub2` (as Fedora's) boots on BIOS
+/// through GRUB, and its `search --label` finds the stick.
+#[test]
+#[ignore]
+fn ramdisk_grub_iso_boots_grub_on_bios_in_qemu() {
+    require_root!();
+    require_linux_loader(&rufix::linux_boot::LinuxLoader::Grub { config: String::new() });
+    let marker = "RUFIX-GRUB-LABEL-OK";
+    let work = RamDir::new();
+    let iso = make_grub_iso(&work.path, "Rufix-Grub-Test-Live", marker);
+    let report = inspect_iso(&iso, false).unwrap();
+    assert!(report.has_bios_boot && !report.is_windows_iso, "{report:?}");
+
+    let disk = RamDisk::new(GIB);
+    let opts = linux_write_opts(&iso, &report, disk.device());
+    execute_write(&opts, Some(&report)).unwrap_or_else(|e| panic!("write failed: {e:#}"));
+    assert_no_leftover_image_mounts();
+    let part = disk.part(1);
+    check_fs(&part, FileSystem::Fat32);
+    {
+        let usb = Mounted::new(&part, FileSystem::Fat32, &work.path);
+        assert!(usb.path.join("boot/grub/i386-pc/normal.mod").is_file(), "GRUB modules missing");
+        let stub = std::fs::read_to_string(usb.path.join("boot/grub/grub.cfg")).expect("stub grub.cfg");
+        assert!(stub.contains("configfile /boot/grub2/grub.cfg"), "{stub}");
+        let cfg = std::fs::read_to_string(usb.path.join("boot/grub2/grub.cfg")).unwrap();
+        assert!(cfg.contains("--label 'RUFIX-GRUB-'"), "{cfg}");
+    }
+
+    run("sync", &[]);
+    match boot_in_qemu_bios(&disk.backing, &work.path, marker) {
+        Ok(_) => println!("GRUB found the stick by label on BIOS"),
+        Err(log) => panic!("{marker} never appeared on COM1:\n{log}"),
+    }
+}
+
+/// Boot `backing` on SeaBIOS for `secs` seconds, saving PNG screenshots
+/// (through QMP) at the given second marks into `shots`. Returns false if
+/// the machine reset or stopped early: a loader crash, with `-no-reboot`.
+fn boot_in_qemu_bios_screenshots(backing: &Path, work: &Path, shots: &Path, name: &str, marks: &[u64]) -> bool {
+    use std::io::BufRead;
+    use std::os::unix::net::UnixStream;
+    let sock = work.join("qmp.sock");
+    let mut child = Command::new("qemu-system-x86_64")
+        .args(["-machine", "pc", "-accel", "kvm", "-accel", "tcg", "-m", "2048", "-smp", "2"])
+        .args(["-display", "none", "-nic", "none", "-no-reboot"])
+        .arg("-qmp")
+        .arg(format!("unix:{},server=on,wait=off", sock.display()))
+        .arg("-drive")
+        .arg(format!("file={},format=raw,if=ide,snapshot=on", backing.display()))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("cannot start qemu-system-x86_64");
+    let started = std::time::Instant::now();
+    let stream = (0..50)
+        .find_map(|_| {
+            UnixStream::connect(&sock).ok().or_else(|| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                None
+            })
+        })
+        .expect("cannot connect to QMP");
+    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+    let mut writer = stream;
+    let mut line = String::new();
+    let mut qmp = |cmd: String| -> bool {
+        if writeln!(writer, "{cmd}").is_err() {
+            return false;
+        }
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return false;
+            }
+            if line.contains("\"return\"") || line.contains("\"error\"") {
+                return line.contains("\"return\"");
+            }
+        }
+    };
+    let _ = qmp(String::from(r#"{"execute":"qmp_capabilities"}"#));
+    let mut alive = true;
+    for &mark in marks {
+        while started.elapsed().as_secs() < mark {
+            if child.try_wait().ok().flatten().is_some() {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        if !alive {
+            break;
+        }
+        let png = shots.join(format!("{name}-{mark:03}s.png"));
+        let ok = qmp(format!(
+            r#"{{"execute":"screendump","arguments":{{"filename":"{}","format":"png"}}}}"#,
+            png.display()
+        ));
+        if !ok {
+            alive = false;
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    alive
+}
+
+/// A real Linux ISO (`RUFIX_TEST_LINUX_ISO`, several separated by `:`)
+/// written in ISO mode: the write succeeds, the right BIOS loader is
+/// installed, and the stick runs on SeaBIOS for 90 seconds without the
+/// machine resetting. Screenshots along the way go to
+/// `RUFIX_TEST_SCREENSHOT_DIR` (default: the RAM work dir, discarded) for a
+/// person to check that the boot menu and the live system come up.
+#[test]
+#[ignore]
+fn ramdisk_real_linux_iso_boots_on_bios_in_qemu() {
+    require_root!();
+    let Some(list) = std::env::var_os("RUFIX_TEST_LINUX_ISO") else {
+        eprintln!("skipping: set RUFIX_TEST_LINUX_ISO=/path/to/linux.iso[:more.iso] to run it");
+        return;
+    };
+    let mut failures = Vec::new();
+    for iso in std::env::split_paths(&list) {
+        let name = iso.file_stem().unwrap().to_string_lossy().into_owned();
+        let report = inspect_iso(&iso, false).expect("inspect_iso failed");
+        let loader = rufix::linux_boot::detect_loader_in_iso(&iso).unwrap().expect("no BIOS loader detected");
+        let disk = RamDisk::new((std::fs::metadata(&iso).unwrap().len() / GIB + 2) * GIB);
+        let work = RamDir::new();
+        let shots = std::env::var_os("RUFIX_TEST_SCREENSHOT_DIR").map(PathBuf::from).unwrap_or_else(|| work.path.clone());
+        let started = std::time::Instant::now();
+        let opts = linux_write_opts(&iso, &report, disk.device());
+        if let Err(e) = execute_write(&opts, Some(&report)) {
+            failures.push(format!("{name}: write failed: {e:#}"));
+            continue;
+        }
+        assert_no_leftover_image_mounts();
+        check_fs(&disk.part(1), FileSystem::Fat32);
+        let written = started.elapsed();
+        run("sync", &[]);
+        let alive = boot_in_qemu_bios_screenshots(&disk.backing, &work.path, &shots, &name, &[5, 15, 30, 60, 90]);
+        println!("== {name}: {} loader, written in {written:.0?}, still running after 90 s: {alive}", loader.name());
+        if !alive {
+            failures.push(format!("{name}: the machine reset or stopped during boot"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
