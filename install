@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$SCRIPT_DIR"
+
+PREFIX="${PREFIX:-$HOME/.local}"
+BIN_DIR="$PREFIX/bin"
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+
+SKIP_DEPS=0
+INSTALL_DESKTOP=1
+
+usage() {
+    cat <<'EOF'
+Usage: ./install [OPTIONS]
+
+Build Rufix from source and install it for the current user.
+
+Installs `rufix` and `rufix-gui` to PREFIX/bin (default: ~/.local/bin),
+plus the desktop entry and icon unless --no-desktop is given. No sudo and
+no writes outside the user's home directory are required.
+
+Options:
+  --skip-deps    Skip dependency checks (commands and pkg-config modules)
+  --no-desktop   Do not install the .desktop entry or the application icon
+  -h, --help     Show this help and exit
+
+Environment:
+  PREFIX         Install prefix (default: ~/.local), e.g. PREFIX=/custom ./install
+  XDG_DATA_HOME  Data directory for desktop entry and icon (default: ~/.local/share)
+
+Examples:
+  ./install
+  PREFIX="$HOME/.local" ./install --no-desktop
+  ./install --skip-deps
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --skip-deps) SKIP_DEPS=1 ;;
+        --no-desktop) INSTALL_DESKTOP=0 ;;
+        -h|--help) usage; exit 0 ;;
+        *)
+            echo "error: unknown option: $1" >&2
+            echo "Try './install --help' for usage." >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+    cat >&2 <<'EOF'
+error: do not run this installer as root.
+
+Rufix installs into the current user's bin directory (default: ~/.local/bin),
+so root is neither needed nor wanted. Run it as your normal user instead:
+
+    ./install
+EOF
+    exit 1
+fi
+
+# --- Dependency checks ------------------------------------------------------
+
+REQUIRED_CMDS=(
+    cargo rustc pkg-config
+    7z lsblk sfdisk wipefs partprobe udevadm pkexec
+)
+
+RUNTIME_CMDS=(
+    mkfs.fat mkfs.ntfs mkfs.exfat mkfs.ext4
+    fsck.fat ntfsfix fsck.exfat e2fsck badblocks
+)
+
+# pkg-config module -> distro package hint
+PKG_MODULES=(xkbcommon wayland-client xcb fontconfig freetype2 openssl libzstd alsa glib-2.0)
+declare -A PKG_HINTS=(
+    [xkbcommon]="libxkbcommon-dev (Fedora: libxkbcommon-devel)"
+    [wayland-client]="libwayland-dev (Fedora: wayland-devel)"
+    [xcb]="libxcb1-dev (Fedora: libxcb-devel)"
+    [fontconfig]="libfontconfig1-dev (Fedora: fontconfig-devel)"
+    [freetype2]="libfreetype6-dev (Fedora: freetype-devel)"
+    [openssl]="libssl-dev (Fedora: openssl-devel)"
+    [libzstd]="libzstd-dev (Fedora: libzstd-devel)"
+    [alsa]="libasound2-dev (Fedora: alsa-lib-devel)"
+    [glib-2.0]="libglib2.0-dev (Fedora: glib2-devel)"
+)
+
+declare -A CMD_HINTS=(
+    [cargo]="rustup / rust (cargo)"
+    [rustc]="rustup / rust (rustc)"
+    [pkg-config]="pkg-config"
+    [7z]="p7zip-full (Fedora: p7zip)"
+    [lsblk]="util-linux"
+    [sfdisk]="util-linux"
+    [wipefs]="util-linux"
+    [partprobe]="parted"
+    [udevadm]="systemd / udev"
+    [pkexec]="polkit (polkitd, Fedora: polkit)"
+    [mkfs.fat]="dosfstools"
+    [mkfs.ntfs]="ntfs-3g"
+    [fsck.fat]="dosfstools"
+    [ntfsfix]="ntfs-3g"
+    [mkfs.exfat]="exfatprogs (or exfat-utils)"
+    [fsck.exfat]="exfatprogs (or exfat-utils)"
+    [mkfs.ext4]="e2fsprogs"
+    [e2fsck]="e2fsprogs"
+    [badblocks]="e2fsprogs"
+)
+
+check_deps() {
+    local -a missing_required=()
+    local -a missing_runtime=()
+    local -a missing_pkgs=()
+    local cmd module
+
+    for cmd in "${REQUIRED_CMDS[@]}"; do
+        command -v "$cmd" >/dev/null 2>&1 || missing_required+=("$cmd")
+    done
+
+    for cmd in "${RUNTIME_CMDS[@]}"; do
+        command -v "$cmd" >/dev/null 2>&1 || missing_runtime+=("$cmd")
+    done
+
+    if command -v pkg-config >/dev/null 2>&1; then
+        for module in "${PKG_MODULES[@]}"; do
+            pkg-config --exists "$module" 2>/dev/null || missing_pkgs+=("$module")
+        done
+    else
+        for module in "${PKG_MODULES[@]}"; do
+            missing_pkgs+=("$module")
+        done
+    fi
+
+    if [ ${#missing_required[@]} -eq 0 ] && [ ${#missing_runtime[@]} -eq 0 ] && [ ${#missing_pkgs[@]} -eq 0 ]; then
+        echo "Dependencies: all checks passed."
+        return 0
+    fi
+
+    if [ ${#missing_runtime[@]} -gt 0 ]; then
+        echo "warning: missing runtime filesystem tool(s) — needed only when writing/verifying drives:" >&2
+        for cmd in "${missing_runtime[@]}"; do
+            echo "  - $cmd  (install: ${CMD_HINTS[$cmd]:-unknown})" >&2
+        done
+    fi
+
+    if [ ${#missing_required[@]} -gt 0 ] || [ ${#missing_pkgs[@]} -gt 0 ]; then
+        echo "" >&2
+        echo "error: missing build/runtime requirements:" >&2
+        for cmd in "${missing_required[@]}"; do
+            echo "  - command: $cmd  (install: ${CMD_HINTS[$cmd]:-unknown})" >&2
+        done
+        for module in "${missing_pkgs[@]}"; do
+            echo "  - pkg-config: $module  (install: ${PKG_HINTS[$module]:-unknown})" >&2
+        done
+        echo "" >&2
+        echo "Install the packages above (or rerun with --skip-deps to bypass these checks)." >&2
+        return 1
+    fi
+
+    return 0
+}
+
+if [ "$SKIP_DEPS" -eq 1 ]; then
+    echo "Dependencies: checks skipped (--skip-deps)."
+else
+    check_deps || exit 1
+fi
+
+# --- Build ------------------------------------------------------------------
+
+echo "Building release binaries in $REPO_ROOT ..."
+(
+    cd "$REPO_ROOT"
+    cargo build --release --workspace
+)
+
+for bin in rufix rufix-gui; do
+    if [ ! -x "$REPO_ROOT/target/release/$bin" ]; then
+        echo "error: expected build artifact not found: target/release/$bin" >&2
+        exit 1
+    fi
+done
+
+# --- Install binaries -------------------------------------------------------
+
+install -d "$BIN_DIR"
+install -m 755 "$REPO_ROOT/target/release/rufix" "$BIN_DIR/rufix"
+install -m 755 "$REPO_ROOT/target/release/rufix-gui" "$BIN_DIR/rufix-gui"
+
+INSTALLED_PATHS=("$BIN_DIR/rufix" "$BIN_DIR/rufix-gui")
+
+# --- Desktop entry and icon -------------------------------------------------
+
+if [ "$INSTALL_DESKTOP" -eq 1 ]; then
+    APP_DIR="$DATA_HOME/applications"
+    ICON_DIR="$DATA_HOME/icons/hicolor/scalable/apps"
+    install -d "$APP_DIR" "$ICON_DIR"
+    # Use an absolute Exec path: rofi/launchers may inherit a PATH that does
+    # not contain ~/.local/bin even when the interactive shell does.
+    sed -e "s|^Exec=.*|Exec=$BIN_DIR/rufix-gui|" \
+        "$REPO_ROOT/packaging/appimage/rufix.desktop" > "$APP_DIR/rufix.desktop"
+    chmod 0644 "$APP_DIR/rufix.desktop"
+    install -m 644 "$REPO_ROOT/packaging/appimage/rufix.svg" "$ICON_DIR/rufix.svg"
+    INSTALLED_PATHS+=("$APP_DIR/rufix.desktop" "$ICON_DIR/rufix.svg")
+
+    if command -v desktop-file-validate >/dev/null 2>&1; then
+        desktop-file-validate "$APP_DIR/rufix.desktop" || true
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
+    fi
+fi
+
+# --- Summary ----------------------------------------------------------------
+
+echo ""
+echo "Installed:"
+for path in "${INSTALLED_PATHS[@]}"; do
+    echo "  $path"
+done
+
+case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *)
+        echo ""
+        echo "note: $BIN_DIR is not in your PATH. Add it with:"
+        echo "  export PATH=\"$BIN_DIR:\$PATH\""
+        ;;
+esac
+
+echo ""
+echo "Run 'rufix --help' for the CLI or launch 'rufix-gui' from your app menu."

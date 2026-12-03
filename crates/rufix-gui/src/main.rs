@@ -2,6 +2,7 @@
 //! Windows USB drives from an ISO, with built-in unattended setup options.
 
 mod app;
+mod components;
 mod state;
 mod theme;
 
