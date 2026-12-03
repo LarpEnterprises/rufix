@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="packaging/logo/rufix-logo.png" width="240" alt="Rufix logo: a white USB stick with an ASCII-art Tux printed on it">
+</p>
+
 # Rufix
 
 [![AppImage Build & Test](https://github.com/LarpEnterprises/rufix/actions/workflows/appimage.yml/badge.svg?branch=main)](https://github.com/LarpEnterprises/rufix/actions/workflows/appimage.yml)

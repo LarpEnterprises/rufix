@@ -49,8 +49,7 @@ trap cleanup EXIT
 APPDIR="$BUILD_TMP/Rufix.AppDir"
 mkdir -p \
     "$APPDIR/usr/bin" \
-    "$APPDIR/usr/share/applications" \
-    "$APPDIR/usr/share/icons/hicolor/scalable/apps"
+    "$APPDIR/usr/share/applications"
 
 cp "$SCRIPT_DIR/AppRun" "$APPDIR/AppRun"
 chmod 0755 "$APPDIR/AppRun"
@@ -58,9 +57,15 @@ chmod 0755 "$APPDIR/AppRun"
 cp "$SCRIPT_DIR/rufix.desktop" "$APPDIR/rufix.desktop"
 cp "$SCRIPT_DIR/rufix.desktop" "$APPDIR/usr/share/applications/rufix.desktop"
 
-cp "$SCRIPT_DIR/rufix.svg" "$APPDIR/rufix.svg"
-cp "$SCRIPT_DIR/rufix.svg" "$APPDIR/.DirIcon"
-cp "$SCRIPT_DIR/rufix.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/rufix.svg"
+# App icon: rendered PNGs (packaging/logo/rufix-logo.py --icons) at the
+# standard hicolor sizes; 256 px is the AppImage's own icon.
+for size in 512 256 128 64 48 32; do
+    icon_dir="$APPDIR/usr/share/icons/hicolor/${size}x${size}/apps"
+    mkdir -p "$icon_dir"
+    cp "$SCRIPT_DIR/icons/rufix-${size}.png" "$icon_dir/rufix.png"
+done
+cp "$SCRIPT_DIR/icons/rufix-256.png" "$APPDIR/rufix.png"
+cp "$SCRIPT_DIR/icons/rufix-256.png" "$APPDIR/.DirIcon"
 
 cp "$RELEASE_DIR/rufix" "$APPDIR/usr/bin/rufix"
 cp "$RELEASE_DIR/rufix-gui" "$APPDIR/usr/bin/rufix-gui"
