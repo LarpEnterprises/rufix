@@ -11,6 +11,7 @@ pub mod hash;
 pub mod iso;
 pub mod linux_boot;
 pub mod options;
+pub mod payload;
 pub mod rules;
 pub mod uefi_ntfs;
 pub mod verify;
