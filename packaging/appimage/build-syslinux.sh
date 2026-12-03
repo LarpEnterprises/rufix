@@ -44,9 +44,11 @@ BIOS="$SRC/bios"
 # Rebuild the Linux installer from source. Its embedded ldlinux.sys and boot
 # sector come from the release's prebuilt bios/core.
 rm -f "$BIOS/linux/syslinux" "$BIOS"/linux/*.o "$BIOS"/libinstaller/*.o
-# Modern GCC defaults to -fno-common, which this release predates.
+# This release predates two toolchain changes: GCC 10's -fno-common default,
+# and glibc 2.28 moving major()/minor() to <sys/sysmacros.h> (extlinux, built
+# alongside, uses them). Distributions patch both the same way.
 make -C "$SRC" --no-print-directory bios installer \
-    CC="${CC:-gcc} -fcommon" >"$WORK/build.log" 2>&1 || {
+    CC="${CC:-gcc} -fcommon -include sys/sysmacros.h" >"$WORK/build.log" 2>&1 || {
     tail -n 40 "$WORK/build.log" >&2
     echo "error: building the Syslinux installer failed" >&2
     exit 1
