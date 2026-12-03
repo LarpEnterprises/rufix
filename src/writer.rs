@@ -955,9 +955,24 @@ fn zero_fill_start(target: &str) -> Result<()> {
     Ok(())
 }
 
+/// Kernel filesystem type to pass to `mount -t`. Always explicit: letting
+/// `mount` probe can reuse libblkid's cached (up to ~2 s old) type for a
+/// partition that was just reformatted, e.g. try vfat on a fresh exFAT volume.
+pub fn mount_fs_type(fs: FileSystem) -> &'static str {
+    match fs {
+        FileSystem::Fat16 | FileSystem::Fat32 => "vfat",
+        FileSystem::Ntfs => "ntfs3",
+        FileSystem::Exfat => "exfat",
+        FileSystem::Udf => "udf",
+        FileSystem::Ext2 => "ext2",
+        FileSystem::Ext3 => "ext3",
+        FileSystem::Ext4 => "ext4",
+    }
+}
+
 fn mount_partition(part_path: &str, mount_dir: &Path, fs: FileSystem) -> Result<()> {
     let mountpoint = mount_dir.to_string_lossy().to_string();
-    match run_checked("mount", &[part_path, &mountpoint]) {
+    match run_checked("mount", &["-t", mount_fs_type(fs), part_path, &mountpoint]) {
         Ok(()) => Ok(()),
         Err(mount_err) if fs == FileSystem::Ntfs => {
             run_checked("ntfs-3g", &[part_path, &mountpoint]).with_context(|| {

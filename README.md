@@ -146,6 +146,17 @@ Requires `appimagetool` (in `PATH` or via `APPIMAGETOOL=/path/to/appimagetool`):
 
 Outputs `dist/Rufix-<version>-x86_64.AppImage` and `.sha256`.
 
+### RAM-Disk "Virtual USB" Test Suite (Root — Opt-In, No Hardware)
+
+`tests/ramdisk_tests.rs` runs real partition/format/write/verify jobs against a loop device backed by a sparse file in RAM (`/dev/shm`, tmpfs). It covers everything a USB stick would except USB detection and flash-media quirks, without wearing out real hardware. Prefer it over the hardware suite for day-to-day testing.
+
+```bash
+./scripts/ramdisk-tests.sh            # builds as you, runs the test binary under sudo
+./scripts/ramdisk-tests.sh wim        # only tests whose name contains "wim"
+```
+
+Each test attaches its own loop device, refuses any device not backed by its own RAM file, and detaches and deletes it afterwards (even on failure). `RUFIX_RAMDISK_DIR` overrides the backing directory, which must be tmpfs.
+
 ### Hardware USB Test Suite (Destructive — Opt-In)
 
 `tests/usb_hardware_tests.rs` formats and verifies a real USB drive across GPT+FAT32, GPT+NTFS+UEFI:NTFS, MBR+exFAT, GPT+ext4, DD raw mode, and `save-image` round-trips (`fsck.*`/`ntfsfix`/`e2fsck` + SHA-256 verification). It is `#[ignore]`d by default and refuses non-USB or system-mounted drives:
