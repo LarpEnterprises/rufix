@@ -23,6 +23,7 @@ See [docs/rufus-parity-spec.md](docs/rufus-parity-spec.md) for the complete cont
 | **ISOHybrid Dialog** | Offers *Write in ISO Image mode (Recommended)* vs *Write in DD Image mode* before writing hybrid images (auto-selects DD mode for raw images). |
 | **Windows User Experience (12 Flags)** | 1. Bypass 4 GB+ RAM / Secure Boot / TPM 2.0 (`LabConfig`)<br>2. Bypass Microsoft online account requirement (`BypassNRO`)<br>3. Create local account (sanitized + reserved-name checked)<br>4. Duplicate host timezone / locale / keyboard (plus explicit overrides)<br>5. Disable data collection / skip privacy questions (`ProtectYourPC=3`)<br>6. Disable BitLocker automatic device encryption<br>7. Silent unattended Disk 0 wipe & Edition Index install (guarded by 3 mandatory ack checkboxes in GUI / `--confirm-silent-wipe` in CLI)<br>8. Quality-of-Life enhancements (Copilot, OneDrive, Fast Startup, Teams/Outlook cleanup, classic context menu, etc.)<br>9. Record CA 2023 signed bootloader selection<br>10. Apply `SkuSiPolicy.p7b` (KB5042562)<br>11. Offline internal drives for Windows To Go (`SanPolicy=4`)<br>12. Restrict Windows to S-Mode (Expert mode; mutually exclusive with BypassNRO) |
 | **Integrity Verification** | Read-only filesystem checks (`fsck.fat -n`, `ntfsfix -n`, `fsck.exfat -n`, `e2fsck -fn`, `udfinfo`), raw prefix SHA-256 check, write/sync/re-read payload test, and structural validation of generated XML across `windowsPE`, `specialize`, `oobeSystem`, and `offlineServicing`. |
+| **Interactive Terminal Wizard** | `rufix wizard` walks through target-drive selection (with USB hard-drive toggle), local image discovery, boot/image/write-mode options, partition scheme, target system, file system, cluster size, label, advanced drive/format properties, all 12 WUE flags, a destructive confirmation, and a live progress bar during partitioning, formatting, DD writing and ISO extraction. |
 
 > **Note:** Boot selections requiring external legacy BIOS bootloader payloads (`MS-DOS`, `FreeDOS`, `Syslinux`, `ReactOS`, `Grub 2`, `Grub4DOS`) and offline `boot.wim`/CA 2023 bootloader extraction are modeled in the option/cascade engine today; binary payload generation/bundling is scheduled for `v0.3.x`.
 
@@ -33,7 +34,7 @@ See [docs/rufus-parity-spec.md](docs/rufus-parity-spec.md) for the complete cont
 ```
 ┌──────────────────────────────────────────────────────────┐
 │                       Presentation                       │
-│   rufix-gui (GPUI 0.2.2)   ◄──►   rufix (8-subcmd CLI)   │
+│   rufix-gui (GPUI 0.2.2)   ◄──►   rufix (9-subcmd CLI)   │
 └──────────────┬──────────────────────────────┬────────────┘
                │ RufusJobConfig + rules.rs    │ Dry-Run / pkexec
 ┌──────────────▼──────────────┐  ┌────────────▼────────────┐
@@ -67,7 +68,7 @@ chmod +x Rufix-*.AppImage
 ### Option 2: Build from Source
 
 Workspace layout:
-- `.` (`rufix`) — core Rust library (`src/{options,rules,devices,iso,hash,wue,badblocks,writer,verify}.rs`) and CLI (`src/main.rs`)
+- `.` (`rufix`) — core Rust library (`src/{options,rules,devices,iso,hash,wue,badblocks,writer,verify,wizard}.rs`) and CLI (`src/main.rs`)
 - `crates/rufix-gui` (`rufix-gui`) — clean dark-neutral GPUI desktop frontend (`src/{app,state,theme,main}.rs`)
 
 Prerequisites:
@@ -89,6 +90,12 @@ cargo run -p rufix-gui
 ### CLI Quick Start
 
 ```bash
+# 0. Interactive step-by-step flashing wizard (drive + image + all options + progress bar)
+#    Use --dry-run to review the plan without writing; run the compiled binary under
+#    sudo/pkexec for the real flash (never run `cargo` itself as root).
+cargo run -- wizard --dry-run
+sudo ./target/debug/rufix wizard
+
 # 1. List removable USB drives (add --usb-hard-drives or --all to view fixed/USB HDDs)
 cargo run -- devices
 
@@ -157,7 +164,7 @@ Rufix follows SemVer (`0.MINOR.PATCH[-dev.N]`) defined in [AGENTS.md](AGENTS.md)
 - **`v0.1` — Core Engine & Initial Hardware Tests** ✅
   - Linux USB discovery with system-disk guards, GPT/MBR formatting (FAT32/NTFS/exFAT/ext4), DD mode, filesystem/SHA-256 verification, hardware USB test suite.
 - **`v0.2` — Rufus 4.17 Parity Engine, GPUI App & AppImage CI** 🚧 *(in progress on `main`)*
-  - Rufus 4.17 option model & dynamic cascade rules (`src/options.rs`, `src/rules.rs`, **zero presets**), single-pass 4-hash calculator (`src/hash.rs`), `badblocks` integration, Linux persistence partition formatting, `save-image`, 12-option WUE XML engine (`src/wue.rs`), clean dark-neutral GPUI desktop app (`crates/rufix-gui`) with WUE / Checksums `#` / ISOHybrid / Confirm modals, portable x86_64 AppImage CI.
+  - Rufus 4.17 option model & dynamic cascade rules (`src/options.rs`, `src/rules.rs`, **zero presets**), single-pass 4-hash calculator (`src/hash.rs`), `badblocks` integration, Linux persistence partition formatting, `save-image`, 12-option WUE XML engine (`src/wue.rs`), interactive terminal wizard (`src/wizard.rs`) with live write/extraction progress, clean dark-neutral GPUI desktop app (`crates/rufix-gui`) with WUE / Checksums `#` / ISOHybrid / Confirm modals, portable x86_64 AppImage CI.
 - **`v0.3` — Bundled Bootloaders, WIM Splitting & ISO Downloader**
   - Bundled open-source `uefi-ntfs.img` builder/payload, automatic `install.wim` splitting for FAT32 (`wimlib`), Fido-style Windows ISO downloader + checksum database checks, FreeDOS / Syslinux / GRUB legacy BIOS MBR/PBR bootloader payloads, CA 2023 `boot.wim` patching.
 - **`v0.4` — Extended Unattend Customization & Config Import/Export**

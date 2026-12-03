@@ -10,5 +10,6 @@ pub mod iso;
 pub mod options;
 pub mod rules;
 pub mod verify;
+pub mod wizard;
 pub mod writer;
 pub mod wue;

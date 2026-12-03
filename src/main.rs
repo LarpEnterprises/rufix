@@ -401,6 +401,15 @@ enum Commands {
         #[arg(long)]
         expected_sha256: Option<String>,
     },
+    /// Interactive step-by-step flashing wizard with progress bars
+    Wizard {
+        /// Show the selected options and plan without touching the drive
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip the final type-the-device-name confirmation
+        #[arg(long)]
+        yes: bool,
+    },
     /// Save a raw block device to a .img/.vhd image with fsync
     SaveImage {
         #[arg(long)]
@@ -727,6 +736,10 @@ fn main() -> Result<()> {
         Commands::SaveImage { device, output } => {
             let written = save_drive_to_image(&device, &output)?;
             println!("Saved {} bytes from {device} to {}", written, output.display());
+        }
+
+        Commands::Wizard { dry_run, yes } => {
+            rufix::wizard::run_wizard(dry_run, yes)?;
         }
     }
 
