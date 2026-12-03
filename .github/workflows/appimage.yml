@@ -53,6 +53,7 @@ jobs:
             libglib2.0-dev \
             p7zip-full \
             genisoimage \
+            wimtools \
             dosfstools
 
       - name: Install Rust stable toolchain
@@ -97,6 +98,7 @@ jobs:
             libglib2.0-dev \
             p7zip-full \
             genisoimage \
+            wimtools \
             dosfstools \
             desktop-file-utils \
             file \

@@ -42,6 +42,21 @@ pub struct IsoReport {
 }
 
 impl IsoReport {
+    /// True when the image has a file over FAT32's 4 GiB limit and that file
+    /// is the install image in splittable `.wim` form, so a FAT32 write can
+    /// still work by splitting it into `.swm` parts. Solid `.esd` images
+    /// cannot be split. (Only the largest file is tracked, so a second
+    /// oversized file next to a bigger install.wim would go unnoticed.)
+    pub fn fat32_needs_wim_split(&self) -> bool {
+        self.has_4gb_file
+            && self.install_image_path.is_some()
+            && self.largest_file_path == self.install_image_path
+            && self
+                .install_image_path
+                .as_deref()
+                .is_some_and(|p| p.to_ascii_lowercase().ends_with(".wim"))
+    }
+
     /// Image option Rufus proposes once the image is loaded (Rufus always
     /// defaults Windows media to Standard installation rather than Windows To Go).
     pub fn recommended_image_option(&self) -> ImageOption {

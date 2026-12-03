@@ -29,6 +29,11 @@ const UEFI_NTFS_SECTORS: u64 = 2048; // 1 MiB
 const GPT_BACKUP_SECTORS: u64 = 64;
 const COPY_CHUNK: usize = 4 * 1024 * 1024;
 
+/// Size of each `.swm` part when `install.wim` is split for a FAT32 target.
+/// Comfortably below FAT32's 4 GiB - 1 file limit (wimlib treats the part size
+/// as a soft limit, and no single install.wim resource gets near the slack).
+pub const WIM_SPLIT_PART_MIB: u64 = 3800;
+
 /// Live progress reported while a write or format job is running.
 ///
 /// Callers can render this however they like (the terminal wizard draws a
@@ -525,18 +530,30 @@ pub fn build_write_plan(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> 
         });
     }
 
+    let split_src = wim_split_source(opts, iso_report);
+    let extract_note = match (split_src, check_large_files(opts, iso_report)) {
+        (_, Err(e)) => format!(" (ERROR: {e})"),
+        (Some(rel), Ok(())) => format!(" (excluding {rel})"),
+        (None, Ok(())) => String::new(),
+    };
     steps.push(WriteStep {
         title: "Extract ISO contents".into(),
         detail: format!(
             "Mount {} and extract {} via 7z{}",
             part1,
             opts.iso_path.display(),
-            iso_report
-                .filter(|r| r.has_4gb_file && opts.filesystem == FileSystem::Fat32)
-                .map(|_| " (WARNING: >4 GiB file detected; FAT32 requires WIM splitting!)")
-                .unwrap_or("")
+            extract_note
         ),
     });
+    if let Some(rel) = split_src {
+        steps.push(WriteStep {
+            title: "Split install.wim for FAT32".into(),
+            detail: format!(
+                "Loop-mount the image read-only and `wimlib-imagex split` {rel} into {}/install.swm, install2.swm, ... ({WIM_SPLIT_PART_MIB} MiB parts)",
+                swm_dest_rel(rel)
+            ),
+        });
+    }
 
     if let Some(wue) = &opts.wue {
         steps.push(WriteStep {
@@ -1115,6 +1132,60 @@ pub fn format_drive_only_with_progress(
 
 /// Execute the write plan on Linux. Refuses system disks and requires root
 /// unless `--dry-run`.
+/// The install image (as listed inside the ISO) that this write must split
+/// into `.swm` parts, if any: ISO-mode FAT32 writes of an image whose only
+/// oversized file is a splittable `install.wim`.
+pub fn wim_split_source<'a>(opts: &WriteOptions, iso_report: Option<&'a IsoReport>) -> Option<&'a str> {
+    if opts.is_dd() || opts.filesystem != FileSystem::Fat32 {
+        return None;
+    }
+    let report = iso_report?;
+    if !report.fat32_needs_wim_split() {
+        return None;
+    }
+    report.install_image_path.as_deref()
+}
+
+/// Directory (relative to the USB root) that receives the `.swm` parts:
+/// the directory that held `install.wim` in the image, normally `sources`.
+fn swm_dest_rel(install_rel: &str) -> &str {
+    match install_rel.rfind('/') {
+        Some(idx) => &install_rel[..idx],
+        None => "",
+    }
+}
+
+/// Refuse, before anything is written, a FAT target that cannot hold the
+/// image's largest file, and make sure `wimlib-imagex` exists when the
+/// install image has to be split.
+pub fn check_large_files(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> Result<()> {
+    if opts.is_dd() || !matches!(opts.filesystem, FileSystem::Fat16 | FileSystem::Fat32) {
+        return Ok(());
+    }
+    let Some(report) = iso_report else {
+        return Ok(());
+    };
+    if !report.has_4gb_file {
+        return Ok(());
+    }
+    if opts.filesystem == FileSystem::Fat16 || !report.fat32_needs_wim_split() {
+        anyhow::bail!(
+            "{} ({}) is larger than the 4 GiB {} file limit and cannot be split \
+             (only a non-solid install.wim can be split; ESD images cannot). Choose NTFS instead",
+            report.largest_file_path.as_deref().unwrap_or("a file in the image"),
+            format_bytes(report.largest_file_size),
+            opts.filesystem.display_name(opts.device.size_bytes)
+        );
+    }
+    if !is_executable_file(&find_binary("wimlib-imagex")) {
+        anyhow::bail!(
+            "splitting {} for FAT32 needs `wimlib-imagex` (package `wimlib` / `wimtools`); install it or choose NTFS",
+            report.install_image_path.as_deref().unwrap_or("install.wim")
+        );
+    }
+    Ok(())
+}
+
 pub fn execute_write(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> Result<()> {
     execute_write_with_progress(opts, iso_report, &mut |_| {})
 }
@@ -1132,6 +1203,8 @@ pub fn execute_write_with_progress(
         );
     }
     refuse_system_device(&opts.device.path)?;
+
+    check_large_files(opts, iso_report)?;
 
     let plan = build_write_plan(opts, iso_report);
     if opts.dry_run {
@@ -1235,9 +1308,23 @@ pub fn execute_write_with_progress(
         }
     }
 
+    let split_src = wim_split_source(opts, iso_report);
     progress(WriteProgress::Phase("Extracting image contents".into()));
     mount_with_cleanup(&target, opts.filesystem, |mount_dir| {
-        extract_iso_with_progress(&opts.iso_path, mount_dir, progress)?;
+        extract_iso_with_progress(&opts.iso_path, mount_dir, split_src, progress)?;
+        if let Some(rel) = split_src {
+            progress(WriteProgress::Phase(format!(
+                "Splitting {rel} into FAT32-sized .swm parts"
+            )));
+            with_image_mounted(&opts.iso_path, |image_dir| {
+                split_wim_with_progress(
+                    &image_dir.join(rel),
+                    &mount_dir.join(swm_dest_rel(rel)),
+                    WIM_SPLIT_PART_MIB,
+                    progress,
+                )
+            })?;
+        }
         if let Some(wue) = &opts.wue {
             progress(WriteProgress::Phase("Writing unattended answer file".into()));
             let arch = iso_report
@@ -1317,28 +1404,97 @@ pub fn write_dd_image_with_progress(
 }
 
 /// Extract an ISO/image into `mount_dir` with `7z -bsp1`, forwarding the
-/// percentage it prints as progress events.
-fn extract_iso_with_progress(
+/// percentage it prints as progress events. `exclude` names one archive path
+/// (as 7z lists it) to leave out, e.g. an install.wim that is split separately.
+pub fn extract_iso_with_progress(
     iso: &Path,
     mount_dir: &Path,
+    exclude: Option<&str>,
     progress: ProgressCallback<'_>,
 ) -> Result<()> {
-    let mut child = Command::new(find_binary("7z"))
-        .arg("x")
+    let mut cmd = Command::new(find_binary("7z"));
+    cmd.arg("x")
         .arg("-y")
         .arg("-bsp1")
-        .arg(format!("-o{}", mount_dir.display()))
-        .arg(iso)
+        .arg(format!("-o{}", mount_dir.display()));
+    if let Some(path) = exclude {
+        cmd.arg(format!("-x!{path}"));
+    }
+    cmd.arg(iso);
+    run_with_percent_progress(cmd, &format!("`7z` failed to extract {}", iso.display()), progress)
+}
+
+/// Split a (non-solid) WIM into `install.swm`, `install2.swm`, ... inside
+/// `dest_dir`, each at most `part_mib` MiB, with `wimlib-imagex split`.
+pub fn split_wim_with_progress(
+    src_wim: &Path,
+    dest_dir: &Path,
+    part_mib: u64,
+    progress: ProgressCallback<'_>,
+) -> Result<()> {
+    std::fs::create_dir_all(dest_dir)
+        .with_context(|| format!("failed to create {}", dest_dir.display()))?;
+    let mut cmd = Command::new(find_binary("wimlib-imagex"));
+    cmd.arg("split")
+        .arg(src_wim)
+        .arg(dest_dir.join("install.swm"))
+        .arg(part_mib.to_string());
+    run_with_percent_progress(
+        cmd,
+        &format!("`wimlib-imagex split` failed for {}", src_wim.display()),
+        progress,
+    )
+}
+
+/// Loop-mount a disk image read-only for the duration of `action`. UDF is
+/// tried first: Windows ISOs only carry their real file tree in UDF.
+fn with_image_mounted<F>(image: &Path, action: F) -> Result<()>
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
+    let seq = MOUNT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mount_dir = std::env::temp_dir().join(format!("rufix-iso-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&mount_dir)?;
+    let mounted = run_checked(
+        "mount",
+        &[
+            "-o",
+            "loop,ro",
+            "-t",
+            "udf,iso9660",
+            &image.to_string_lossy(),
+            &mount_dir.to_string_lossy(),
+        ],
+    );
+    let result = match mounted {
+        Ok(()) => action(&mount_dir),
+        Err(e) => Err(e.context(format!("failed to loop-mount {}", image.display()))),
+    };
+    let _ = Command::new(find_binary("umount")).arg(&mount_dir).status();
+    let _ = std::fs::remove_dir(&mount_dir);
+    result
+}
+
+/// Run a tool that prints `NN%` progress on stdout (with `\r` overwrites),
+/// forwarding each new percentage as a progress event. On failure the error
+/// starts with `failure` and carries the tool's stderr.
+fn run_with_percent_progress(
+    mut cmd: Command,
+    failure: &str,
+    progress: ProgressCallback<'_>,
+) -> Result<()> {
+    let program = cmd.get_program().to_string_lossy().to_string();
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("failed to execute `7z` to extract {}", iso.display()))?;
+        .with_context(|| format!("failed to execute `{program}`"))?;
 
     let mut stdout = child
         .stdout
         .take()
-        .context("`7z` produced no stdout handle")?;
+        .with_context(|| format!("`{program}` produced no stdout handle"))?;
     let stderr_handle = child.stderr.take().map(|mut stderr| {
         std::thread::spawn(move || {
             let mut text = String::new();
@@ -1370,16 +1526,14 @@ fn extract_iso_with_progress(
         carry = window[keep..].to_vec();
     }
 
-    let status = child.wait().context("failed to wait for `7z`")?;
+    let status = child
+        .wait()
+        .with_context(|| format!("failed to wait for `{program}`"))?;
     let stderr_text = stderr_handle
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
     if !status.success() {
-        anyhow::bail!(
-            "`7z` failed to extract {}: {}",
-            iso.display(),
-            stderr_text.trim()
-        );
+        anyhow::bail!("{failure}: {}", stderr_text.trim());
     }
     progress(WriteProgress::Progress {
         fraction: 1.0,

@@ -16,9 +16,11 @@ use rufix::options::{
 };
 use rufix::writer::{
     build_format_plan, build_sfdisk_script, build_sfdisk_script_for_job, build_write_plan,
-    execute_write, find_binary, format_command_args, format_drive_only, partition_path,
-    persistence_label, persistence_part_number, sanitize_volume_label, unattend_xml_relpath,
-    wait_for_partition_node, FormatOnlyOptions, WriteOptions,
+    check_large_files, execute_write, extract_iso_with_progress, find_binary,
+    format_command_args, format_drive_only, partition_path, persistence_label,
+    persistence_part_number, sanitize_volume_label, split_wim_with_progress,
+    unattend_xml_relpath, wait_for_partition_node, wim_split_source, FormatOnlyOptions,
+    WriteOptions, WriteProgress,
 };
 use sha2::{Digest, Sha256};
 
@@ -496,4 +498,166 @@ fn boot_selection_is_respected_in_recommended_layout() {
     assert_eq!(BootSelection::UefiNtfs.display_name(), "UEFI:NTFS");
     assert_eq!(WriteMode::DdImage.display_name(), "Write in DD Image mode");
     assert_eq!(ImageOption::WindowsToGo.display_name(), "Windows To Go");
+}
+
+// ---------------------------------------------------------------------------
+// install.wim splitting for FAT32 targets
+// ---------------------------------------------------------------------------
+
+fn oversized_windows_report(install_path: &str) -> IsoReport {
+    let entries = vec![
+        ArchiveEntry { path: "efi/boot/bootx64.efi".into(), size: 1_500_000 },
+        ArchiveEntry { path: "bootmgr".into(), size: 400_000 },
+        ArchiveEntry { path: "sources/boot.wim".into(), size: 600_000_000 },
+        ArchiveEntry { path: install_path.into(), size: 5_400_000_000 },
+    ];
+    analyze_entries("mock.iso", 6_000_000_000, &entries)
+}
+
+fn have_wimlib() -> bool {
+    Command::new(find_binary("wimlib-imagex"))
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Deterministic, incompressible bytes so the WIM really has to be split.
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+#[test]
+fn oversized_install_wim_is_splittable_but_esd_and_other_files_are_not() {
+    assert!(oversized_windows_report("sources/install.wim").fat32_needs_wim_split());
+    assert!(!oversized_windows_report("sources/install.esd").fat32_needs_wim_split());
+
+    let mut other = oversized_windows_report("sources/install.wim");
+    other.largest_file_path = Some("sources/huge.bin".into());
+    assert!(!other.fat32_needs_wim_split());
+
+    let small = analyze_entries(
+        "small.iso",
+        3_000_000_000,
+        &[ArchiveEntry { path: "sources/install.wim".into(), size: 2_000_000_000 }],
+    );
+    assert!(!small.fat32_needs_wim_split());
+}
+
+#[test]
+fn fat32_write_plan_splits_oversized_install_wim() {
+    let report = oversized_windows_report("sources/install.wim");
+    let iso = PathBuf::from("/tmp/Win11.iso");
+    let opts = write_options(&iso, fake_device("/dev/sdb", false), PartitionScheme::Gpt, FileSystem::Fat32, false, WriteMode::IsoImage, 0);
+
+    assert_eq!(wim_split_source(&opts, Some(&report)), Some("sources/install.wim"));
+    let plan = build_write_plan(&opts, Some(&report));
+    let extract = plan.iter().find(|s| s.title == "Extract ISO contents").unwrap();
+    assert!(extract.detail.contains("excluding sources/install.wim"), "{}", extract.detail);
+    let split_idx = plan.iter().position(|s| s.title == "Split install.wim for FAT32").expect("split step");
+    let extract_idx = plan.iter().position(|s| s.title == "Extract ISO contents").unwrap();
+    assert_eq!(split_idx, extract_idx + 1);
+    assert!(plan[split_idx].detail.contains("sources/install.swm"));
+    if have_wimlib() {
+        check_large_files(&opts, Some(&report)).unwrap();
+    }
+
+    // NTFS and DD writes never split.
+    let ntfs = write_options(&iso, fake_device("/dev/sdb", false), PartitionScheme::Gpt, FileSystem::Ntfs, true, WriteMode::IsoImage, 0);
+    assert_eq!(wim_split_source(&ntfs, Some(&report)), None);
+    check_large_files(&ntfs, Some(&report)).unwrap();
+    assert!(!build_write_plan(&ntfs, Some(&report)).iter().any(|s| s.title.contains("Split")));
+    let dd = write_options(&iso, fake_device("/dev/sdb", false), PartitionScheme::Gpt, FileSystem::Fat32, false, WriteMode::DdImage, 0);
+    assert_eq!(wim_split_source(&dd, Some(&report)), None);
+    check_large_files(&dd, Some(&report)).unwrap();
+}
+
+#[test]
+fn fat32_write_with_unsplittable_large_file_is_refused_before_writing() {
+    let report = oversized_windows_report("sources/install.esd");
+    let iso = PathBuf::from("/tmp/Win11.iso");
+    let mut opts = write_options(&iso, fake_device("/dev/sdb", false), PartitionScheme::Gpt, FileSystem::Fat32, false, WriteMode::IsoImage, 0);
+    opts.dry_run = true;
+
+    assert_eq!(wim_split_source(&opts, Some(&report)), None);
+    let err = check_large_files(&opts, Some(&report)).unwrap_err().to_string();
+    assert!(err.contains("sources/install.esd") && err.contains("Choose NTFS"), "{err}");
+    let plan = build_write_plan(&opts, Some(&report));
+    let extract = plan.iter().find(|s| s.title == "Extract ISO contents").unwrap();
+    assert!(extract.detail.contains("ERROR"), "{}", extract.detail);
+}
+
+#[test]
+fn iso_extraction_can_leave_out_install_wim() {
+    let dir = TempDir::new("exclude");
+    let (iso, _) = make_mock_windows_iso(&dir.path);
+    let out = dir.path.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    extract_iso_with_progress(&iso, &out, Some("sources/install.wim"), &mut |_| {}).unwrap();
+    assert!(out.join("sources/boot.wim").exists());
+    assert!(out.join("payload_alpha.bin").exists());
+    assert!(!out.join("sources/install.wim").exists());
+}
+
+#[test]
+fn split_wim_produces_parts_that_verify() {
+    if !have_wimlib() {
+        eprintln!("skipping: wimlib-imagex not installed");
+        return;
+    }
+    let dir = TempDir::new("wimsplit");
+    let src = dir.path.join("tree");
+    std::fs::create_dir_all(&src).unwrap();
+    for i in 0..12u64 {
+        std::fs::write(src.join(format!("f{i}.bin")), noise(256 * 1024, i + 1)).unwrap();
+    }
+    let wim = dir.path.join("install.wim");
+    let status = Command::new(find_binary("wimlib-imagex"))
+        .arg("capture")
+        .arg(&src)
+        .arg(&wim)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let dest = dir.path.join("usb/sources");
+    let mut fractions = Vec::new();
+    split_wim_with_progress(&wim, &dest, 1, &mut |event| {
+        if let WriteProgress::Progress { fraction, .. } = event {
+            fractions.push(fraction);
+        }
+    })
+    .unwrap();
+
+    let mut parts: Vec<_> = std::fs::read_dir(&dest)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    parts.sort();
+    assert!(parts.contains(&"install.swm".to_string()), "{parts:?}");
+    assert!(parts.contains(&"install2.swm".to_string()), "{parts:?}");
+    assert!(parts.iter().all(|p| p.starts_with("install") && p.ends_with(".swm")), "{parts:?}");
+    for part in &parts {
+        // 1 MiB parts, plus room for one 256 KiB resource and WIM headers.
+        let len = std::fs::metadata(dest.join(part)).unwrap().len();
+        assert!(len < 1024 * 1024 + 300 * 1024, "{part} is {len} bytes");
+    }
+    assert!(fractions.windows(2).all(|w| w[0] <= w[1]));
+    assert_eq!(fractions.last().copied(), Some(1.0));
+
+    let verify = Command::new(find_binary("wimlib-imagex"))
+        .arg("verify")
+        .arg(dest.join("install.swm"))
+        .arg(format!("--ref={}/install*.swm", dest.display()))
+        .output()
+        .unwrap();
+    assert!(verify.status.success(), "{}", String::from_utf8_lossy(&verify.stderr));
 }
