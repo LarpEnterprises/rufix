@@ -171,7 +171,7 @@ fn run_ms_sys(args: &[&str]) -> Result<()> {
 }
 
 /// Write hidden sectors and the BIOS drive number into the boot record, and
-/// keep FAT32's backup boot sector in step with it.
+/// keep the backup boot sector (FAT32 and NTFS both have one) in step with it.
 fn fix_partition_info(part: &str, part_start_lba: u64, pbr: WindowsPbr) -> Result<()> {
     let mut dev = OpenOptions::new()
         .read(true)
@@ -189,8 +189,8 @@ fn fix_partition_info(part: &str, part_start_lba: u64, pbr: WindowsPbr) -> Resul
     Ok(())
 }
 
-/// Patch a boot sector in place. Returns the FAT32 backup boot sector to
-/// rewrite as well, if any.
+/// Patch a boot sector in place. Returns the backup boot sector (as a
+/// 512-byte sector number within the partition) to rewrite as well, if any.
 pub fn patch_boot_sector(sector: &mut [u8; SECTOR], part_start_lba: u64, pbr: WindowsPbr) -> Result<Option<u64>> {
     if sector[510..512] != [0x55, 0xAA] {
         bail!("the partition has no boot sector signature");
@@ -215,7 +215,12 @@ pub fn patch_boot_sector(sector: &mut [u8; SECTOR], part_start_lba: u64, pbr: Wi
             0 | 0xFFFF => None,
             bk => Some(bk as u64 * bytes_per_sector / SECTOR as u64),
         },
-        WindowsPbr::Ntfs => None,
+        // NTFS keeps its backup boot sector just past the volume, in the
+        // partition's last sector; `ntfsfix` checks that it matches.
+        WindowsPbr::Ntfs => {
+            let total = u64::from_le_bytes(sector[0x28..0x30].try_into().unwrap());
+            (total > 0).then(|| total * bytes_per_sector / SECTOR as u64)
+        }
     })
 }
 
@@ -290,7 +295,8 @@ mod tests {
     #[test]
     fn patch_writes_hidden_sectors_and_drive_number() {
         let mut ntfs = sector(b"NTFS    ", None);
-        assert_eq!(patch_boot_sector(&mut ntfs, 2048, WindowsPbr::Ntfs).unwrap(), None);
+        ntfs[0x28..0x30].copy_from_slice(&409_599u64.to_le_bytes());
+        assert_eq!(patch_boot_sector(&mut ntfs, 2048, WindowsPbr::Ntfs).unwrap(), Some(409_599));
         assert_eq!(&ntfs[0x1C..0x20], &2048u32.to_le_bytes());
         assert_eq!(ntfs[0x24], 0x80);
 

@@ -1026,6 +1026,31 @@ fn write_unattend(mount_dir: &Path, wue: &WindowsUserExperience, arch: Architect
     Ok(())
 }
 
+/// Unmount `dir`, retrying for a few seconds: a desktop automounter or file
+/// indexer can hold a fresh file system open briefly. A target that stays
+/// mounted is an error, because the write is not finished until it's
+/// flushed and unmounted.
+fn unmount_retrying(dir: &Path) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let out = Command::new(find_binary("umount"))
+            .arg(dir)
+            .output()
+            .context("failed to run umount")?;
+        if out.status.success() {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            anyhow::bail!(
+                "could not unmount {}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 fn mount_with_cleanup<F>(part: &str, fs: FileSystem, action: F) -> Result<()>
 where
     F: FnOnce(&Path) -> Result<()>,
@@ -1038,9 +1063,11 @@ where
         Ok(()) => action(&mount_dir),
         Err(e) => Err(e),
     };
-    let _ = Command::new(find_binary("umount")).arg(&mount_dir).status();
-    let _ = std::fs::remove_dir(&mount_dir);
-    result
+    let unmounted = unmount_retrying(&mount_dir);
+    if unmounted.is_ok() {
+        let _ = std::fs::remove_dir(&mount_dir);
+    }
+    result.and(unmounted)
 }
 
 fn format_target(
@@ -1537,9 +1564,11 @@ where
         Ok(()) => action(&mount_dir),
         Err(e) => Err(e.context(format!("failed to loop-mount {}", image.display()))),
     };
-    let _ = Command::new(find_binary("umount")).arg(&mount_dir).status();
-    let _ = std::fs::remove_dir(&mount_dir);
-    result
+    let unmounted = unmount_retrying(&mount_dir);
+    if unmounted.is_ok() {
+        let _ = std::fs::remove_dir(&mount_dir);
+    }
+    result.and(unmounted)
 }
 
 /// Run a tool that prints `NN%` progress on stdout (with `\r` overwrites),

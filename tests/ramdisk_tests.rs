@@ -872,6 +872,7 @@ fn ramdisk_mbr_windows_write_installs_bios_boot_code() {
         if fs == FileSystem::Fat32 {
             assert_eq!(pbr[..512], pbr[6 * 512..7 * 512], "FAT32 backup boot sector differs");
         }
+        // check_fs runs ntfsfix, which also compares NTFS's backup boot sector.
         check_fs(&part1, fs);
 
         let usb = Mounted::new(&part1, fs, &work.path);
