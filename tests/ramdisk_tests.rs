@@ -239,6 +239,11 @@ fn make_windows_iso(dir: &Path) -> (PathBuf, Vec<(String, String)>) {
 
 /// Like [`make_windows_iso`], with `bootx64` as `efi/boot/bootx64.efi`.
 fn make_windows_iso_with_loader(dir: &Path, bootx64: &[u8]) -> (PathBuf, Vec<(String, String)>) {
+    make_windows_iso_with(dir, bootx64, b"MOCK BOOTMGR")
+}
+
+/// Like [`make_windows_iso`], with custom UEFI and BIOS loaders.
+fn make_windows_iso_with(dir: &Path, bootx64: &[u8], bootmgr: &[u8]) -> (PathBuf, Vec<(String, String)>) {
     let stage = dir.join("stage");
     let tree = dir.join("wimtree");
     std::fs::create_dir_all(stage.join("efi/boot")).unwrap();
@@ -246,7 +251,7 @@ fn make_windows_iso_with_loader(dir: &Path, bootx64: &[u8]) -> (PathBuf, Vec<(St
     std::fs::create_dir_all(&tree).unwrap();
 
     std::fs::write(stage.join("efi/boot/bootx64.efi"), bootx64).unwrap();
-    std::fs::write(stage.join("bootmgr"), b"MOCK BOOTMGR").unwrap();
+    std::fs::write(stage.join("bootmgr"), bootmgr).unwrap();
     std::fs::write(stage.join("sources/boot.wim"), vec![0x42u8; 64 * 1024]).unwrap();
     for i in 0..8u64 {
         std::fs::write(tree.join(format!("file{i}.bin")), noise(512 * 1024, i + 7)).unwrap();
@@ -755,5 +760,151 @@ fn ramdisk_format_only_builds_uefi_ntfs_partition() {
         check_fs(&disk.part(1), fs);
         assert_eq!(read_prefix(&disk.part(2), expected.len()), expected, "{scheme:?}/{fs:?}: partition 2");
         run("fsck.fat", &["-n", &disk.part(2)]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy BIOS boot
+// ---------------------------------------------------------------------------
+
+/// Stand-in for `bootmgr`: 16-bit real-mode code that writes `msg` to COM1
+/// and halts. Windows NT6 boot records load `bootmgr` at 2000:0000 and jump
+/// to its first byte; the code is position-independent anyway.
+fn marker_bootmgr(msg: &str) -> Vec<u8> {
+    let mut code: Vec<u8> = vec![
+        0x0E, 0x1F, // push cs; pop ds
+        0xE8, 0x00, 0x00, // call +0 (pushes the address of the next byte)
+        0x5E, // pop si            ; si = offset 5
+        0x83, 0xC6, 0x13, // add si, 19   ; si = offset 24 (message)
+        0xBA, 0xF8, 0x03, // mov dx, 0x3F8 (COM1)
+        0xAC, // .next: lodsb
+        0x84, 0xC0, // test al, al
+        0x74, 0x03, // jz .halt
+        0xEE, // out dx, al
+        0xEB, 0xF8, // jmp .next
+        0xFA, 0xF4, 0xEB, 0xFD, // .halt: cli; hlt; jmp .halt
+    ];
+    assert_eq!(code.len(), 24);
+    code.extend_from_slice(format!("\r\n{msg}\r\n\0").as_bytes());
+    // Pad like a real loader so nothing trips over a tiny file.
+    code.resize(16 * 1024, 0);
+    code
+}
+
+/// Boot the RAM disk with QEMU's default SeaBIOS (legacy BIOS, no UEFI) as
+/// an IDE hard disk and wait for `marker` on COM1, which QEMU writes to a
+/// file in `work` (its stdio serial backend doesn't reliably reach a pipe).
+fn boot_in_qemu_bios(backing: &Path, work: &Path, marker: &str) -> Result<String, String> {
+    let serial = work.join("bios-serial.log");
+    let _ = std::fs::remove_file(&serial);
+    let mut child = Command::new("qemu-system-x86_64")
+        .args(["-machine", "pc", "-accel", "kvm", "-accel", "tcg", "-m", "256"])
+        .args(["-display", "none", "-nic", "none", "-no-reboot"])
+        .arg("-serial")
+        .arg(format!("file:{}", serial.display()))
+        .arg("-drive")
+        .arg(format!("file={},format=raw,if=ide,snapshot=on", backing.display()))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot start qemu-system-x86_64: {e}"))?;
+    let read = || String::from_utf8_lossy(&std::fs::read(&serial).unwrap_or_default()).replace('\x1b', "^[");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let found = loop {
+        if read().contains(marker) {
+            break true;
+        }
+        if std::time::Instant::now() > deadline || child.try_wait().ok().flatten().is_some() {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    if found { Ok(read()) } else { Err(read()) }
+}
+
+fn require_ms_sys() {
+    assert!(
+        rufix::bios_boot::ms_sys_available(),
+        "needs the ms-sys tool (BIOS boot code); install it to run this test"
+    );
+}
+
+const NOT_BOOTABLE: &[u8] = b"This is not a bootable disk";
+
+/// MBR Windows writes get boot code in the MBR (partition table untouched)
+/// and a Windows boot record in partition 1 with the right hidden sectors,
+/// and the file system stays clean.
+#[test]
+#[ignore]
+fn ramdisk_mbr_windows_write_installs_bios_boot_code() {
+    require_root!();
+    require_ms_sys();
+    let work = RamDir::new();
+    let (iso, payloads) = make_windows_iso(&work.path);
+    let report = inspect_iso(&iso, false).unwrap();
+
+    for fs in [FileSystem::Ntfs, FileSystem::Fat32] {
+        let disk = RamDisk::new(GIB);
+        let mut opts = write_opts(&iso, disk.device(), fs);
+        opts.scheme = PartitionScheme::Mbr;
+        opts.target = TargetSystem::BiosOrUefiCsm;
+        execute_write(&opts, Some(&report)).unwrap_or_else(|e| panic!("{fs:?} write failed: {e:#}"));
+        assert_no_leftover_image_mounts();
+
+        let mbr = read_prefix(&disk.dev, 512);
+        assert!(mbr[..440].iter().any(|&b| b != 0), "{fs:?}: no MBR boot code");
+        assert_eq!(&mbr[510..], &[0x55, 0xAA], "{fs:?}: MBR signature");
+        assert_eq!(mbr[446], 0x80, "{fs:?}: partition 1 is not active");
+        assert_eq!(&mbr[446 + 8..446 + 12], &2048u32.to_le_bytes(), "{fs:?}: partition 1 start");
+        let table = run("sfdisk", &["--json", &disk.dev]);
+        assert!(table.contains("\"bootable\": true"), "{fs:?}: partition table damaged:\n{table}");
+
+        let part1 = disk.part(1);
+        let pbr = read_prefix(&part1, 8192);
+        assert!(
+            !pbr.windows(NOT_BOOTABLE.len()).any(|w| w == NOT_BOOTABLE),
+            "{fs:?}: partition 1 still has the mkfs \"not bootable\" stub"
+        );
+        assert_eq!(&pbr[0x1C..0x20], &2048u32.to_le_bytes(), "{fs:?}: hidden sectors");
+        if fs == FileSystem::Fat32 {
+            assert_eq!(pbr[..512], pbr[6 * 512..7 * 512], "FAT32 backup boot sector differs");
+        }
+        check_fs(&part1, fs);
+
+        let usb = Mounted::new(&part1, fs, &work.path);
+        assert!(usb.path.join("bootmgr").exists());
+        for (rel, want) in &payloads {
+            assert_eq!(&sha256_hex(&std::fs::read(usb.path.join(rel)).unwrap()), want, "{fs:?}: payload {rel}");
+        }
+    }
+}
+
+/// End-to-end: an MBR Windows stick boots on legacy BIOS. SeaBIOS runs the
+/// MBR, which chain-loads partition 1's boot record, which must find and
+/// start `\bootmgr` (a marker program) on NTFS and on FAT32.
+#[test]
+#[ignore]
+fn ramdisk_mbr_windows_stick_boots_bootmgr_on_bios_in_qemu() {
+    require_root!();
+    require_ms_sys();
+    let marker = "RUFIX-BIOS-BOOT-OK";
+    let work = RamDir::new();
+    let (iso, _) = make_windows_iso_with(&work.path, b"MOCK EFI BOOTLOADER", &marker_bootmgr(marker));
+    let report = inspect_iso(&iso, false).unwrap();
+
+    for fs in [FileSystem::Ntfs, FileSystem::Fat32] {
+        let disk = RamDisk::new(GIB);
+        let mut opts = write_opts(&iso, disk.device(), fs);
+        opts.scheme = PartitionScheme::Mbr;
+        opts.target = TargetSystem::BiosOrUefiCsm;
+        execute_write(&opts, Some(&report)).unwrap_or_else(|e| panic!("{fs:?} write failed: {e:#}"));
+        run("sync", &[]);
+        match boot_in_qemu_bios(&disk.backing, &work.path, marker) {
+            Ok(_) => println!("{fs:?}: BIOS boot reached bootmgr"),
+            Err(log) => panic!("{fs:?}: {marker} never appeared on COM1:\n{log}"),
+        }
     }
 }
