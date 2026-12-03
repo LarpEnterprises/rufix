@@ -1,0 +1,42 @@
+{
+  "ValidationContainer": {
+    "Errors": []
+  },
+  "Skus": [
+    {
+      "Id": "27122",
+      "Language": "Arabic",
+      "LocalizedProductDisplayName": "Windows 11 Client - Build 26300.9457 Arabic",
+      "LocalizedLanguage": "Arabic",
+      "ProductDisplayName": "Windows 11 Client - Build 26300.9457"
+    },
+    {
+      "Id": "27157",
+      "Language": "Chinese (Simplified)",
+      "LocalizedProductDisplayName": "Windows 11 Client - Build 26300.9457 Chinese (Simplified)",
+      "LocalizedLanguage": "Chinese Simplified",
+      "ProductDisplayName": "Windows 11 Client - Build 26300.9457"
+    },
+    {
+      "Id": "27160",
+      "Language": "English",
+      "LocalizedProductDisplayName": "Windows 11 Client - Build 26300.9457 English",
+      "LocalizedLanguage": "English (United States)",
+      "ProductDisplayName": "Windows 11 Client - Build 26300.9457"
+    },
+    {
+      "Id": "27128",
+      "Language": "English (United Kingdom)",
+      "LocalizedProductDisplayName": "Windows 11 Client - Build 26300.9457 English (United Kingdom)",
+      "LocalizedLanguage": "English International",
+      "ProductDisplayName": "Windows 11 Client - Build 26300.9457"
+    },
+    {
+      "Id": "27134",
+      "Language": "French",
+      "LocalizedProductDisplayName": "Windows 11 Client - Build 26300.9457 French",
+      "LocalizedLanguage": "French",
+      "ProductDisplayName": "Windows 11 Client - Build 26300.9457"
+    }
+  ]
+}

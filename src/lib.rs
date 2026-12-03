@@ -6,9 +6,11 @@
 pub mod badblocks;
 pub mod bios_boot;
 pub mod devices;
+pub mod download;
 pub mod fat12;
 pub mod hash;
 pub mod iso;
+pub mod isodb;
 pub mod linux_boot;
 pub mod options;
 pub mod rules;

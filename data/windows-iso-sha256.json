@@ -1,0 +1,689 @@
+{
+  "_comment": "Official SHA-256 values Microsoft publishes under 'Verify your download' on https://www.microsoft.com/en-us/software-download/windows11 and /windows11arm64 (captured 2026-12-03). Languages use the download API's LocalizedLanguage names. See README 'Updating the checksum database'.",
+  "entries": [
+    {
+      "file_name": null,
+      "sha256": "92775cad76e5b90b6bc0d2f7ada982b5e399cbb59bfa797320872016927848dd",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Arabic",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "48eec10eaff055a62a1516ce83e103dfdbe72a4aaf12a221e99ecb29caa3fb77",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Brazilian Portuguese",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "a56988dae9be80f1d5737e5f5066260110ed175b02f5ed849ca5baa99321cc1b",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Bulgarian",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "cd573df724862300895d0f5d0836e663756d22cc4e964c752efdc05b4fc09e8b",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Chinese Simplified",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "c0486202732b8d91918ff83e014d52d936a37cac65b80f5b34023aa188f25c6e",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Chinese Traditional",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "78b7388ea549c3440cc48c7c427cb1c118ec40408a914b6a98d4684c6dee138e",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Croatian",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "a299c5b56a5fe93996f4c4ebd390338e00c1208e94f04f14085dc05fec262f06",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Czech",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "0df64fa738e25beacdf844d9b74dac7f67345f5003b23787f6ae87e3451bfbf1",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Danish",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "554267a82102284894e874625c6e8c5fde0850c9a998d16dc25db968b9b2d575",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Dutch",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "8992f2d2cfd2fa647e579e9eb31fc21f34da8333c29b6170fde17d2ed6623e9c",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "English (United States)",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "500bcb6f272b7c455156470ea06816f558f13b885723f84ee9eab7534c7dee61",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "English International",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "f2b835d2894afe3160b53f2cfc58daed95dab80d677596f0a69544fbae17dd05",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Estonian",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "0bf586cf3de2d8abdfc998b5a5270f3f5bc9586f7342aab7b0e3d1c212ae730b",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Finnish",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "d086fb0bc1574188e8533a7422b55a3fe3bc39d0e48da0e895dec3f370e472df",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "French",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "595a083f8b63efec1fc2cd5e7875d88c1c7e71d7b34369c3bc359e8a7ce666bf",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "French Canadian",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "10cb224a54aee8022ed250da75b00cc8e614b0336d975100a0f80dbbc38ecdc2",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "German",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "390042887ee2fbe34ac831c64e71d9057eb82cd98f989ac585ecf719e7f27f1b",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Greek",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "bbf9f2284fe7559ea8bdf960851a80231eada3aa7e740958948b79ab01d23478",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Hebrew",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "c511b047920a571e5d58d983e5ea3cc6811e20bb9cd6d255b73e85da88fd5bab",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Hungarian",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "de651996af788d7f55b8d11bfa45d5b20e22013687ea2c37f3325a8cd4d7c5e5",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Italian",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "8618e995c48fb6bb4d32c8cdf0e4b280473640736071c53943789f93a03bdd51",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Japanese",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "833e132e94335a7eecc2b3bb6ba9e16b199413504049cc19743752f402fb9cf7",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Korean",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "94aba682d5d3a1cba7f7a096a0e2a2b7a203513e75dd184ac4daf3a36b36f273",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Latvian",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "635899ea6901e7c9ce1c42e629d2e6daaff71128ed9d03c63b7dc0999805d613",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Lithuanian",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "2c85ad913811599893b510a8278bd64cd6a0c1e1238582a57cc81fb28f7a76a3",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Norwegian",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "6d9b301e9009fe9191a75dc537ce7d648649c3f991511105a89822bc19aed933",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Polish",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "8f9e526b24bdb89c4ee6bb550d8e42fee08fd9f657e4941a8f89fea77ca9be17",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Portuguese",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "deba3aa801c8eb6c6d354d124a62a4ce8f7c1e52d0c081fd132d0fa5e9017a0e",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Romanian",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "311879b09b0a990082bf4e47a1533bf994bc5379d9a41e4d386e5202df2719a1",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Russian",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "e9994bbd05440cd2fa2db846710119cf33a5aa2afd4ff71834d22a52cab5ffa6",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Serbian Latin",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "7fe3233a5162bd73f38ff378b824ca466a949354002d09fe47aa9aee2ab67d10",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Slovak",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "2178f38d5571b706770c932399f8a6139b58edb537872a0d9973ce7297a9eb6d",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Slovenian",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "dbf606ceb4ce1390f9f21ad1d96331848bc6b701cbab0012785881a1a1c0ec63",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Spanish",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "23d5d42e8cd37fe1bacc37920eaa1ab0bb044aae0d41eeeb6a77e82a8ca9a483",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Spanish (Mexico)",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "0d706bc138c9cd287c30d316fe9e623c5f700d085c430cb5329c8c4a1745e9bf",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Swedish",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "768e8ce3bc0a5fe1d8102063791f056d52d073d2c3f1a6d47c40c5dc9f5f6560",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Thai",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "13eeab6c3df650a8a219c2266f0768ba8583f8eede5d62eebf2caee641ce747e",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Turkish",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "99b00684f0fff80c64e305a5559d6bf30356b17303bd8e7ffb379cde9e7d23e7",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Ukrainian",
+      "arch": "arm64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "a75ae3f36cb9ffffedcb2d7ded9cef83ffb710eb1376610d2220684d987cb9a5",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Arabic",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "d9ac87c1e9e47e0eb34eed443e5691c31781074e67608a51aee50d7c7039f684",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Brazilian Portuguese",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "fe219a43a408534fb79b170925e750289de0d80ca52d297b0977dcf5e71b6d87",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Bulgarian",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "b795b52d598bf8fdea5975844731f4a50c5713876cefc513884354272b023af0",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Chinese Simplified",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "e951ab4ead95d45e00cdff6c9c05836f9499d3fd2fdeeae0e709549f12f9b5dc",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Chinese Traditional",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "3874fb17b092e6470d5b5f0175bbb69b228619aba5da1612905f6960a2f9eaf6",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Croatian",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "9c616600b6845dbd24eb705e35d0eec4311d0f6a88a35cb2b134fa487244796a",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Czech",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "c03816abf43f868381c3aaf9940e8fb33cb54d244a88e182bfbd1f887f1d74c9",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Danish",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "34b3fd033f10560f48366940768aea5ad5198407bec3e2eeb9bd730a80d39f26",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Dutch",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "bd4307df32bc8af33b39ccecb1174aeb345386630f89a2b86c7a4e36b55ea650",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "English (United States)",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "7e3f373bd3c2321b5d5125dfcf718dfbf1a0abc50a267118669951890df98a5d",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "English International",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "2cd0558801f831d0315897ba5c989b9a8192bc975f4e8d5f0c4e51ea0817196b",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Estonian",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "32b9d11b13e1a200ed7c08d2e495c4b57c6b38150c8dfc679c5e80bc7a5f8767",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Finnish",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "aa515279f02fb2b425eff341f0a1f158d61288c72cca5f9d87b79b5a23f7f918",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "French",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "f32e5538ee3f73206294378109501c9e2e2da78dcde66c43f4610b18ceebc0a7",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "French Canadian",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "193bbde65ec84e298a1c798959489c8375ed501cf973c6d37fa52bb22ee8d43b",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "German",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "40be4f83598455d8606d442b740aa2942740bc9f6104adc5d7320651d61dcbc0",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Greek",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "6458f3c2458790e0d78436574894f39b455924e83937e7c166d656730c441d29",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Hebrew",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "614acd776e654b26255f0cfcfac509217e6f98b6fe949fa478ab5514a7697b5f",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Hungarian",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "4a155cff6748f433b017761ff0b5b6029878ec6ef267674418d65e0fed7d0520",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Italian",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "923ec1a2ec46ccbe607fc81beaf9753bfbb6fc62220b7b8bffd56e66f6de3a0c",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Japanese",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "ec4c80aa16c1910562ea8eea82b86ccf2012375e0492b180178bb605de308292",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Korean",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "91e8ed6ba3dbfab3cbe9977c5484572759d57ecbe8b25b7a9e208a4f1594ab7e",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Latvian",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "c66f9d4a83e334e528180534e13be58cac052e1621408b065bf242e2977a8769",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Lithuanian",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "1802913b75b2cf54ab7ccc0a01426c6b5c94ba144a4777dbf37a67ceeb071b25",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Norwegian",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "0eadddd47a6d6d4524df40cbd9b779c32df222f7d2000de2b82a000ca9c5470f",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Polish",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "62c0c3b067c9adac99ddbd8a98eef6c7a51d5ffccc3d97bd02daccf1d6dfedb9",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Portuguese",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "f29eb5d997a7822ad8e7d6af2b9d23c9484ac86bdfd17f61cb287797cda66b13",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Romanian",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "3dd71e8f84bfdc0054e1c4383db2eac921d21952ac03b2231cb6e9610a2f7423",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Russian",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "aa646f5c7e9d2b78208154f21a8ec2a18e7b72998b6f2c022b5ffbbb305ebfa5",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Serbian Latin",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "ed796f19c1b2fc0912f4bc3bfe854425c760fb08946d4ee88bc1c3fab1d1862b",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Slovak",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "4702a4052a3e2ecff5665f84e766ef4cb4a660c712427a8ba083b121840e6d6a",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Slovenian",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "9828703784880421e6602504dfd99064e4cb739cc9b20aba22e3934372a14f9a",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Spanish",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "83231bcd4c509cfa51eb9a79056c6f1ca40df09110267832e780a881b9ee8f9e",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Spanish (Mexico)",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "d0e4704500012acf3551b6c394503638d21c4f1e58b410e7f8fa5d8d61bf3b8b",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Swedish",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "127dcc66ed7c1a797863fd3573ef5f2f17bdecb72425e74b7aa5186f50fada4a",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Thai",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "6be8412702b2c56099a98fd8fd058ffb869dc54035fc54a3bdfce99abb631faf",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Turkish",
+      "arch": "x64",
+      "build": "26300.9457"
+    },
+    {
+      "file_name": null,
+      "sha256": "2c2c6889e47273690842f8867539d204d3814820e235c520bf63a6140d7cefe3",
+      "product": "Windows 11 26H2",
+      "release": "11",
+      "language": "Ukrainian",
+      "arch": "x64",
+      "build": "26300.9457"
+    }
+  ]
+}
