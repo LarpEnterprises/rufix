@@ -10,7 +10,15 @@
 
 Rufix reproduces the exact **Rufus 4.17** drive, format, write-mode, checksum, bad-blocks, and Windows User Experience controls directly on Linux using an independent MIT-licensed Rust codebase (`rufix` CLI/core + `rufix-gui` GPUI desktop app) — with **zero synthetic presets**. Pick your ISO and USB drive, inspect dynamic partition/filesystem rules, configure any of the 12 explicit WUE checkboxes if installing Windows, review the generated execution plan, and write safely.
 
-> **Current status (`v0.2.0-dev.4` on `main`):** Rufus 4.17 parity option & cascade engine, single-pass MD5/SHA-1/SHA-256/SHA-512 hashing, hardware-tested multi-filesystem Linux writer & verifier (with automatic `install.wim` splitting for FAT32, a built-in UEFI:NTFS partition, and BIOS boot code for MBR Windows sticks), 12-option WUE `autounattend.xml` / `unattend.xml` generator, [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
+> **Current status (`v0.2.0-dev.4`):** Rufus 4.17 parity option & cascade engine, single-pass MD5/SHA-1/SHA-256/SHA-512 hashing, hardware-tested multi-filesystem Linux writer & verifier (with automatic `install.wim` splitting for FAT32, a built-in UEFI:NTFS partition, and BIOS boot code for MBR Windows sticks), 12-option WUE `autounattend.xml` / `unattend.xml` generator, [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
+
+### Install (Linux x86_64)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LarpEnterprises/rufix/main/scripts/install.sh | bash
+```
+
+Installs the latest release AppImage for the current user into `~/.local/bin` — no `sudo`, no Rust toolchain, no build dependencies. Works with `zsh` too (`| zsh`), and accepts `--version`, `--no-desktop` and `--uninstall`. See [Getting Started](#getting-started) for all options.
 
 ---
 
@@ -54,7 +62,66 @@ See [docs/rufus-parity-spec.md](docs/rufus-parity-spec.md) for the complete cont
 
 ## Getting Started
 
-### Option 1: AppImage (Linux x86_64)
+### Option 1: One-line install (Linux x86_64, no build tools)
+
+Install the latest release AppImage for the current user — no `sudo`, no Rust toolchain, no build dependencies:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LarpEnterprises/rufix/main/scripts/install.sh | bash
+```
+
+The installer is a single POSIX `sh` script, so it runs under `sh`, `dash`, `bash` and `zsh`. It downloads the AppImage from GitHub Releases, verifies its SHA-256 checksum, extracts it to `${PREFIX:-$HOME/.local}/lib/rufix` (so no `libfuse2` is needed), and creates the stable wrappers `rufix` and `rufix-gui` in `${PREFIX:-$HOME/.local}/bin` plus the desktop entry and icon.
+
+```bash
+INSTALL_URL=https://raw.githubusercontent.com/LarpEnterprises/rufix/main/scripts/install.sh
+
+# Latest release (bash, zsh, sh and dash all work)
+curl -fsSL "$INSTALL_URL" | bash
+curl -fsSL "$INSTALL_URL" | zsh
+
+# Pin a specific release
+curl -fsSL "$INSTALL_URL" | bash -s -- --version 0.2.0
+
+# Install without the desktop entry and icon
+curl -fsSL "$INSTALL_URL" | bash -s -- --no-desktop
+
+# Remove a previous user-local installation
+curl -fsSL "$INSTALL_URL" | bash -s -- --uninstall
+```
+
+> **Note:** this path requires a published GitHub Release. Until the first `v*` tag exists, use `./scripts/install.sh` from a checkout (Option 2).
+
+Prefer not to pipe a script into bash? Download it first and inspect it:
+
+```bash
+curl -fsSL -o rufix-install.sh https://raw.githubusercontent.com/LarpEnterprises/rufix/main/scripts/install.sh
+less rufix-install.sh
+bash rufix-install.sh
+```
+
+### Option 2: Install from a checkout (build from source)
+
+Build and install Rufix for the current user from a repository clone, without `sudo` and without writing outside your home directory:
+
+```bash
+git clone https://github.com/LarpEnterprises/rufix.git
+cd rufix
+./scripts/install.sh
+```
+
+The script verifies build and runtime dependencies (Rust toolchain, `pkg-config` modules, USB/filesystem tools), builds the workspace in release mode, installs `rufix` and `rufix-gui` to `${PREFIX:-$HOME/.local}/bin`, and adds the desktop entry and icon under `${XDG_DATA_HOME:-$HOME/.local/share}`.
+
+```bash
+PREFIX=/custom ./scripts/install.sh   # install binaries into /custom/bin
+./scripts/install.sh --skip-deps      # skip the dependency checks
+./scripts/install.sh --no-desktop     # skip the .desktop entry and icon
+./scripts/install.sh --uninstall      # remove the user-local installation
+./scripts/install.sh --help           # show all options
+```
+
+Running the same script through a pipe (`curl ... | bash`) switches to the prebuilt AppImage path automatically; force it with `--mode appimage`.
+
+### Option 3: AppImage manual download
 
 Automated x86_64 AppImage builds are produced by [GitHub Actions](.github/workflows/appimage.yml) on pushes to `main` (workflow artifacts) and published to GitHub Releases on `v*` tags.
 
@@ -67,23 +134,6 @@ chmod +x Rufix-*.AppImage
 # Or invoke the bundled CLI directly
 ./Rufix-*.AppImage --cli devices
 ./Rufix-*.AppImage --cli inspect /path/to/Win11.iso --hash
-```
-
-### Option 2: Install (user-local)
-
-Build and install Rufix for the current user, without `sudo` and without writing outside your home directory:
-
-```bash
-./install
-```
-
-The script verifies build and runtime dependencies (Rust toolchain, `pkg-config` modules, USB/filesystem tools), builds the workspace in release mode, installs `rufix` and `rufix-gui` to `${PREFIX:-$HOME/.local}/bin`, and adds the desktop entry and icon under `${XDG_DATA_HOME:-$HOME/.local/share}`.
-
-```bash
-PREFIX=/custom ./install   # install binaries into /custom/bin
-./install --skip-deps      # skip the dependency checks
-./install --no-desktop     # skip the .desktop entry and icon
-./install --help           # show all options
 ```
 
 ### Option 3: Build from Source
