@@ -1204,3 +1204,199 @@ fn ramdisk_real_linux_iso_boots_on_bios_in_qemu() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+// ---------------------------------------------------------------------------
+// ISO-less boot selections: FreeDOS, Syslinux, GRUB, Grub4DOS, ReactOS
+// ---------------------------------------------------------------------------
+
+use rufix::standalone_boot::Loader;
+
+/// A boot sector that writes `msg` to COM1 and halts (for loaders that
+/// chain-load a boot sector file at 0000:7C00).
+fn marker_boot_sector(msg: &str) -> Vec<u8> {
+    let mut code = marker_bootmgr(msg);
+    code.truncate(512);
+    assert!(24 + msg.len() + 5 < 510, "marker message too long");
+    code[510] = 0x55;
+    code[511] = 0xAA;
+    code
+}
+
+fn standalone_opts(device: BlockDevice, loader: Loader, fs: FileSystem) -> FormatOnlyOptions {
+    FormatOnlyOptions {
+        device,
+        scheme: PartitionScheme::Mbr,
+        filesystem: fs,
+        cluster_size: ClusterSize::Default,
+        label: "RUFIXBOOT".into(),
+        use_uefi_ntfs: false,
+        uefi_ntfs_img: None,
+        advanced_format: AdvancedFormatOptions::default(),
+        boot: Some(loader),
+        dry_run: false,
+    }
+}
+
+fn require_loader(loader: Loader, fs: FileSystem) {
+    let missing = rufix::standalone_boot::missing(loader, fs);
+    assert!(missing.is_empty(), "{} test needs: {}", loader.name(), missing.join("; "));
+}
+
+/// After formatting with a boot selection: the MBR carries boot code, the
+/// partition table is intact with partition 1 active, and the file system
+/// is clean. Loaders with their own partition boot record replaced mkfs's
+/// "not bootable" stub.
+fn assert_bootable_layout(disk: &RamDisk, loader: Loader, fs: FileSystem) {
+    let what = format!("{}/{fs:?}", loader.name());
+    let mbr = read_prefix(&disk.dev, 512);
+    assert!(mbr[..440].iter().any(|&b| b != 0), "{what}: no MBR boot code");
+    assert_eq!(&mbr[510..], &[0x55, 0xAA], "{what}: MBR signature");
+    assert_eq!(mbr[446], 0x80, "{what}: partition 1 is not active");
+    assert_eq!(&mbr[446 + 8..446 + 12], &2048u32.to_le_bytes(), "{what}: partition 1 start");
+    let pbr = read_prefix(&disk.part(1), 1024);
+    if matches!(loader, Loader::FreeDos | Loader::ReactOs | Loader::Syslinux4 | Loader::Syslinux6) {
+        assert!(
+            !pbr.windows(NOT_BOOTABLE.len()).any(|w| w == NOT_BOOTABLE),
+            "{what}: partition 1 still has the mkfs \"not bootable\" stub"
+        );
+    }
+    if matches!(loader, Loader::FreeDos | Loader::ReactOs) {
+        assert_eq!(&pbr[0x1C..0x20], &2048u32.to_le_bytes(), "{what}: hidden sectors");
+    }
+    check_fs(&disk.part(1), fs);
+}
+
+/// Files each loader must have put on the drive.
+fn expected_files(loader: Loader) -> &'static [&'static str] {
+    match loader {
+        Loader::FreeDos => &["KERNEL.SYS", "COMMAND.COM", "AUTOEXEC.BAT"],
+        Loader::ReactOs => &["FREELDR.SYS", "freeldr.ini"],
+        Loader::Grub4Dos => &["grldr", "grldr.mbr", "menu.lst"],
+        Loader::Grub2 => &["boot/grub/i386-pc/normal.mod", "boot/grub/i386-pc/core.img"],
+        Loader::Syslinux6 => &["ldlinux.sys", "ldlinux.c32"],
+        Loader::Syslinux4 => &["ldlinux.sys"],
+    }
+}
+
+/// Replace the starter config with one that prints `marker` on COM1.
+fn add_marker_config(root: &Path, loader: Loader, marker: &str) {
+    let write = |rel: &str, text: String| std::fs::write(root.join(rel), text).unwrap();
+    match loader {
+        Loader::FreeDos => write("AUTOEXEC.BAT", format!("@ECHO OFF\r\nECHO {marker}> COM1\r\n")),
+        Loader::ReactOs => {
+            std::fs::write(root.join("MARKER.BIN"), marker_boot_sector(marker)).unwrap();
+            write(
+                "freeldr.ini",
+                "[FREELOADER]\r\nDefaultOS=Marker\r\nTimeOut=0\r\n\r\n[Operating Systems]\r\nMarker=\"Marker\"\r\n\r\n\
+                 [Marker]\r\nBootType=BootSector\r\nBootSectorFile=\\MARKER.BIN\r\n"
+                    .into(),
+            );
+        }
+        Loader::Grub4Dos => {
+            std::fs::write(root.join("marker.bin"), marker_boot_sector(marker)).unwrap();
+            write("menu.lst", "timeout 0\ndefault 0\ntitle marker\nchainloader /marker.bin\nboot\n".into());
+        }
+        Loader::Grub2 => write(
+            "boot/grub/grub.cfg",
+            format!(
+                "serial --unit=0 --speed=115200\nterminal_input serial\nterminal_output serial\necho {marker}\nsleep 60\n"
+            ),
+        ),
+        // `SAY` doesn't reach the serial port; chain-load a marker boot sector.
+        Loader::Syslinux6 | Loader::Syslinux4 => {
+            std::fs::write(root.join("marker.bs"), marker_boot_sector(marker)).unwrap();
+            write("syslinux.cfg", "SERIAL 0 115200\nDEFAULT m\nTIMEOUT 1\nLABEL m\n  KERNEL marker.bs\n".into())
+        }
+    }
+}
+
+/// Every ISO-less boot selection, on every file system it offers (on a
+/// 1 GiB drive): the format succeeds, the drive has the loader's boot code
+/// and files, and it boots that loader on SeaBIOS in QEMU (each loader
+/// prints a marker on COM1 from a test config written onto the drive).
+fn standalone_boot_case(loader: Loader, filesystems: &[FileSystem]) {
+    let work = RamDir::new();
+    for &fs in filesystems {
+        require_loader(loader, fs);
+        let marker = format!("RUFIX-{}-{fs:?}-OK", loader.name().replace(' ', "").to_uppercase());
+        let disk = RamDisk::new(GIB);
+        format_drive_only(&standalone_opts(disk.device(), loader, fs))
+            .unwrap_or_else(|e| panic!("{}/{fs:?}: {e:#}", loader.name()));
+        assert_bootable_layout(&disk, loader, fs);
+        {
+            let usb = Mounted::new(&disk.part(1), fs, &work.path);
+            for rel in expected_files(loader) {
+                assert!(usb.path.join(rel).is_file(), "{}/{fs:?}: {rel} missing", loader.name());
+            }
+            if let Some(set) = loader.payload() {
+                for (dest, data) in set.load(&set.find().expect("payload")).unwrap() {
+                    assert_eq!(std::fs::read(usb.path.join(dest)).unwrap(), data, "{}: {dest}", loader.name());
+                }
+            }
+            add_marker_config(&usb.path, loader, &marker);
+        }
+        run("sync", &[]);
+        match boot_in_qemu_bios(&disk.backing, &work.path, &marker) {
+            Ok(_) => println!("{}/{fs:?}: booted on BIOS", loader.name()),
+            Err(log) => panic!("{}/{fs:?}: {marker} never appeared on COM1:\n{log}", loader.name()),
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn ramdisk_freedos_boots_on_bios_in_qemu() {
+    require_root!();
+    standalone_boot_case(Loader::FreeDos, &[FileSystem::Fat16, FileSystem::Fat32]);
+}
+
+#[test]
+#[ignore]
+fn ramdisk_reactos_freeldr_boots_on_bios_in_qemu() {
+    require_root!();
+    standalone_boot_case(Loader::ReactOs, &[FileSystem::Fat16, FileSystem::Fat32]);
+}
+
+#[test]
+#[ignore]
+fn ramdisk_grub4dos_boots_on_bios_in_qemu() {
+    require_root!();
+    standalone_boot_case(Loader::Grub4Dos, &[FileSystem::Fat32, FileSystem::Ntfs]);
+}
+
+#[test]
+#[ignore]
+fn ramdisk_grub2_boots_on_bios_in_qemu() {
+    require_root!();
+    standalone_boot_case(Loader::Grub2, &[FileSystem::Fat32, FileSystem::Ntfs, FileSystem::Ext4]);
+}
+
+#[test]
+#[ignore]
+fn ramdisk_syslinux6_boots_on_bios_in_qemu() {
+    require_root!();
+    standalone_boot_case(Loader::Syslinux6, &[FileSystem::Fat16, FileSystem::Fat32, FileSystem::Ntfs]);
+}
+
+#[test]
+#[ignore]
+fn ramdisk_syslinux4_boots_on_bios_in_qemu() {
+    require_root!();
+    standalone_boot_case(Loader::Syslinux4, &[FileSystem::Fat16, FileSystem::Fat32]);
+}
+
+/// A missing tool or unsupported file system stops the format before the
+/// drive is touched.
+#[test]
+#[ignore]
+fn ramdisk_standalone_boot_refuses_before_touching_disk() {
+    require_root!();
+    let disk = RamDisk::new(GIB);
+    std::fs::OpenOptions::new().write(true).open(&disk.dev).unwrap().write_all(b"UNTOUCHED").unwrap();
+    let err = format_drive_only(&standalone_opts(disk.device(), Loader::FreeDos, FileSystem::Ntfs)).unwrap_err();
+    assert!(err.to_string().contains("can't boot"), "{err:#}");
+    let mut gpt = standalone_opts(disk.device(), Loader::Grub2, FileSystem::Fat32);
+    gpt.scheme = PartitionScheme::Gpt;
+    assert!(format_drive_only(&gpt).unwrap_err().to_string().contains("MBR"));
+    assert_eq!(&read_prefix(&disk.dev, 9), b"UNTOUCHED");
+}

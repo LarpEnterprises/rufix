@@ -171,6 +171,16 @@ jobs:
           sudo RUFIX_EXPECT_BUNDLED=1 /tmp/squashfs-root/usr/bin/ramdisk_tests \
             --ignored --test-threads=1 --nocapture isolinux_iso_boots grub_iso_boots
 
+      - name: Boot-test the boot selections without an image (RAM disk + QEMU)
+        run: |
+          # FreeDOS, ReactOS, Grub4DOS, GRUB 2 and Syslinux 4/6 drives, made with the
+          # bundled tools, each booted on SeaBIOS. The pinned upstream files are
+          # fetched (hash-checked) as the runner user; the tests find them under sudo.
+          sudo apt-get install -y --no-install-recommends ntfs-3g
+          APPIMAGE_EXTRACT_AND_RUN=1 "$(ls dist/*.AppImage)" --cli boot-files fetch
+          sudo /tmp/squashfs-root/usr/bin/ramdisk_tests --ignored --test-threads=1 --nocapture \
+            freedos reactos grub4dos grub2_boots syslinux6 syslinux4 standalone
+
       - name: Upload AppImage artifact
         uses: actions/upload-artifact@v4
         with:

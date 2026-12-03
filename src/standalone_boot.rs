@@ -9,7 +9,7 @@
 //! |------------|----------------------------|---------------------------------|-------------------------------|
 //! | FreeDOS    | `ms-sys --mbr`             | `ms-sys --fat16free/--fat32free`| `KERNEL.SYS`, `COMMAND.COM`   |
 //! | ReactOS    | `ms-sys --mbrreactos`      | `ms-sys --fat16ros/--fat32ros`  | `FREELDR.SYS`, `freeldr.ini`  |
-//! | Grub4DOS   | `ms-sys --mbrgrub4dos`     | —                               | `grldr`, `menu.lst`           |
+//! | Grub4DOS   | Grub4DOS `grldr.mbr`       | —                               | `grldr`, `menu.lst`           |
 //! | GRUB 2     | `grub-install` (i386-pc)   | —                               | `/boot/grub`                  |
 //! | Syslinux 6 | Syslinux `mbr.bin`         | `syslinux --install`            | `ldlinux.sys`, `ldlinux.c32`  |
 //! | Syslinux 4 | Syslinux `mbr.bin`         | `syslinux4 --install`           | `ldlinux.sys`                 |
@@ -133,17 +133,29 @@ const FREEDOS_FILES: &[PayloadFile] = &[
     },
 ];
 
-/// Grub4DOS: the last BIOS build published on GitHub.
-const GRUB4DOS_FILES: &[PayloadFile] = &[PayloadFile {
-    asset: "grldr",
-    url: "https://github.com/chenall/grub4dos/releases/download/2020-08-09-0da21fe/grub4dos-0.4.6a-2020-08-09.7z",
-    sha256: "dece3f8d20f84ae0d0fb892b5c3a2d19e7233d0d8885b0027a6f43d77239128d",
-    image_path: "grldr",
-    archive: Some(Archive {
-        sha256: "73fd88d7eb231bf0321f6159e0f40e7d4dd18529d8b6f6dde2a0f1b2555c571f",
-        members: &["grub4dos-0.4.6a/grldr"],
-    }),
-}];
+/// Grub4DOS: the last BIOS build published on GitHub. `grldr.mbr` is its
+/// 8 KiB MBR: boot code for sector 0 plus a helper for the 15 sectors after
+/// it (ms-sys only writes the first sector, which then stops at "Missing
+/// helper"). It is also copied to the drive, as `bootlace` would use it.
+const GRUB4DOS_URL: &str =
+    "https://github.com/chenall/grub4dos/releases/download/2020-08-09-0da21fe/grub4dos-0.4.6a-2020-08-09.7z";
+const GRUB4DOS_SHA256: &str = "73fd88d7eb231bf0321f6159e0f40e7d4dd18529d8b6f6dde2a0f1b2555c571f";
+const GRUB4DOS_FILES: &[PayloadFile] = &[
+    PayloadFile {
+        asset: "grldr",
+        url: GRUB4DOS_URL,
+        sha256: "dece3f8d20f84ae0d0fb892b5c3a2d19e7233d0d8885b0027a6f43d77239128d",
+        image_path: "grldr",
+        archive: Some(Archive { sha256: GRUB4DOS_SHA256, members: &["grub4dos-0.4.6a/grldr"] }),
+    },
+    PayloadFile {
+        asset: "grldr.mbr",
+        url: GRUB4DOS_URL,
+        sha256: "f5c6e8e2c1eb7380285fa9cb1c9168e92d5b3b55cde052c043ba81ed17b9acef",
+        image_path: "grldr.mbr",
+        archive: Some(Archive { sha256: GRUB4DOS_SHA256, members: &["grub4dos-0.4.6a/grldr.mbr"] }),
+    },
+];
 
 /// ReactOS: FreeLoader from the 0.4.15 boot CD (a ~117 MB download, of which
 /// only the 400 KiB `freeldr.sys` is kept).
@@ -212,7 +224,8 @@ pub fn missing(loader: Loader, fs: FileSystem) -> Vec<String> {
         return missing;
     }
     match loader {
-        Loader::FreeDos | Loader::ReactOs | Loader::Grub4Dos => {
+        Loader::Grub4Dos => {}
+        Loader::FreeDos | Loader::ReactOs => {
             if !ms_sys_available() {
                 missing.push(format!(
                     "the `{MS_SYS}` tool (https://ms-sys.sourceforge.net/; bundled in the AppImage)"
@@ -281,7 +294,7 @@ pub fn describe(loader: Loader, fs: FileSystem) -> String {
             source(loader.payload())
         ),
         Loader::Grub4Dos => format!(
-            "Grub4DOS MBR via {MS_SYS}; grldr{} and a starter menu.lst",
+            "Grub4DOS MBR (grldr.mbr); grldr{} and a starter menu.lst",
             source(loader.payload())
         ),
         Loader::Grub2 => "GRUB 2 for BIOS (grub-install --target=i386-pc), starts at the GRUB prompt".into(),
@@ -370,7 +383,11 @@ pub fn install(
             })
         }
         Loader::Grub4Dos => {
-            run_ms_sys(&["--force", "--mbrgrub4dos", disk])?;
+            let set = loader.payload().context("Grub4DOS payload")?;
+            let dir = prepared.payload_dir.as_ref().context("Grub4DOS files were not prepared")?;
+            let files = set.load(dir)?;
+            let mbr = &files.iter().find(|(p, _)| *p == "grldr.mbr").context("grldr.mbr")?.1;
+            write_grub4dos_mbr(disk, mbr)?;
             with_mounted(&mut |root| {
                 copy_payload(prepared, root)?;
                 std::fs::write(root.join("menu.lst"), GRUB4DOS_MENU).context("cannot write menu.lst")
@@ -386,13 +403,44 @@ pub fn install(
                     .context("cannot copy ldlinux.c32")
                     .map(|_| ())
             })?;
-            linux_boot::install_syslinux(disk, part, "")
+            retry_busy(|| linux_boot::install_syslinux(disk, part, ""))
         }
         Loader::Syslinux4 => {
             let installer = syslinux4().context("the Syslinux 4 installer was not found")?;
-            run(&installer, &["--install", part])?;
+            retry_busy(|| run(&installer, &["--install", part]))?;
             let mbr = linux_boot::syslinux_mbr().context("Syslinux's mbr.bin was not found")?;
             linux_boot::write_mbr_code(disk, &std::fs::read(&mbr).with_context(|| format!("cannot read {}", mbr.display()))?)
+        }
+    }
+}
+
+/// Grub4DOS's MBR is 16 sectors: its first 440 bytes replace the MBR boot
+/// code (keeping the disk signature and partition table), the rest goes in
+/// the gap before partition 1, which starts at 1 MiB.
+pub fn write_grub4dos_mbr(disk: &str, grldr_mbr: &[u8]) -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    if grldr_mbr.len() != 8192 || grldr_mbr[510..512] != [0x55, 0xAA] {
+        bail!("grldr.mbr is not a 16-sector Grub4DOS MBR");
+    }
+    linux_boot::write_mbr_code(disk, &grldr_mbr[..440])?;
+    let mut dev = std::fs::OpenOptions::new().write(true).open(disk).with_context(|| format!("cannot open {disk}"))?;
+    dev.seek(SeekFrom::Start(512))?;
+    dev.write_all(&grldr_mbr[512..]).with_context(|| format!("cannot write the Grub4DOS MBR helper to {disk}"))?;
+    dev.sync_all().with_context(|| format!("cannot flush {disk}"))
+}
+
+/// The Syslinux installers mount the partition themselves and fail if it is
+/// briefly busy afterwards (a desktop's disk monitor probing the new file
+/// system); try again a few times before giving up.
+fn retry_busy(mut f: impl FnMut() -> Result<()>) -> Result<()> {
+    let mut attempt = 0;
+    loop {
+        match f() {
+            Err(e) if attempt < 4 && e.to_string().contains("busy") => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            other => return other,
         }
     }
 }

@@ -696,10 +696,14 @@ impl GuiState {
                 }
             }
             other => {
-                return Some(format!(
-                    "{} BIOS bootloader payload creation is scheduled for v0.3.x; choose Non bootable or Disk or ISO image.",
-                    other.display_name()
-                ));
+                if let Err(e) = rufix::bios_boot::check_boot_selection_supported(other) {
+                    return Some(e.to_string());
+                }
+                if let Some(loader) = rufix::standalone_boot::Loader::for_selection(other) {
+                    if let Err(e) = rufix::standalone_boot::preflight(loader, self.config.file_system) {
+                        return Some(e.to_string());
+                    }
+                }
             }
         }
         if let Some(err) = self.username_error() {
@@ -734,10 +738,6 @@ impl GuiState {
             return Vec::new();
         };
         match self.config.boot_selection {
-            BootSelection::NonBootable | BootSelection::UefiNtfs => {
-                let opts = format_options_from_config(&self.config, dev);
-                build_format_plan(&opts)
-            }
             BootSelection::DiskOrIsoImage => {
                 if self.config.iso_path.is_none() {
                     return Vec::new();
@@ -745,7 +745,10 @@ impl GuiState {
                 let opts = write_options_from_config(&self.config, dev);
                 build_write_plan(&opts, self.iso_for_rules())
             }
-            _ => Vec::new(),
+            _ => {
+                let opts = format_options_from_config(&self.config, dev);
+                build_format_plan(&opts)
+            }
         }
     }
 
@@ -913,85 +916,85 @@ impl GuiState {
         let dev = self.selected_device()?;
         let mut args = vec![rufix_bin.to_string()];
 
-        match self.config.boot_selection {
-            BootSelection::NonBootable | BootSelection::UefiNtfs => {
-                args.push("format".into());
-                args.extend(["--device".into(), dev.path.clone()]);
-                args.extend([
-                    "--scheme".into(),
-                    cli_scheme(self.config.partition_scheme).into(),
-                ]);
-                args.extend(["--fs".into(), cli_fs(self.config.file_system).into()]);
-                args.extend([
-                    "--label".into(),
-                    sanitize_volume_label(&self.config.volume_label, self.config.file_system),
-                ]);
-                if let Some(cs) = cli_cluster(self.config.cluster_size) {
-                    args.extend(["--cluster-size".into(), cs]);
-                }
-                if let Some(img) = &self.config.uefi_ntfs_img {
-                    args.extend(["--uefi-ntfs-img".into(), img.display().to_string()]);
-                }
-                append_advanced_args(&self.config, &mut args);
-                append_format_args(&self.config, &mut args);
-                args.push("--yes".into());
-                Some(args)
+        let boot = self.config.boot_selection;
+        if boot != BootSelection::DiskOrIsoImage {
+            args.push("format".into());
+            args.extend(["--device".into(), dev.path.clone()]);
+            if rufix::standalone_boot::Loader::for_selection(boot).is_some() {
+                args.extend(["--boot".into(), cli_boot(boot).into()]);
             }
-            BootSelection::DiskOrIsoImage => {
-                let iso = self.config.iso_path.as_ref()?;
-                args.push("write".into());
-                args.extend(["--iso".into(), iso.display().to_string()]);
-                args.extend(["--device".into(), dev.path.clone()]);
-                args.extend(["--boot".into(), cli_boot(self.config.boot_selection).into()]);
-                args.extend([
-                    "--scheme".into(),
-                    cli_scheme(self.config.partition_scheme).into(),
-                ]);
-                args.extend([
-                    "--target".into(),
-                    cli_target(self.config.target_system).into(),
-                ]);
-                args.extend(["--fs".into(), cli_fs(self.config.file_system).into()]);
-                if let Some(cs) = cli_cluster(self.config.cluster_size) {
-                    args.extend(["--cluster-size".into(), cs]);
-                }
-                args.extend([
-                    "--label".into(),
-                    sanitize_volume_label(&self.config.volume_label, self.config.file_system),
-                ]);
-                match self.config.image_option {
-                    ImageOption::StandardWindowsInstallation => {
-                        args.extend(["--image-option".into(), "standard".into()]);
-                    }
-                    ImageOption::WindowsToGo => {
-                        args.extend(["--image-option".into(), "w2-g".into()]);
-                    }
-                    ImageOption::Persistence { size_mb } => {
-                        args.extend(["--image-option".into(), "persistence".into()]);
-                        args.extend(["--persistence-mb".into(), size_mb.to_string()]);
-                    }
-                }
-                args.extend([
-                    "--write-mode".into(),
-                    cli_write_mode(self.config.write_mode).into(),
-                ]);
-                if let Some(img) = &self.config.uefi_ntfs_img {
-                    args.extend(["--uefi-ntfs-img".into(), img.display().to_string()]);
-                }
-                if let Some(dir) = &self.config.drivers_dir {
-                    args.extend(["--drivers".into(), dir.display().to_string()]);
-                }
-                append_wue_args(&self.config, &mut args);
-                append_advanced_args(&self.config, &mut args);
-                append_format_args(&self.config, &mut args);
-                if self.config.wue.silent_install && self.config.confirm_silent_wipe {
-                    args.push("--confirm-silent-wipe".into());
-                }
-                args.push("--yes".into());
-                Some(args)
+            args.extend([
+                "--scheme".into(),
+                cli_scheme(self.config.partition_scheme).into(),
+            ]);
+            args.extend(["--fs".into(), cli_fs(self.config.file_system).into()]);
+            args.extend([
+                "--label".into(),
+                sanitize_volume_label(&self.config.volume_label, self.config.file_system),
+            ]);
+            if let Some(cs) = cli_cluster(self.config.cluster_size) {
+                args.extend(["--cluster-size".into(), cs]);
             }
-            _ => None,
+            if let Some(img) = &self.config.uefi_ntfs_img {
+                args.extend(["--uefi-ntfs-img".into(), img.display().to_string()]);
+            }
+            append_advanced_args(&self.config, &mut args);
+            append_format_args(&self.config, &mut args);
+            args.push("--yes".into());
+            return Some(args);
         }
+
+        let iso = self.config.iso_path.as_ref()?;
+        args.push("write".into());
+        args.extend(["--iso".into(), iso.display().to_string()]);
+        args.extend(["--device".into(), dev.path.clone()]);
+        args.extend(["--boot".into(), cli_boot(self.config.boot_selection).into()]);
+        args.extend([
+            "--scheme".into(),
+            cli_scheme(self.config.partition_scheme).into(),
+        ]);
+        args.extend([
+            "--target".into(),
+            cli_target(self.config.target_system).into(),
+        ]);
+        args.extend(["--fs".into(), cli_fs(self.config.file_system).into()]);
+        if let Some(cs) = cli_cluster(self.config.cluster_size) {
+            args.extend(["--cluster-size".into(), cs]);
+        }
+        args.extend([
+            "--label".into(),
+            sanitize_volume_label(&self.config.volume_label, self.config.file_system),
+        ]);
+        match self.config.image_option {
+            ImageOption::StandardWindowsInstallation => {
+                args.extend(["--image-option".into(), "standard".into()]);
+            }
+            ImageOption::WindowsToGo => {
+                args.extend(["--image-option".into(), "w2-g".into()]);
+            }
+            ImageOption::Persistence { size_mb } => {
+                args.extend(["--image-option".into(), "persistence".into()]);
+                args.extend(["--persistence-mb".into(), size_mb.to_string()]);
+            }
+        }
+        args.extend([
+            "--write-mode".into(),
+            cli_write_mode(self.config.write_mode).into(),
+        ]);
+        if let Some(img) = &self.config.uefi_ntfs_img {
+            args.extend(["--uefi-ntfs-img".into(), img.display().to_string()]);
+        }
+        if let Some(dir) = &self.config.drivers_dir {
+            args.extend(["--drivers".into(), dir.display().to_string()]);
+        }
+        append_wue_args(&self.config, &mut args);
+        append_advanced_args(&self.config, &mut args);
+        append_format_args(&self.config, &mut args);
+        if self.config.wue.silent_install && self.config.confirm_silent_wipe {
+            args.push("--confirm-silent-wipe".into());
+        }
+        args.push("--yes".into());
+        Some(args)
     }
 
     pub fn save_image_command_args(&self, rufix_bin: &str, output: &Path) -> Option<Vec<String>> {
@@ -1351,6 +1354,27 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--scheme", "sfd"]));
         assert!(args.contains(&"--no-quick-format".to_string()));
         assert!(args.windows(2).any(|w| w == ["--bad-blocks-passes", "two"]));
+    }
+
+    #[test]
+    fn standalone_boot_selections_use_the_format_path() {
+        let mut state = GuiState::new();
+        state.refresh_devices(vec![usb_dev("/dev/sda", 16)]);
+        state.show_advanced_drive = true;
+        state.set_boot_selection(BootSelection::FreeDos);
+        assert_eq!(state.config.partition_scheme, PartitionScheme::Mbr);
+        assert!(state.plan_steps().iter().any(|s| s.title == "Install FreeDOS boot loader"));
+        match state.write_command_args("rufix") {
+            Some(args) => {
+                assert_eq!(args[1], "format");
+                assert!(args.windows(2).any(|w| w == ["--boot", "free-dos"]));
+            }
+            // Machines without ms-sys can't make FreeDOS drives; Start says why.
+            None => assert!(state.start_block_reason().unwrap().contains("FreeDOS boot needs")),
+        }
+        state.set_boot_selection(BootSelection::MsDos);
+        assert!(state.start_block_reason().unwrap().contains("MS-DOS"));
+        assert!(state.write_command_args("rufix").is_none());
     }
 
     #[test]
