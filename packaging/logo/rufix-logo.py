@@ -2,7 +2,7 @@
 
 Usage (headless):
     blender --background --factory-startup --python packaging/logo/rufix-logo.py -- \
-        --out rufix-logo.png [--size 1024] [--samples 128] [--blend rufix-logo.blend]
+        --out packaging/logo/rufix-logo.png --icons packaging/appimage/icons
 
 The background is transparent. The text uses DejaVu Sans Mono Bold (falls back
 to any monospace font found below, then Blender's built-in font).
@@ -34,6 +34,9 @@ FONT_CANDIDATES = [
     "/usr/share/fonts/liberation/LiberationMono-Bold.ttf",
 ]
 
+# Standard hicolor icon theme sizes for the app icon (--icons).
+ICON_SIZES = (512, 256, 128, 64, 48, 32)
+
 # Stick dimensions (Blender units). Front face points at -Y, top at +Z.
 BODY_W, BODY_D, BODY_H = 1.0, 0.36, 1.7
 PLUG_W, PLUG_D, PLUG_H = 0.62, 0.24, 0.62
@@ -46,6 +49,8 @@ def parse_args():
     p.add_argument("--size", type=int, default=1024)
     p.add_argument("--samples", type=int, default=512)
     p.add_argument("--blend", default=None, help="also save the scene as .blend")
+    p.add_argument("--icons", default=None, metavar="DIR",
+                   help="also render rufix-<N>.png app icons at the hicolor sizes into DIR")
     p.add_argument("--length", type=float, default=BODY_H,
                    help="body length; width is 1.0 (plug adds about 0.65)")
     p.add_argument("--fill", type=float, default=0.9,
@@ -450,8 +455,18 @@ def main():
     build(args)
     if args.blend:
         bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(args.blend))
+    scene = bpy.context.scene
     bpy.ops.render.render(write_still=True)
-    print("Wrote", bpy.context.scene.render.filepath)
+    print("Wrote", scene.render.filepath)
+    if args.icons:
+        # Render each size natively: Cycles' pixel filter antialiases better
+        # than shrinking the large image, and the framing is size-independent.
+        os.makedirs(args.icons, exist_ok=True)
+        for size in ICON_SIZES:
+            scene.render.resolution_x = scene.render.resolution_y = size
+            scene.render.filepath = os.path.join(os.path.abspath(args.icons), f"rufix-{size}.png")
+            bpy.ops.render.render(write_still=True)
+            print("Wrote", scene.render.filepath)
 
 
 main()

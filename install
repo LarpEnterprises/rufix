@@ -197,15 +197,24 @@ INSTALLED_PATHS=("$BIN_DIR/rufix" "$BIN_DIR/rufix-gui")
 
 if [ "$INSTALL_DESKTOP" -eq 1 ]; then
     APP_DIR="$DATA_HOME/applications"
-    ICON_DIR="$DATA_HOME/icons/hicolor/scalable/apps"
-    install -d "$APP_DIR" "$ICON_DIR"
+    install -d "$APP_DIR"
     # Use an absolute Exec path: rofi/launchers may inherit a PATH that does
     # not contain ~/.local/bin even when the interactive shell does.
     sed -e "s|^Exec=.*|Exec=$BIN_DIR/rufix-gui|" \
         "$REPO_ROOT/packaging/appimage/rufix.desktop" > "$APP_DIR/rufix.desktop"
     chmod 0644 "$APP_DIR/rufix.desktop"
-    install -m 644 "$REPO_ROOT/packaging/appimage/rufix.svg" "$ICON_DIR/rufix.svg"
-    INSTALLED_PATHS+=("$APP_DIR/rufix.desktop" "$ICON_DIR/rufix.svg")
+    INSTALLED_PATHS+=("$APP_DIR/rufix.desktop")
+    for size in 512 256 128 64 48 32; do
+        ICON_DIR="$DATA_HOME/icons/hicolor/${size}x${size}/apps"
+        install -d "$ICON_DIR"
+        install -m 644 "$REPO_ROOT/packaging/appimage/icons/rufix-${size}.png" "$ICON_DIR/rufix.png"
+        INSTALLED_PATHS+=("$ICON_DIR/rufix.png")
+    done
+    # Drop the SVG icon older versions installed; it would win over the PNGs.
+    rm -f "$DATA_HOME/icons/hicolor/scalable/apps/rufix.svg"
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -f -t "$DATA_HOME/icons/hicolor" >/dev/null 2>&1 || true
+    fi
 
     if command -v desktop-file-validate >/dev/null 2>&1; then
         desktop-file-validate "$APP_DIR/rufix.desktop" || true
