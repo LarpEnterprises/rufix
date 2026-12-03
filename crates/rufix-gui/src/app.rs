@@ -1,28 +1,48 @@
 //! GPUI view, layout and event wiring for the Rufix desktop app.
 //!
-//! Clean minimal dark-neutral layout implementing Rufus 4.17 option parity
-//! with zero synthetic presets.
+//! A single light-grey column: a top bar, one scrolling body and a footer that
+//! always stays visible. All state transitions live in [`GuiState`]; this
+//! module only renders it and forwards user events.
 
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use gpui::{
     actions, div, prelude::*, px, size, App, Application, Bounds, ClickEvent, Context, CursorStyle,
-    ElementId, FocusHandle, Hsla, KeyDownEvent, PathPromptOptions, Render, SharedString, Window,
-    WindowBounds, WindowOptions,
+    Div, ElementId, FocusHandle, FontWeight, Hsla, KeyDownEvent, PathPromptOptions, Render,
+    SharedString, Timer, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use rufix::devices::{format_bytes, list_devices, BlockDevice};
 use rufix::hash::compute_all_checksums;
 use rufix::iso::{inspect_iso, IsoReport};
 use rufix::options::{
-    Architecture, BadBlocksPasses, BootSelection, ClusterSize, ImageOption, WriteMode,
+    Architecture, BadBlocksPasses, BootSelection, ClusterSize, FileSystem, ImageOption,
+    PartitionScheme, TargetSystem, WriteMode, GIB,
 };
 
+use crate::components::{self, ButtonKind};
 use crate::state::{GuiState, WueOpenOrigin, SILENT_ACK_LABELS};
 use crate::theme;
 
 actions!(rufix_gui, [Quit]);
 
+/// An event streamed from the privileged writer thread.
+enum WriteEvent {
+    Line(String),
+    Done(Option<i32>),
+    SpawnError(String),
+}
+
+enum WritePurpose {
+    Flash,
+    Save(PathBuf),
+}
+
+/// The single root view. All state transitions live in [`GuiState`]; this view
+/// only renders them and forwards user events.
 pub struct RufixApp {
     state: GuiState,
     volume_focus: FocusHandle,
@@ -30,10 +50,17 @@ pub struct RufixApp {
     wue_timezone_focus: FocusHandle,
     wue_locale_focus: FocusHandle,
     wue_keyboard_focus: FocusHandle,
+    modal_focus: FocusHandle,
+    demo_mode: bool,
+    scan_in_flight: bool,
+    wue_expanded: bool,
+    show_plan: bool,
 }
 
 impl RufixApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let variant = demo_variant();
+        let demo_mode = variant.is_some();
         let mut app = Self {
             state: GuiState::new(),
             volume_focus: cx.focus_handle(),
@@ -41,17 +68,32 @@ impl RufixApp {
             wue_timezone_focus: cx.focus_handle(),
             wue_locale_focus: cx.focus_handle(),
             wue_keyboard_focus: cx.focus_handle(),
+            modal_focus: cx.focus_handle(),
+            demo_mode,
+            scan_in_flight: false,
+            wue_expanded: false,
+            show_plan: false,
         };
-        app.spawn_device_scan(cx);
+        if app.demo_mode {
+            app.seed_demo(variant.as_deref());
+        } else {
+            app.spawn_device_scan(cx);
+        }
         app
     }
 
     pub fn run() {
         Application::new().run(|cx: &mut App| {
-            let bounds = Bounds::centered(None, size(px(1160.0), px(820.0)), cx);
+            let bounds = Bounds::centered(None, size(px(900.0), px(740.0)), cx);
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Rufix".into()),
+                        ..Default::default()
+                    }),
+                    app_id: Some("rufix".to_string()),
+                    window_min_size: Some(size(px(380.0), px(460.0))),
                     ..Default::default()
                 },
                 |_, cx| cx.new(Self::new),
@@ -64,22 +106,98 @@ impl RufixApp {
     }
 
     // -----------------------------------------------------------------
-    // Async actions & event handlers
+    // Scanning
     // -----------------------------------------------------------------
 
     fn spawn_device_scan(&mut self, cx: &mut Context<Self>) {
-        let include_usb_hdd = self.state.config.advanced_drive.list_usb_hard_drives;
+        if self.demo_mode || self.scan_in_flight {
+            return;
+        }
+        self.scan_in_flight = true;
         self.state.status_message = "Scanning drives…".to_string();
+        let include_usb_hard_drives = self.state.config.advanced_drive.list_usb_hard_drives;
         cx.spawn(async move |this, cx| {
             let devices = cx
-                .background_spawn(async move { list_devices(include_usb_hdd, false) })
+                .background_spawn(async move { list_devices(include_usb_hard_drives, false) })
                 .await;
             this.update(cx, |view, cx| {
+                view.scan_in_flight = false;
                 match devices {
                     Ok(devices) => view.state.refresh_devices(devices),
                     Err(error) => {
-                        view.state.status_message = "Could not scan block devices.".to_string();
+                        view.state.status_message = "Could not list block devices.".to_string();
                         view.state.push_log(format!("lsblk error: {error:#}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------
+    // Async actions & event handlers
+    // -----------------------------------------------------------------
+
+    fn choose_iso(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Disk or ISO image".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let path = match receiver.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(path) => path,
+                    None => return,
+                },
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => {
+                    this.update(cx, |view, cx| {
+                        view.state.push_log(format!("Image picker error: {error}"));
+                        view.state.status_message = "File picker failed.".to_string();
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+                Err(error) => {
+                    this.update(cx, |view, cx| {
+                        view.state
+                            .push_log(format!("File picker unavailable: {error}"));
+                        view.state.status_message = "File picker unavailable.".to_string();
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+            };
+
+            let inspection = cx
+                .background_spawn(async move {
+                    let result = inspect_iso(&path, false);
+                    (path, result)
+                })
+                .await;
+            this.update(cx, |view, cx| {
+                let (path, result) = inspection;
+                match result {
+                    Ok(report) => {
+                        let dd = report.is_dd_only;
+                        view.state.apply_iso_report(report);
+                        view.state.set_write_mode(if dd {
+                            WriteMode::DdImage
+                        } else {
+                            WriteMode::IsoImage
+                        });
+                    }
+                    Err(error) => {
+                        view.state.set_iso_error(format!("{error:#}"));
+                        view.state
+                            .push_log(format!("ISO inspect failed: {}", path.display()));
                     }
                 }
                 cx.notify();
@@ -89,60 +207,12 @@ impl RufixApp {
         .detach();
     }
 
-    fn refresh_devices(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        self.spawn_device_scan(cx);
-        cx.notify();
-    }
-
-    fn choose_iso(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Select Disk or ISO image".into()),
-        });
-        cx.spawn(async move |this, cx| match receiver.await {
-            Ok(Ok(Some(paths))) => {
-                if let Some(path) = paths.into_iter().next() {
-                    let report = cx
-                        .background_spawn(async move { inspect_iso(&path, false) })
-                        .await;
-                    this.update(cx, |view, cx| {
-                        match report {
-                            Ok(report) => view.state.apply_iso_report(report),
-                            Err(error) => view.state.set_iso_error(format!("{error:#}")),
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                }
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(err)) => {
-                this.update(cx, |view, cx| {
-                    view.state.push_log(format!("Image picker error: {err}"));
-                    view.state.status_message = "File picker failed.".to_string();
-                    cx.notify();
-                })
-                .ok();
-            }
-            Err(err) => {
-                this.update(cx, |view, cx| {
-                    view.state
-                        .push_log(format!("File picker canceled/unavailable: {err}"));
-                    cx.notify();
-                })
-                .ok();
-            }
-        })
-        .detach();
-    }
-
-    fn open_checksums(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn open_checksums(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(iso_path) = self.state.config.iso_path.clone() else {
             return;
         };
         self.state.checksums_modal_open = true;
+        window.focus(&self.modal_focus);
         if self.state.checksums.is_some() || self.state.checksums_loading {
             cx.notify();
             return;
@@ -152,24 +222,22 @@ impl RufixApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let res = cx
+            let result = cx
                 .background_spawn(async move { compute_all_checksums(&iso_path) })
                 .await;
             this.update(cx, |view, cx| {
                 view.state.checksums_loading = false;
-                match res {
+                match result {
                     Ok(sums) => {
-                        view.state.push_log(format!(
-                            "SHA-256 ({}): {}",
-                            sums.size_bytes, sums.sha256
-                        ));
+                        view.state
+                            .push_log(format!("SHA-256 ({}): {}", sums.size_bytes, sums.sha256));
                         view.state.checksums = Some(sums);
                     }
-                    Err(err) => {
-                        let msg = format!("{err:#}");
+                    Err(error) => {
+                        let message = format!("{error:#}");
                         view.state
-                            .push_log(format!("Checksum computation failed: {msg}"));
-                        view.state.checksums_error = Some(msg);
+                            .push_log(format!("Checksum computation failed: {message}"));
+                        view.state.checksums_error = Some(message);
                     }
                 }
                 cx.notify();
@@ -195,6 +263,9 @@ impl RufixApp {
             if let Ok(Ok(Some(paths))) = receiver.await {
                 if let Some(path) = paths.into_iter().next() {
                     this.update(cx, |view, cx| {
+                        view.state.status_message = format!("UEFI:NTFS image: {}", path.display());
+                        view.state
+                            .push_log(format!("UEFI:NTFS image set to {}", path.display()));
                         view.state.set_uefi_ntfs_img(Some(path));
                         cx.notify();
                     })
@@ -203,6 +274,18 @@ impl RufixApp {
             }
         })
         .detach();
+    }
+
+    fn clear_uefi_ntfs_img(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.set_uefi_ntfs_img(None);
+        self.state.status_message = "UEFI:NTFS image cleared.".to_string();
+        self.state.push_log("UEFI:NTFS image cleared.".to_string());
+        cx.notify();
     }
 
     fn choose_drivers_dir(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -216,6 +299,9 @@ impl RufixApp {
             if let Ok(Ok(Some(paths))) = receiver.await {
                 if let Some(path) = paths.into_iter().next() {
                     this.update(cx, |view, cx| {
+                        view.state.status_message = format!("Driver folder: {}", path.display());
+                        view.state
+                            .push_log(format!("Driver folder set to {}", path.display()));
                         view.state.set_drivers_dir(Some(path));
                         cx.notify();
                     })
@@ -226,68 +312,11 @@ impl RufixApp {
         .detach();
     }
 
-    fn save_drive_image(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dev) = self.state.selected_device().cloned() else {
-            return;
-        };
-        let default_name = format!("{}.img", dev.name);
-        let receiver = cx.prompt_for_new_path(&home_dir(), Some(&default_name));
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(output))) = receiver.await else {
-                return;
-            };
-            let args = this
-                .update(cx, |view, cx| {
-                    view.state.status_message = format!("Saving {} to image…", dev.path);
-                    view.state.is_running = true;
-                    view.state.push_log(format!(
-                        "Saving raw image from {} to {}",
-                        dev.path,
-                        output.display()
-                    ));
-                    cx.notify();
-                    view.state.save_image_command_args(&rufix_bin(), &output)
-                })
-                .ok()
-                .flatten();
-            let Some(args) = args else {
-                return;
-            };
-            let res = cx
-                .background_spawn(async move {
-                    Command::new("pkexec")
-                        .args(&args)
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .output()
-                })
-                .await;
-            this.update(cx, |view, cx| {
-                match res {
-                    Ok(out) if out.status.success() => {
-                        view.state.finish_write(format!(
-                            "Saved disk image to {}",
-                            output.display()
-                        ));
-                    }
-                    Ok(out) => {
-                        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                        view.state.finish_write(if detail.is_empty() {
-                            format!("Save image exited with {}", out.status)
-                        } else {
-                            format!("Save image failed: {detail}")
-                        });
-                    }
-                    Err(err) => {
-                        view.state
-                            .finish_write(format!("Could not launch pkexec: {err}"));
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+    fn clear_drivers_dir(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.set_drivers_dir(None);
+        self.state.status_message = "Driver folder cleared.".to_string();
+        self.state.push_log("Driver folder cleared.".to_string());
+        cx.notify();
     }
 
     fn export_xml(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -318,64 +347,218 @@ impl RufixApp {
         .detach();
     }
 
-    fn request_start(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn save_drive_image(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(device) = self.state.selected_device().cloned() else {
+            return;
+        };
+        let default_name = format!("{}.img", device.name);
+        let receiver = cx.prompt_for_new_path(&home_dir(), Some(&default_name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(output))) = receiver.await else {
+                return;
+            };
+            this.update(cx, |view, cx| {
+                if view.demo_mode {
+                    view.state.status_message = "Demo mode — saving is disabled.".to_string();
+                    view.state
+                        .push_log("Demo mode: save request ignored.".to_string());
+                    cx.notify();
+                    return;
+                }
+                let Some(args) = view.state.save_image_command_args(&rufix_bin(), &output) else {
+                    view.state
+                        .finish_write("Cannot build the save-image command.");
+                    cx.notify();
+                    return;
+                };
+                view.state.is_running = true;
+                view.state.log_open = true;
+                view.state.status_message = format!("Saving {}…", device.path);
+                view.state.push_log(format!(
+                    "Saving raw image from {} to {}",
+                    device.path,
+                    output.display()
+                ));
+                view.spawn_privileged(args, WritePurpose::Save(output), cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn request_start(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            self.state.status_message = "Demo mode — flashing is disabled.".to_string();
+            self.state
+                .push_log("Demo mode: flash request ignored.".to_string());
+            cx.notify();
+            return;
+        }
         self.state.begin_start_flow();
+        if self.state.wue_modal_open
+            || self.state.isohybrid_modal_open
+            || self.state.confirm_modal_open
+        {
+            window.focus(&self.modal_focus);
+        }
+        cx.notify();
+    }
+
+    fn dry_run(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.log_dry_run();
         cx.notify();
     }
 
     fn confirm_write(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.state.confirm_write() {
-            return;
-        }
+        // Build the command *before* `confirm_write()` sets `is_running`, because
+        // `write_command_args()` refuses to build while a job is running.
         let Some(args) = self.state.write_command_args(&rufix_bin()) else {
+            self.state.cancel_confirm();
             self.state
-                .finish_write("Cannot build CLI command — check source and target.");
+                .finish_write("Cannot build the flash command — check the image and target.");
             cx.notify();
             return;
         };
-        self.state.status_message = "Running privileged operation…".to_string();
+        if !self.state.confirm_write() {
+            return;
+        }
+        self.state.status_message = "Launching privileged flasher…".to_string();
         self.state.log_open = true;
         self.state
             .push_log(format!("Executing: pkexec {}", args.join(" ")));
+        self.spawn_privileged(args, WritePurpose::Flash, cx);
         cx.notify();
+    }
 
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    Command::new("pkexec")
-                        .args(&args)
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .output()
-                })
-                .await;
-            this.update(cx, |view, cx| {
-                match result {
-                    Ok(output) => {
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
-                            view.state.push_log(line.to_string());
-                        }
-                        if output.status.success() {
-                            view.state
-                                .finish_write("Operation completed successfully.");
-                        } else {
-                            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                            view.state.finish_write(if detail.is_empty() {
-                                format!("Process exited with {}", output.status)
-                            } else {
-                                format!("Failed: {detail}")
-                            });
+    /// Spawn `pkexec` and stream its stdout/stderr into the activity log.
+    fn spawn_privileged(
+        &mut self,
+        args: Vec<String>,
+        purpose: WritePurpose,
+        cx: &mut Context<Self>,
+    ) {
+        let (sender, receiver) = mpsc::channel::<WriteEvent>();
+        let thread_sender = sender;
+        std::thread::spawn(move || {
+            let mut command = Command::new("pkexec");
+            command
+                .args(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = match command.spawn() {
+                Ok(child) => child,
+                Err(error) => {
+                    let _ = thread_sender.send(WriteEvent::SpawnError(error.to_string()));
+                    return;
+                }
+            };
+
+            let stdout_reader = child.stdout.take().map(|stdout| {
+                let sender = thread_sender.clone();
+                std::thread::spawn(move || {
+                    for line in BufReader::new(stdout).lines() {
+                        match line {
+                            Ok(line) => {
+                                if sender.send(WriteEvent::Line(line)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
                         }
                     }
-                    Err(error) => {
-                        view.state
-                            .finish_write(format!("Could not launch pkexec: {error}"));
+                })
+            });
+            let stderr_reader = child.stderr.take().map(|stderr| {
+                let sender = thread_sender.clone();
+                std::thread::spawn(move || {
+                    for line in BufReader::new(stderr).lines() {
+                        match line {
+                            Ok(line) => {
+                                if sender.send(WriteEvent::Line(format!("! {line}"))).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })
+            });
+
+            if let Some(handle) = stdout_reader {
+                let _ = handle.join();
+            }
+            if let Some(handle) = stderr_reader {
+                let _ = handle.join();
+            }
+
+            let event = match child.wait() {
+                Ok(status) => WriteEvent::Done(status.code()),
+                Err(_) => WriteEvent::Done(None),
+            };
+            let _ = thread_sender.send(event);
+        });
+
+        let started = Instant::now();
+        cx.spawn(async move |this, cx| {
+            let mut last_second = 0u64;
+            loop {
+                Timer::after(Duration::from_millis(150)).await;
+
+                let mut lines = Vec::new();
+                let mut terminal = None;
+                while let Ok(event) = receiver.try_recv() {
+                    match event {
+                        WriteEvent::Line(line) => lines.push(line),
+                        WriteEvent::Done(code) => terminal = Some(Ok(code)),
+                        WriteEvent::SpawnError(error) => terminal = Some(Err(error)),
                     }
                 }
-                cx.notify();
-            })
-            .ok();
+
+                let elapsed = started.elapsed().as_secs();
+                let finished = terminal.is_some();
+                let updated = this.update(cx, |view, cx| {
+                    for line in lines {
+                        view.state.push_log(line);
+                    }
+                    if !finished && elapsed >= 1 && elapsed != last_second {
+                        last_second = elapsed;
+                        view.state.status_message = match &purpose {
+                            WritePurpose::Flash => format!("Flashing… {elapsed}s"),
+                            WritePurpose::Save(_) => format!("Saving image… {elapsed}s"),
+                        };
+                    }
+                    if let Some(result) = terminal {
+                        let failure = match &purpose {
+                            WritePurpose::Flash => "Flash failed",
+                            WritePurpose::Save(_) => "Save image failed",
+                        };
+                        let message = match result {
+                            Ok(Some(0)) => match &purpose {
+                                WritePurpose::Flash => "Flash completed.".to_string(),
+                                WritePurpose::Save(path) => {
+                                    format!("Saved disk image to {}", path.display())
+                                }
+                            },
+                            Ok(Some(code)) => {
+                                format!("{failure} — writer exited with code {code} — see log.")
+                            }
+                            Ok(None) => {
+                                format!("{failure} — writer terminated unexpectedly.")
+                            }
+                            Err(error) => {
+                                format!("{failure} — could not launch pkexec: {error}")
+                            }
+                        };
+                        view.state.finish_write(message);
+                    }
+                    cx.notify();
+                });
+
+                if updated.is_err() || finished {
+                    break;
+                }
+            }
         })
         .detach();
     }
@@ -410,14 +593,14 @@ impl RufixApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cur = self
+        let current = self
             .state
             .config
             .wue
             .timezone_override
             .as_deref()
             .unwrap_or("");
-        if let Some(next) = handle_text_key(cur, event) {
+        if let Some(next) = handle_text_key(current, event) {
             self.state.set_timezone_override(&next);
             cx.notify();
         }
@@ -429,14 +612,14 @@ impl RufixApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cur = self
+        let current = self
             .state
             .config
             .wue
             .locale_override
             .as_deref()
             .unwrap_or("");
-        if let Some(next) = handle_text_key(cur, event) {
+        if let Some(next) = handle_text_key(current, event) {
             self.state.set_locale_override(&next);
             cx.notify();
         }
@@ -448,918 +631,977 @@ impl RufixApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cur = self
+        let current = self
             .state
             .config
             .wue
             .keyboard_override
             .as_deref()
             .unwrap_or("");
-        if let Some(next) = handle_text_key(cur, event) {
+        if let Some(next) = handle_text_key(current, event) {
             self.state.set_keyboard_override(&next);
             cx.notify();
         }
     }
 
+    fn set_advanced_mode(&mut self, advanced: bool) {
+        if self.state.show_advanced_drive != advanced {
+            self.state.toggle_advanced_drive_panel();
+        }
+        if self.state.show_advanced_format != advanced {
+            self.state.toggle_advanced_format_panel();
+        }
+        self.state.reconcile();
+    }
+
+    fn close_modals(&mut self) {
+        if self.state.wue_modal_open {
+            self.state.cancel_wue_modal();
+        }
+        self.state.checksums_modal_open = false;
+        if self.state.isohybrid_modal_open {
+            self.state.cancel_isohybrid_modal();
+        }
+        if self.state.confirm_modal_open {
+            self.state.cancel_confirm();
+        }
+    }
+
+    fn dismiss_modals(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.blur();
+        self.close_modals();
+        cx.notify();
+    }
+
+    fn dismiss_modals_on_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key.as_str() == "escape" {
+            window.blur();
+            self.close_modals();
+            cx.notify();
+        }
+    }
+
     // -----------------------------------------------------------------
-    // Render sections
+    // Demo mode
     // -----------------------------------------------------------------
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let wue_count = self.state.wue_active_count();
-        div()
+    fn seed_demo(&mut self, variant: Option<&str>) {
+        self.state.refresh_devices(vec![
+            BlockDevice {
+                name: "sdb".to_string(),
+                path: "/dev/sdb".to_string(),
+                size_bytes: 32 * GIB,
+                model: "Ultra Fit".to_string(),
+                vendor: "SanDisk".to_string(),
+                transport: "usb".to_string(),
+                removable: true,
+                is_usb: true,
+                sector_size: 512,
+                label: Some("RUFIX_DEMO".to_string()),
+                read_only: false,
+                has_system_mount: false,
+                partitions: Vec::new(),
+            },
+            BlockDevice {
+                name: "nvme0n1".to_string(),
+                path: "/dev/nvme0n1".to_string(),
+                size_bytes: 1024 * GIB,
+                model: "990 PRO 1TB".to_string(),
+                vendor: "Samsung".to_string(),
+                transport: "nvme".to_string(),
+                removable: false,
+                is_usb: false,
+                sector_size: 512,
+                label: None,
+                read_only: false,
+                has_system_mount: true,
+                partitions: Vec::new(),
+            },
+        ]);
+        self.state.select_device("/dev/sdb");
+
+        let report = demo_iso_report(variant);
+        let dd = report.is_dd_only;
+        self.state.apply_iso_report(report);
+        self.state.set_write_mode(if dd {
+            WriteMode::DdImage
+        } else {
+            WriteMode::IsoImage
+        });
+
+        if variant == Some("advanced") {
+            self.state.show_advanced_drive = true;
+            self.state.show_advanced_format = true;
+            self.wue_expanded = true;
+        }
+
+        if variant == Some("windows-setup") {
+            self.wue_expanded = true;
+            self.state.set_bypass_tpm_secureboot_ram(true);
+            self.state.set_bypass_online_account(true);
+            self.state.set_create_local_account(true);
+            self.state.set_local_username("Rufix");
+            self.state.set_disable_data_collection(true);
+            self.state.set_disable_bitlocker(true);
+            self.state.set_qol_enhancements(true);
+        }
+
+        self.state
+            .push_log("Demo mode: seeded sample drives and image.".to_string());
+        self.state
+            .push_log("Demo mode: privileged flashing is disabled.".to_string());
+        self.state.status_message = "Demo mode — flashing is disabled.".to_string();
+    }
+
+    // -----------------------------------------------------------------
+    // Render — top bar
+    // -----------------------------------------------------------------
+
+    fn render_topbar(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let advanced = self.state.show_advanced_drive || self.state.show_advanced_format;
+
+        let brand = div()
+            .flex()
+            .items_center()
+            .gap(px(theme::SPACE_2))
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(theme::FONT_MONO)
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(theme::TEXT_TITLE))
+                    .line_height(px(16.0))
+                    .text_color(theme::text())
+                    .child("RUFIX"),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(theme::FONT_SANS)
+                    .text_size(px(10.0))
+                    .line_height(px(12.0))
+                    .text_color(theme::muted())
+                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+            );
+
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap(px(theme::SPACE_2))
+            .child(components::segmented(
+                "mode-simple",
+                "Simple",
+                !advanced,
+                cx.listener(|view: &mut Self, _, _, cx| {
+                    view.set_advanced_mode(false);
+                    cx.notify();
+                }),
+            ))
+            .child(components::segmented(
+                "mode-advanced",
+                "Advanced",
+                advanced,
+                cx.listener(|view: &mut Self, _, _, cx| {
+                    view.set_advanced_mode(true);
+                    cx.notify();
+                }),
+            ));
+
+        let mut bar = div()
             .flex_none()
+            .min_h(px(theme::TOPBAR_H))
+            .bg(theme::panel())
+            .border_b_1()
+            .border_color(theme::line())
+            .px(px(theme::GUTTER))
+            .py(px(theme::SPACE_2))
             .flex()
             .items_center()
             .justify_between()
-            .px_6()
-            .py_4()
-            .bg(theme::surface())
-            .border_b_1()
-            .border_color(theme::border())
-            .child(
+            .gap(px(theme::SPACE_2));
+
+        if narrow {
+            bar = bar.flex_col().items_start().gap(px(theme::SPACE_2));
+        }
+
+        bar.child(brand).child(controls)
+    }
+
+    // -----------------------------------------------------------------
+    // Render — IMAGE
+    // -----------------------------------------------------------------
+
+    fn render_image(&self, cx: &mut Context<Self>) -> Div {
+        let cfg = &self.state.config;
+        let mut section = section_base("IMAGE");
+
+        let mut boots = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(theme::SPACE_1));
+        for boot in self.state.allowed_boot_selections() {
+            boots = boots.child(components::segmented(
+                SharedString::new(format!("boot-{boot:?}")),
+                boot.display_name(),
+                cfg.boot_selection == boot,
+                cx.listener(move |view: &mut Self, _, _, cx| {
+                    view.state.set_boot_selection(boot);
+                    cx.notify();
+                }),
+            ));
+        }
+        section = section.child(field("Boot selection", boots));
+
+        if cfg.boot_selection == BootSelection::DiskOrIsoImage {
+            let has_image = cfg.iso_path.is_some();
+            let picker_label = if has_image {
+                "Change ISO / IMG…"
+            } else {
+                "Choose ISO / IMG…"
+            };
+            let row = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(theme::SPACE_2))
+                .child(components::button(
+                    "choose-image",
+                    picker_label,
+                    ButtonKind::Secondary,
+                    !self.state.is_running,
+                    cx.listener(Self::choose_iso),
+                ))
+                .child(components::button(
+                    "checksums-open",
+                    "#",
+                    ButtonKind::Ghost,
+                    self.state.can_compute_checksums(),
+                    cx.listener(Self::open_checksums),
+                ))
+                .child(components::status_text(
+                    if self
+                        .state
+                        .iso_report
+                        .as_ref()
+                        .map(|report| report.is_dd_only)
+                        .unwrap_or(false)
+                    {
+                        "RAW (DD)"
+                    } else if has_image {
+                        "ISO"
+                    } else {
+                        "NO IMAGE"
+                    },
+                    false,
+                ));
+            section = section.child(row);
+
+            if let Some(path) = cfg.iso_path.as_deref() {
+                section = section.child(path_block(path));
+            } else {
+                section = section.child(components::empty_box("Choose an ISO or IMG image…"));
+            }
+
+            if let Some(error) = &self.state.iso_error {
+                section = section.child(components::error_line(error.clone()));
+                section = section.child(components::muted_line(
+                    "If this file is not a bootable ISO it can still be written as a raw image.",
+                ));
+            }
+
+            if let Some(report) = &self.state.iso_report {
+                section = section.child(iso_meta_line(report));
+                if report.is_dd_only {
+                    section = section.child(components::muted_line(
+                        "Raw images are written byte-for-byte in DD mode.",
+                    ));
+                } else if report.is_isohybrid {
+                    section = section.child(components::muted_line(
+                        "ISOHybrid image: ISO mode copies files (customizable), DD mode clones sectors.",
+                    ));
+                }
+            }
+
+            if let Some(option) = self.render_image_option(cx) {
+                section = section.child(option);
+            }
+        } else if cfg.boot_selection == BootSelection::UefiNtfs && cfg.uefi_ntfs_img.is_none() {
+            section = section.child(components::error_line(
+                "UEFI:NTFS requires a uefi-ntfs.img — choose one under Advanced drive properties.",
+            ));
+        }
+
+        section
+    }
+
+    fn render_image_option(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let cfg = &self.state.config;
+        if cfg.boot_selection != BootSelection::DiskOrIsoImage {
+            return None;
+        }
+        let report = self.state.iso_report.as_ref()?;
+
+        if report.is_windows_iso || report.has_wintogo {
+            let w2g = cfg.image_option == ImageOption::WindowsToGo;
+            let row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(theme::SPACE_1))
+                .child(components::segmented(
+                    "image-option-standard",
+                    "Standard Windows installation",
+                    !w2g,
+                    cx.listener(|view: &mut Self, _, _, cx| {
+                        view.state
+                            .set_image_option(ImageOption::StandardWindowsInstallation);
+                        cx.notify();
+                    }),
+                ))
+                .child(components::segmented(
+                    "image-option-w2g",
+                    "Windows To Go",
+                    w2g,
+                    cx.listener(|view: &mut Self, _, _, cx| {
+                        view.state.set_image_option(ImageOption::WindowsToGo);
+                        cx.notify();
+                    }),
+                ));
+            return Some(field("Image option", row));
+        }
+
+        if report.has_persistence {
+            let current_mb = cfg.image_option.persistence_mb();
+            let sizes = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(theme::SPACE_1))
+                .child(components::segmented(
+                    "persist-0",
+                    "No persistence",
+                    current_mb == 0,
+                    cx.listener(|view: &mut Self, _, _, cx| {
+                        view.state.set_persistence_mb(0);
+                        cx.notify();
+                    }),
+                ))
+                .child(components::segmented(
+                    "persist-1024",
+                    "1 GB",
+                    current_mb == 1024,
+                    cx.listener(|view: &mut Self, _, _, cx| {
+                        view.state.set_persistence_mb(1024);
+                        cx.notify();
+                    }),
+                ))
+                .child(components::segmented(
+                    "persist-2048",
+                    "2 GB",
+                    current_mb == 2048,
+                    cx.listener(|view: &mut Self, _, _, cx| {
+                        view.state.set_persistence_mb(2048);
+                        cx.notify();
+                    }),
+                ))
+                .child(components::segmented(
+                    "persist-4096",
+                    "4 GB",
+                    current_mb == 4096,
+                    cx.listener(|view: &mut Self, _, _, cx| {
+                        view.state.set_persistence_mb(4096);
+                        cx.notify();
+                    }),
+                ));
+            let adjust = div()
+                .flex()
+                .items_center()
+                .gap(px(theme::SPACE_2))
+                .child(components::button(
+                    "persist-dec",
+                    "-256 MB",
+                    ButtonKind::Ghost,
+                    current_mb > 0,
+                    cx.listener(|view: &mut Self, _, _, cx| {
+                        view.state.adjust_persistence_mb(-256);
+                        cx.notify();
+                    }),
+                ))
+                .child(components::status_text(
+                    cfg.image_option.display_name(),
+                    false,
+                ))
+                .child(components::button(
+                    "persist-inc",
+                    "+256 MB",
+                    ButtonKind::Ghost,
+                    true,
+                    cx.listener(|view: &mut Self, _, _, cx| {
+                        view.state.adjust_persistence_mb(256);
+                        cx.notify();
+                    }),
+                ));
+            return Some(field(
+                "Persistent partition size",
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme::text())
-                                    .child("Rufix"),
-                            )
-                            .child(meta_pill(
-                                "version-pill",
-                                SharedString::new_static(concat!("v", env!("CARGO_PKG_VERSION"))),
-                                theme::accent(),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::muted())
-                            .child("Bootable USB creator & Windows User Experience studio"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(action_button(
-                        "header-wue",
-                        if wue_count > 0 {
-                            SharedString::new(format!("WUE Options ({wue_count})"))
-                        } else {
-                            SharedString::new_static("WUE Options")
-                        },
-                        ButtonKind::Secondary,
-                        true,
-                        cx.listener(|view: &mut Self, _, _, cx| {
-                            view.state.open_wue_modal();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(action_button(
-                        "header-log",
-                        if self.state.log_open {
-                            SharedString::new_static("Hide Log")
-                        } else {
-                            SharedString::new(format!("Log ({})", self.state.logs.len()))
-                        },
-                        ButtonKind::Ghost,
-                        true,
-                        cx.listener(|view: &mut Self, _, _, cx| {
-                            view.state.log_open = !view.state.log_open;
-                            cx.notify();
-                        }),
-                    )),
-            )
+                    .gap(px(theme::SPACE_2))
+                    .child(sizes)
+                    .child(adjust),
+            ));
+        }
+
+        None
     }
 
-    fn render_drive_properties(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let cfg = &self.state.config;
-        let boot_options = self.state.allowed_boot_selections();
-        let schemes = self.state.allowed_partition_schemes();
-        let targets = self.state.allowed_target_systems();
-        let adv = &cfg.advanced_drive;
+    // -----------------------------------------------------------------
+    // Render — TARGET
+    // -----------------------------------------------------------------
 
-        let mut card = section_card("Drive Properties", "Target device, boot image and layout")
-            // Device header + actions
+    fn render_target(&self, cx: &mut Context<Self>) -> Div {
+        let mut section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(theme::SPACE_3))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme::muted())
-                            .child("Device"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(action_button(
-                                "save-image-btn",
-                                "Save Image…",
-                                ButtonKind::Ghost,
-                                self.state.can_save_image(),
-                                cx.listener(Self::save_drive_image),
-                            ))
-                            .child(action_button(
-                                "refresh-devices-btn",
-                                "Refresh",
-                                ButtonKind::Secondary,
-                                !self.state.is_running,
-                                cx.listener(Self::refresh_devices),
-                            )),
-                    ),
-            )
-            // Device list
-            .child(self.render_device_list(cx))
-            // Boot selection
-            .child(labeled("Boot selection", {
-                let mut row = chip_row();
-                for boot in boot_options {
-                    let active = cfg.boot_selection == boot;
-                    row = row.child(chip(
-                        SharedString::new(format!("boot-{boot:?}")),
-                        boot.display_name(),
-                        active,
-                        true,
-                        theme::accent(),
-                        cx.listener(move |view: &mut Self, _, _, cx| {
-                            view.state.set_boot_selection(boot);
-                            cx.notify();
-                        }),
-                    ));
-                }
-                row
-            }));
-
-        // ISO picker + `#` Checksums button when Disk or ISO image selected
-        if cfg.boot_selection == BootSelection::DiskOrIsoImage {
-            let iso_label = cfg
-                .iso_path
-                .as_ref()
-                .map(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| p.display().to_string())
-                })
-                .unwrap_or_else(|| "No image selected".to_string());
-            let has_iso = cfg.iso_path.is_some();
-
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .p_2()
-                    .rounded_md()
-                    .bg(theme::surface_secondary())
-                    .border_1()
-                    .border_color(if self.state.iso_error.is_some() {
-                        theme::destructive()
-                    } else {
-                        theme::border()
-                    })
+                    .gap(px(theme::SPACE_2))
                     .child(
                         div()
                             .flex_1()
-                            .text_xs()
-                            .text_color(if has_iso {
-                                theme::text()
-                            } else {
-                                theme::muted()
-                            })
-                            .child(iso_label),
+                            .min_w_0()
+                            .child(components::section_header("TARGET")),
                     )
-                    .child(action_button(
-                        "checksums-btn",
-                        "#",
-                        ButtonKind::Ghost,
-                        self.state.can_compute_checksums(),
-                        cx.listener(Self::open_checksums),
+                    .child(components::status_text(
+                        format!(
+                            "{} drive{}",
+                            self.state.devices.len(),
+                            if self.state.devices.len() == 1 {
+                                ""
+                            } else {
+                                "s"
+                            }
+                        ),
+                        false,
                     ))
-                    .child(action_button(
-                        "select-iso-btn",
-                        "SELECT",
-                        ButtonKind::Primary,
-                        !self.state.is_running,
-                        cx.listener(Self::choose_iso),
+                    .child(components::button(
+                        "refresh-devices",
+                        "Refresh",
+                        ButtonKind::Ghost,
+                        !self.demo_mode && !self.state.is_running,
+                        cx.listener(|view: &mut Self, _, _, cx| {
+                            view.spawn_device_scan(cx);
+                        }),
                     )),
             );
 
-            if let Some(err) = &self.state.iso_error {
-                card = card.child(div().text_xs().text_color(theme::destructive()).child(err.clone()));
-            }
-        }
-
-        // Contextual Image option (Windows installation vs Windows To Go / Linux persistence)
-        if cfg.boot_selection == BootSelection::DiskOrIsoImage {
-            if let Some(report) = &self.state.iso_report {
-                if report.is_windows_iso || report.has_wintogo {
-                    let is_w2g = cfg.image_option == ImageOption::WindowsToGo;
-                    card = card.child(labeled(
-                        "Image option",
-                        chip_row()
-                            .child(chip(
-                                "img-opt-std",
-                                "Standard Windows installation",
-                                !is_w2g,
-                                true,
-                                theme::accent(),
-                                cx.listener(|view: &mut Self, _, _, cx| {
-                                    view.state
-                                        .set_image_option(ImageOption::StandardWindowsInstallation);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(chip(
-                                "img-opt-w2g",
-                                "Windows To Go",
-                                is_w2g,
-                                true,
-                                theme::accent(),
-                                cx.listener(|view: &mut Self, _, _, cx| {
-                                    view.state.set_image_option(ImageOption::WindowsToGo);
-                                    cx.notify();
-                                }),
-                            )),
-                    ));
-                } else if report.has_persistence {
-                    let cur_mb = cfg.image_option.persistence_mb();
-                    card = card.child(labeled(
-                        "Persistent partition size",
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                chip_row()
-                                    .child(chip(
-                                        "persist-0",
-                                        "No persistence",
-                                        cur_mb == 0,
-                                        true,
-                                        theme::accent(),
-                                        cx.listener(|view: &mut Self, _, _, cx| {
-                                            view.state.set_persistence_mb(0);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(chip(
-                                        "persist-1024",
-                                        "1 GB",
-                                        cur_mb == 1024,
-                                        true,
-                                        theme::accent(),
-                                        cx.listener(|view: &mut Self, _, _, cx| {
-                                            view.state.set_persistence_mb(1024);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(chip(
-                                        "persist-2048",
-                                        "2 GB",
-                                        cur_mb == 2048,
-                                        true,
-                                        theme::accent(),
-                                        cx.listener(|view: &mut Self, _, _, cx| {
-                                            view.state.set_persistence_mb(2048);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(chip(
-                                        "persist-4096",
-                                        "4 GB",
-                                        cur_mb == 4096,
-                                        true,
-                                        theme::accent(),
-                                        cx.listener(|view: &mut Self, _, _, cx| {
-                                            view.state.set_persistence_mb(4096);
-                                            cx.notify();
-                                        }),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(action_button(
-                                        "persist-dec",
-                                        "-256 MB",
-                                        ButtonKind::Ghost,
-                                        cur_mb > 0,
-                                        cx.listener(|view: &mut Self, _, _, cx| {
-                                            view.state.adjust_persistence_mb(-256);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::text())
-                                            .child(cfg.image_option.display_name()),
-                                    )
-                                    .child(action_button(
-                                        "persist-inc",
-                                        "+256 MB",
-                                        ButtonKind::Ghost,
-                                        true,
-                                        cx.listener(|view: &mut Self, _, _, cx| {
-                                            view.state.adjust_persistence_mb(256);
-                                            cx.notify();
-                                        }),
-                                    )),
-                            ),
-                    ));
-                }
-            }
-        }
-
-        // Partition scheme & Target system side by side
-        card = card.child(
-            div()
+        if self.state.devices.is_empty() {
+            section = section.child(components::empty_box(
+                "No removable drives detected. Plug in a USB drive and press Refresh.",
+            ));
+        } else {
+            let mut list = div()
+                .id("device-list-scroll")
+                .w_full()
+                .min_w_0()
+                .max_h(px(144.0))
+                .overflow_y_scroll()
                 .flex()
-                .gap_3()
-                .child(div().flex_1().child(labeled("Partition scheme", {
-                    let mut row = chip_row();
-                    for scheme in schemes {
-                        let active = cfg.partition_scheme == scheme;
-                        row = row.child(chip(
-                            SharedString::new(format!("scheme-{scheme:?}")),
-                            scheme.display_name(),
-                            active,
-                            true,
-                            theme::accent(),
-                            cx.listener(move |view: &mut Self, _, _, cx| {
-                                view.state.set_partition_scheme(scheme);
-                                cx.notify();
-                            }),
-                        ));
-                    }
-                    row
-                })))
-                .child(div().flex_1().child(labeled("Target system", {
-                    let mut row = chip_row();
-                    for target in targets {
-                        let active = cfg.target_system == target;
-                        row = row.child(chip(
-                            SharedString::new(format!("target-{target:?}")),
-                            target.display_name(),
-                            active,
-                            true,
-                            theme::accent(),
-                            cx.listener(move |view: &mut Self, _, _, cx| {
-                                view.state.set_target_system(target);
-                                cx.notify();
-                            }),
-                        ));
-                    }
-                    row
-                }))),
-        );
+                .flex_col();
+            for device in &self.state.devices {
+                let path = device.path.clone();
+                let selected = device.path == self.state.config.device_path;
+                list = list.child(components::device_row(
+                    device,
+                    selected,
+                    cx.listener(move |view: &mut Self, _, _, cx| {
+                        view.state.select_device(&path);
+                        cx.notify();
+                    }),
+                ));
+            }
+            section = section.child(components::list_frame(list));
+        }
 
-        // Show advanced drive properties expander
-        card = card.child(expander_row(
-            "toggle-adv-drive",
-            "Show advanced drive properties",
-            self.state.show_advanced_drive,
+        section = section.child(flag_row(
+            "list-usb-hard-drives",
+            "List USB hard drives",
+            None,
+            self.state.config.advanced_drive.list_usb_hard_drives,
+            !self.state.is_running,
             cx.listener(|view: &mut Self, _, _, cx| {
-                view.state.toggle_advanced_drive_panel();
+                let next = !view.state.config.advanced_drive.list_usb_hard_drives;
+                view.state.set_list_usb_hard_drives(next);
+                view.spawn_device_scan(cx);
                 cx.notify();
             }),
         ));
 
+        if self.state.can_save_image() {
+            section = section.child(div().flex().justify_end().child(components::button(
+                "save-image",
+                "Save Image…",
+                ButtonKind::Ghost,
+                self.state.can_save_image() && !self.demo_mode,
+                cx.listener(Self::save_drive_image),
+            )));
+        }
+
         if self.state.show_advanced_drive {
-            let can_bios = self.state.can_enable_old_bios_fixes();
-            let can_uefi = self.state.can_enable_uefi_validation();
-            let uefi_img_label = cfg
-                .uefi_ntfs_img
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "None (uses GPT ESP or built-in)".into());
-            let drivers_label = cfg
-                .drivers_dir
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "None".into());
-
-            card = card
-                .child(checkbox_row(
-                    "adv-usb-hdd",
-                    "List USB Hard Drives",
-                    None,
-                    adv.list_usb_hard_drives,
-                    true,
-                    cx.listener(|view: &mut Self, _, _, cx| {
-                        let next = !view.state.config.advanced_drive.list_usb_hard_drives;
-                        view.state.set_list_usb_hard_drives(next);
-                        view.spawn_device_scan(cx);
-                        cx.notify();
-                    }),
-                ))
-                .child(checkbox_row(
-                    "adv-old-bios",
-                    "Add fixes for old BIOSes (extra partition, align, etc.)",
-                    None,
-                    adv.add_old_bios_fixes,
-                    can_bios,
-                    cx.listener(|view: &mut Self, _, _, cx| {
-                        let next = !view.state.config.advanced_drive.add_old_bios_fixes;
-                        view.state.set_old_bios_fixes(next);
-                        cx.notify();
-                    }),
-                ))
-                .child(checkbox_row(
-                    "adv-uefi-val",
-                    "Use Rufus MBR with BIOS ID / Enable UEFI media validation",
-                    None,
-                    adv.enable_uefi_media_validation,
-                    can_uefi,
-                    cx.listener(|view: &mut Self, _, _, cx| {
-                        let next = !view.state.config.advanced_drive.enable_uefi_media_validation;
-                        view.state.set_uefi_media_validation(next);
-                        cx.notify();
-                    }),
-                ))
-                .child(checkbox_row(
-                    "adv-dual-uefi-bios",
-                    "Allow dual UEFI/BIOS partition layout (Alt-E)",
-                    None,
-                    adv.allow_dual_uefi_bios,
-                    true,
-                    cx.listener(|view: &mut Self, _, _, cx| {
-                        let next = !view.state.config.advanced_drive.allow_dual_uefi_bios;
-                        view.state.set_allow_dual_uefi_bios(next);
-                        cx.notify();
-                    }),
-                ))
-                .child(checkbox_row(
-                    "adv-expert",
-                    "Expert mode (unlocks S-Mode restriction in WUE)",
-                    None,
-                    adv.expert_mode,
-                    true,
-                    cx.listener(|view: &mut Self, _, _, cx| {
-                        let next = !view.state.config.advanced_drive.expert_mode;
-                        view.state.set_expert_mode(next);
-                        cx.notify();
-                    }),
-                ))
-                .child(path_override_row(
-                    "uefi-ntfs",
-                    "UEFI:NTFS image (.img)",
-                    uefi_img_label,
-                    cfg.uefi_ntfs_img.is_some(),
-                    cx.listener(Self::choose_uefi_ntfs_img),
-                    cx.listener(|view: &mut Self, _, _, cx| {
-                        view.state.set_uefi_ntfs_img(None);
-                        cx.notify();
-                    }),
-                ))
-                .child(path_override_row(
-                    "drivers-dir",
-                    "Inject drivers ($WinPEDriver$)",
-                    drivers_label,
-                    cfg.drivers_dir.is_some(),
-                    cx.listener(Self::choose_drivers_dir),
-                    cx.listener(|view: &mut Self, _, _, cx| {
-                        view.state.set_drivers_dir(None);
-                        cx.notify();
-                    }),
-                ));
+            section = section.child(self.render_advanced_drive(cx));
         }
 
-        card
+        section
     }
 
-    fn render_device_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut container = div().flex().flex_col().gap_2();
-        if self.state.devices.is_empty() {
-            return container.child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(theme::surface_secondary())
-                    .border_1()
-                    .border_color(theme::border())
-                    .text_xs()
-                    .text_color(theme::muted())
-                    .child("No removable drives detected. Connect a USB flash drive and click Refresh."),
-            );
-        }
-        for dev in &self.state.devices {
-            let selected = dev.path == self.state.config.device_path;
-            let path = dev.path.clone();
-            container = container.child(device_card(
-                dev,
-                selected,
-                cx.listener(move |view: &mut Self, _, _, cx| {
-                    view.state.select_device(&path);
-                    cx.notify();
-                }),
-            ));
-        }
-        container
-    }
+    fn render_advanced_drive(&self, cx: &mut Context<Self>) -> Div {
+        let advanced = &self.state.config.advanced_drive;
+        let uefi_label = self
+            .state
+            .config
+            .uefi_ntfs_img
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "None (uses GPT ESP or built-in)".to_string());
+        let drivers_label = self
+            .state
+            .config
+            .drivers_dir
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "None".to_string());
 
-    fn render_format_options(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let cfg = &self.state.config;
-        let disk_size = self.state.disk_size();
-        let filesystems = self.state.allowed_filesystems();
-        let (cluster_sizes, _) = self.state.allowed_cluster_sizes();
-        let fmt = &cfg.advanced_format;
-        let max_len = cfg.file_system.max_label_len();
-
-        let volume_fh = self.volume_focus.clone();
-        let mut card = section_card("Format Options", "Volume label, filesystem and cluster size")
-            .child(labeled(
-                &format!("Volume label (max {max_len} chars)"),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(text_input_box(
-                        "volume-label-input",
-                        &volume_fh,
-                        window,
-                        &cfg.volume_label,
-                        "RUFIX",
-                        false,
-                        cx.listener(Self::on_volume_key),
-                    ))
-                    .child(action_button(
-                        "reset-label",
-                        "Reset",
-                        ButtonKind::Ghost,
-                        cfg.user_edited_label,
-                        cx.listener(|view: &mut Self, _, _, cx| {
-                            view.state.reset_volume_label();
-                            cx.notify();
-                        }),
-                    )),
-            ))
-            .child(labeled("File system", {
-                let mut row = chip_row();
-                for fs in filesystems {
-                    let active = cfg.file_system == fs;
-                    row = row.child(chip(
-                        SharedString::new(format!("fs-{fs:?}")),
-                        fs.display_name(disk_size),
-                        active,
-                        true,
-                        theme::accent(),
-                        cx.listener(move |view: &mut Self, _, _, cx| {
-                            view.state.set_file_system(fs);
-                            cx.notify();
-                        }),
-                    ));
-                }
-                row
-            }))
-            .child(labeled("Cluster size", {
-                let mut row = chip_row();
-                for cs in cluster_sizes {
-                    let active = cfg.cluster_size == cs;
-                    let key = match cs {
-                        ClusterSize::Default => "default".to_string(),
-                        ClusterSize::Bytes(b) => b.to_string(),
-                    };
-                    row = row.child(chip(
-                        SharedString::new(format!("cs-{key}")),
-                        cs.display_name(),
-                        active,
-                        true,
-                        theme::accent(),
-                        cx.listener(move |view: &mut Self, _, _, cx| {
-                            view.state.set_cluster_size(cs);
-                            cx.notify();
-                        }),
-                    ));
-                }
-                row
-            }))
-            .child(expander_row(
-                "toggle-adv-format",
-                "Show advanced format options",
-                self.state.show_advanced_format,
-                cx.listener(|view: &mut Self, _, _, cx| {
-                    view.state.toggle_advanced_format_panel();
-                    cx.notify();
-                }),
-            ));
-
-        if self.state.show_advanced_format {
-            card = card
-                .child(checkbox_row(
-                    "fmt-quick",
-                    "Quick format",
-                    None,
-                    fmt.quick_format,
-                    true,
-                    cx.listener(|view: &mut Self, _, _, cx| {
-                        let next = !view.state.config.advanced_format.quick_format;
-                        view.state.set_quick_format(next);
-                        cx.notify();
-                    }),
-                ))
-                .child(checkbox_row(
-                    "fmt-extended-label",
-                    "Create extended label and icon files",
-                    None,
-                    fmt.create_extended_label_and_icon,
-                    true,
-                    cx.listener(|view: &mut Self, _, _, cx| {
-                        let next = !view
-                            .state
-                            .config
-                            .advanced_format
-                            .create_extended_label_and_icon;
-                        view.state.set_extended_label_and_icon(next);
-                        cx.notify();
-                    }),
-                ))
-                .child(checkbox_row(
-                    "fmt-bad-blocks",
-                    "Check device for bad blocks",
-                    Some("Destructive write/read pattern check via badblocks"),
-                    fmt.check_bad_blocks,
-                    true,
-                    cx.listener(|view: &mut Self, _, _, cx| {
-                        let next = !view.state.config.advanced_format.check_bad_blocks;
-                        view.state.set_check_bad_blocks(next);
-                        cx.notify();
-                    }),
-                ));
-
-            if fmt.check_bad_blocks {
-                let passes_all = [
-                    BadBlocksPasses::OnePass,
-                    BadBlocksPasses::TwoPasses,
-                    BadBlocksPasses::FourPassesSlc,
-                    BadBlocksPasses::FourPassesMlc,
-                    BadBlocksPasses::FourPassesTlc,
-                ];
-                let mut row = chip_row();
-                for pass in passes_all {
-                    let active = fmt.bad_blocks_passes == pass;
-                    row = row.child(chip(
-                        SharedString::new(format!("passes-{pass:?}")),
-                        pass.display_name(),
-                        active,
-                        true,
-                        theme::warning(),
-                        cx.listener(move |view: &mut Self, _, _, cx| {
-                            view.state.set_bad_blocks_passes(pass);
-                            cx.notify();
-                        }),
-                    ));
-                }
-                card = card.child(labeled("Bad blocks passes", row));
-            }
-        }
-
-        card
-    }
-
-    fn render_summary_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut card = section_card("Summary", "Active configuration and image advisories");
-        if let Some(report) = self.state.iso_for_rules() {
-            let mut pills_row = chip_row();
-            for pill in iso_report_pills(report) {
-                pills_row = pills_row.child(pill);
-            }
-            card = card.child(pills_row);
-            if report.has_4gb_file
-                && self.state.config.file_system == rufix::options::FileSystem::Fat32
-            {
-                card = card.child(
-                    div()
-                        .p_2()
-                        .rounded_md()
-                        .bg(theme::faded(theme::warning(), 0.12))
-                        .border_1()
-                        .border_color(theme::warning())
-                        .text_xs()
-                        .text_color(theme::warning())
-                        .child("ISO contains a >4 GiB file (exceeds FAT32 file limit). Prefer NTFS + UEFI:NTFS or split install.wim."),
-                );
-            }
-        }
-
-        if self.state.show_wue_button() {
-            let count = self.state.wue_active_count();
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .p_2()
-                    .rounded_md()
-                    .bg(theme::surface_secondary())
-                    .border_1()
-                    .border_color(theme::border())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text())
-                            .child(if count == 0 {
-                                "Windows User Experience: default (no XML)".to_string()
-                            } else {
-                                format!(
-                                    "Windows User Experience: {count} active ({})",
-                                    self.state.unattend_filename()
-                                )
-                            }),
-                    )
-                    .child(action_button(
-                        "summary-wue-btn",
-                        "Customize…",
-                        ButtonKind::Secondary,
-                        true,
-                        cx.listener(|view: &mut Self, _, _, cx| {
-                            view.state.open_wue_modal();
-                            cx.notify();
-                        }),
-                    )),
-            );
-        }
-
-        for bullet in self.state.review_bullets() {
-            card = card.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(theme::text())
-                    .child(div().flex_none().text_color(theme::accent()).child("•"))
-                    .child(div().flex_1().child(bullet)),
-            );
-        }
-        card
-    }
-
-    fn render_plan_card(&self) -> impl IntoElement {
-        let mut card = section_card("Execution Plan", "Steps that will run on Start");
-        let steps = self.state.plan_steps();
-        if steps.is_empty() {
-            let hint = self
-                .state
-                .start_block_reason()
-                .unwrap_or_else(|| "Select a target drive and boot image to preview steps.".into());
-            card = card.child(div().text_xs().text_color(theme::muted()).child(hint));
-        } else {
-            for (idx, step) in steps.iter().enumerate() {
-                card = card.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .text_xs()
-                        .child(
-                            div()
-                                .flex_none()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(theme::accent())
-                                .child(format!("{}.", idx + 1)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_color(theme::text())
-                                .child(format!("{} — {}", step.title, step.detail)),
-                        ),
-                );
-            }
-        }
-        card
-    }
-
-    fn render_log_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = div()
-            .id("rufix-log-scroll")
-            .max_h(px(200.0))
-            .overflow_y_scroll()
+        div()
+            .w_full()
             .flex()
             .flex_col()
-            .gap_1()
-            .p_2()
-            .rounded_md()
-            .bg(theme::canvas())
-            .border_1()
-            .border_color(theme::border())
-            .font_family("DejaVu Sans Mono");
-        for line in &self.state.logs {
-            list = list.child(div().text_xs().text_color(theme::muted()).child(line.clone()));
-        }
+            .gap(px(theme::SPACE_2))
+            .child(field_label("Advanced drive properties"))
+            .child(flag_row(
+                "adv-old-bios",
+                "Add fixes for old BIOSes (extra partition, align, etc.)",
+                None,
+                advanced.add_old_bios_fixes,
+                self.state.can_enable_old_bios_fixes(),
+                cx.listener(|view: &mut Self, _, _, cx| {
+                    let next = !view.state.config.advanced_drive.add_old_bios_fixes;
+                    view.state.set_old_bios_fixes(next);
+                    cx.notify();
+                }),
+            ))
+            .child(flag_row(
+                "adv-uefi-validation",
+                "Use Rufus MBR with BIOS ID / Enable UEFI media validation",
+                None,
+                advanced.enable_uefi_media_validation,
+                self.state.can_enable_uefi_validation(),
+                cx.listener(|view: &mut Self, _, _, cx| {
+                    let next = !view
+                        .state
+                        .config
+                        .advanced_drive
+                        .enable_uefi_media_validation;
+                    view.state.set_uefi_media_validation(next);
+                    cx.notify();
+                }),
+            ))
+            .child(flag_row(
+                "adv-dual-uefi-bios",
+                "Allow dual UEFI/BIOS partition layout (Alt-E)",
+                None,
+                advanced.allow_dual_uefi_bios,
+                true,
+                cx.listener(|view: &mut Self, _, _, cx| {
+                    let next = !view.state.config.advanced_drive.allow_dual_uefi_bios;
+                    view.state.set_allow_dual_uefi_bios(next);
+                    cx.notify();
+                }),
+            ))
+            .child(flag_row(
+                "adv-expert",
+                "Expert mode (unlocks S-Mode restriction in Windows setup)",
+                None,
+                advanced.expert_mode,
+                true,
+                cx.listener(|view: &mut Self, _, _, cx| {
+                    let next = !view.state.config.advanced_drive.expert_mode;
+                    view.state.set_expert_mode(next);
+                    cx.notify();
+                }),
+            ))
+            .child(path_override_row(
+                "uefi-adv",
+                "UEFI:NTFS image (.img)",
+                uefi_label,
+                self.state.config.uefi_ntfs_img.is_some(),
+                cx.listener(Self::choose_uefi_ntfs_img),
+                cx.listener(Self::clear_uefi_ntfs_img),
+            ))
+            .child(path_override_row(
+                "drivers-adv",
+                "Inject drivers ($WinPEDriver$)",
+                drivers_label,
+                self.state.config.drivers_dir.is_some(),
+                cx.listener(Self::choose_drivers_dir),
+                cx.listener(Self::clear_drivers_dir),
+            ))
+    }
 
-        section_card("Log", "Dry-run plans, hashes and privileged writer output")
-            .child(list)
-            .child(
-                div().flex().justify_end().child(action_button(
-                    "clear-log-btn",
-                    "Clear Log",
+    // -----------------------------------------------------------------
+    // Render — OPTIONS
+    // -----------------------------------------------------------------
+
+    fn render_options(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let cfg = &self.state.config;
+        let disk_size = self.state.disk_size();
+        let mut section = section_base("OPTIONS");
+
+        let max_label = cfg.file_system.max_label_len();
+        let volume_focused = self.volume_focus.is_focused(window);
+        section = section.child(field(
+            &format!("Volume label (max {max_label} chars)"),
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(theme::SPACE_2))
+                .child(text_input(
+                    "volume-label-input",
+                    &self.volume_focus,
+                    volume_focused,
+                    &cfg.volume_label,
+                    "RUFIX",
+                    false,
+                    cx.listener(Self::on_volume_key),
+                ))
+                .child(components::button(
+                    "reset-label",
+                    "Reset",
                     ButtonKind::Ghost,
-                    !self.state.logs.is_empty(),
+                    cfg.user_edited_label,
                     cx.listener(|view: &mut Self, _, _, cx| {
-                        view.state.clear_logs();
+                        view.state.reset_volume_label();
                         cx.notify();
                     }),
                 )),
-            )
-    }
+        ));
 
-    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let block_reason = self.state.start_block_reason();
-        let can_start = block_reason.is_none();
-        let footer_text = block_reason.unwrap_or_else(|| self.state.status_message.clone());
-
-        div()
+        let mut schemes = div()
             .flex()
-            .flex_col()
-            .gap_3()
-            .pt_4()
-            .border_t_1()
-            .border_color(theme::border())
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(if can_start {
-                        theme::muted()
-                    } else {
-                        theme::warning()
-                    })
-                    .child(footer_text),
-            )
-            .child(
+            .flex_wrap()
+            .items_center()
+            .gap(px(theme::SPACE_1));
+        for scheme in self.state.allowed_partition_schemes() {
+            schemes = schemes.child(components::segmented(
+                SharedString::new(format!("scheme-{scheme:?}")),
+                scheme.display_name(),
+                cfg.partition_scheme == scheme,
+                cx.listener(move |view: &mut Self, _, _, cx| {
+                    view.state.set_partition_scheme(scheme);
+                    cx.notify();
+                }),
+            ));
+        }
+        section = section.child(field("Partition scheme", schemes));
+
+        let mut targets = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(theme::SPACE_1));
+        for target in self.state.allowed_target_systems() {
+            targets = targets.child(components::segmented(
+                SharedString::new(format!("target-{target:?}")),
+                target.display_name(),
+                cfg.target_system == target,
+                cx.listener(move |view: &mut Self, _, _, cx| {
+                    view.state.set_target_system(target);
+                    cx.notify();
+                }),
+            ));
+        }
+        section = section.child(field("Target system", targets));
+
+        let mut filesystems = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(theme::SPACE_1));
+        for filesystem in self.state.allowed_filesystems() {
+            filesystems = filesystems.child(components::segmented(
+                SharedString::new(format!("fs-{filesystem:?}")),
+                filesystem.display_name(disk_size),
+                cfg.file_system == filesystem,
+                cx.listener(move |view: &mut Self, _, _, cx| {
+                    view.state.set_file_system(filesystem);
+                    cx.notify();
+                }),
+            ));
+        }
+        section = section.child(field("File system", filesystems));
+
+        let (clusters, _) = self.state.allowed_cluster_sizes();
+        let mut cluster_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(theme::SPACE_1));
+        for cluster in clusters {
+            let key = match cluster {
+                ClusterSize::Default => "default".to_string(),
+                ClusterSize::Bytes(bytes) => bytes.to_string(),
+            };
+            cluster_row = cluster_row.child(components::segmented(
+                SharedString::new(format!("cluster-{key}")),
+                cluster.display_name(),
+                cfg.cluster_size == cluster,
+                cx.listener(move |view: &mut Self, _, _, cx| {
+                    view.state.set_cluster_size(cluster);
+                    cx.notify();
+                }),
+            ));
+        }
+        section = section.child(field("Cluster size", cluster_row));
+
+        section = section
+            .child(components::check_row(
+                "format-quick",
+                "Quick format",
+                cfg.advanced_format.quick_format,
+                cx.listener(|view: &mut Self, _, _, cx| {
+                    let next = !view.state.config.advanced_format.quick_format;
+                    view.state.set_quick_format(next);
+                    cx.notify();
+                }),
+            ))
+            .child(components::check_row(
+                "format-extended-label",
+                "Create extended label and icon files",
+                cfg.advanced_format.create_extended_label_and_icon,
+                cx.listener(|view: &mut Self, _, _, cx| {
+                    let next = !view
+                        .state
+                        .config
+                        .advanced_format
+                        .create_extended_label_and_icon;
+                    view.state.set_extended_label_and_icon(next);
+                    cx.notify();
+                }),
+            ))
+            .child(components::check_row(
+                "format-bad-blocks",
+                "Check device for bad blocks",
+                cfg.advanced_format.check_bad_blocks,
+                cx.listener(|view: &mut Self, _, _, cx| {
+                    let next = !view.state.config.advanced_format.check_bad_blocks;
+                    view.state.set_check_bad_blocks(next);
+                    cx.notify();
+                }),
+            ));
+
+        if cfg.advanced_format.check_bad_blocks {
+            let mut passes = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(theme::SPACE_1));
+            for pass in [
+                BadBlocksPasses::OnePass,
+                BadBlocksPasses::TwoPasses,
+                BadBlocksPasses::FourPassesSlc,
+                BadBlocksPasses::FourPassesMlc,
+                BadBlocksPasses::FourPassesTlc,
+            ] {
+                passes = passes.child(components::segmented(
+                    SharedString::new(format!("passes-{pass:?}")),
+                    pass.display_name(),
+                    cfg.advanced_format.bad_blocks_passes == pass,
+                    cx.listener(move |view: &mut Self, _, _, cx| {
+                        view.state.set_bad_blocks_passes(pass);
+                        cx.notify();
+                    }),
+                ));
+            }
+            section = section.child(field("Bad blocks passes", passes));
+        }
+
+        let raw_image = self
+            .state
+            .iso_report
+            .as_ref()
+            .map(|report| report.is_dd_only)
+            .unwrap_or(false);
+        if raw_image {
+            section = section.child(field(
+                "Write mode",
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(action_button(
-                        "dry-run-btn",
-                        "Dry-Run",
-                        ButtonKind::Secondary,
-                        !self.state.is_running,
-                        cx.listener(|view: &mut Self, _, _, cx| {
-                            view.state.log_dry_run();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(action_button(
-                        "start-btn",
-                        if self.state.is_running {
-                            "Working…"
-                        } else {
-                            "START"
-                        },
-                        ButtonKind::Primary,
-                        can_start,
-                        cx.listener(Self::request_start),
+                    .flex_col()
+                    .gap(px(theme::SPACE_1))
+                    .child(components::status_text("DD IMAGE MODE", false))
+                    .child(components::muted_line(
+                        "Raw disk images are streamed byte-for-byte.",
                     )),
-            )
+            ));
+        } else {
+            let mut write_modes = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(theme::SPACE_1));
+            for (id, label, mode) in [
+                ("write-iso", "ISO Image", WriteMode::IsoImage),
+                ("write-dd", "DD Image", WriteMode::DdImage),
+            ] {
+                write_modes = write_modes.child(components::segmented(
+                    id,
+                    label,
+                    cfg.write_mode == mode,
+                    cx.listener(move |view: &mut Self, _, _, cx| {
+                        view.state.set_write_mode(mode);
+                        cx.notify();
+                    }),
+                ));
+            }
+            section = section.child(field(
+                "Write mode",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::SPACE_1))
+                    .child(write_modes)
+                    .child(components::muted_line(cfg.write_mode.display_name())),
+            ));
+        }
+
+        if self.needs_uefi_ntfs() {
+            let uefi_label = self
+                .state
+                .config
+                .uefi_ntfs_img
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "None selected".to_string());
+            section = section.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::SPACE_2))
+                    .p(px(theme::SPACE_3))
+                    .border_1()
+                    .border_color(theme::danger())
+                    .child(components::error_line(
+                        "UEFI:NTFS is required: the image contains a file larger than 4 GiB and FAT32 cannot store it.",
+                    ))
+                    .child(path_override_row(
+                        "uefi-required",
+                        "UEFI:NTFS image (.img)",
+                        uefi_label,
+                        self.state.config.uefi_ntfs_img.is_some(),
+                        cx.listener(Self::choose_uefi_ntfs_img),
+                        cx.listener(Self::clear_uefi_ntfs_img),
+                    )),
+            );
+        }
+
+        section
+    }
+
+    fn needs_uefi_ntfs(&self) -> bool {
+        let cfg = &self.state.config;
+        cfg.boot_selection == BootSelection::DiskOrIsoImage
+            && cfg.write_mode == WriteMode::IsoImage
+            && cfg.file_system == FileSystem::Fat32
+            && self
+                .state
+                .iso_report
+                .as_ref()
+                .is_some_and(|report| report.has_4gb_file && !report.is_dd_only)
     }
 
     // -----------------------------------------------------------------
-    // Modals (WUE 12 flags, Checksums `#`, ISOHybrid, Confirm Erase)
+    // Render — WINDOWS SETUP
     // -----------------------------------------------------------------
 
-    fn render_wue_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_windows_setup(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let mut section = section_base("WINDOWS SETUP");
+        let active = self.state.wue_active_count();
+
+        section = section.child(components::check_row(
+            "wue-expand",
+            "Customize Windows setup (autounattend.xml)",
+            self.wue_expanded,
+            cx.listener(|view: &mut Self, _, _, cx| {
+                view.wue_expanded = !view.wue_expanded;
+                cx.notify();
+            }),
+        ));
+
+        if self.state.wue_modal_open {
+            return section.child(components::muted_line(
+                "Windows User Experience options are open in the editor dialog.",
+            ));
+        }
+
+        if !self.wue_expanded {
+            let note = if active == 0 {
+                "Standard ISO flash — no autounattend.xml.".to_string()
+            } else {
+                format!("{active} Windows option(s) active — expand to review.")
+            };
+            return section.child(components::muted_line(note));
+        }
+
+        section = section.child(self.render_wue_controls("wue-inline", window, cx));
+
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(theme::SPACE_2));
+        if self.state.config.wue.any_active() && self.state.wue_valid() {
+            actions = actions.child(components::button(
+                "wue-inline-export",
+                "Export XML…",
+                ButtonKind::Secondary,
+                true,
+                cx.listener(Self::export_xml),
+            ));
+        }
+        actions = actions.child(components::button(
+            "wue-open-editor",
+            "Open full editor…",
+            ButtonKind::Ghost,
+            true,
+            cx.listener(|view: &mut Self, _, window, cx| {
+                view.state.open_wue_modal();
+                window.focus(&view.modal_focus);
+                cx.notify();
+            }),
+        ));
+        section.child(actions)
+    }
+
+    fn render_wue_controls(&self, prefix: &str, window: &Window, cx: &mut Context<Self>) -> Div {
         let wue = &self.state.config.wue;
         let expert = self.state.config.advanced_drive.expert_mode;
-        let user_fh = self.wue_username_focus.clone();
-        let tz_fh = self.wue_timezone_focus.clone();
-        let loc_fh = self.wue_locale_focus.clone();
-        let kbd_fh = self.wue_keyboard_focus.clone();
+        let mut body = div().w_full().flex().flex_col().gap(px(theme::SPACE_2));
 
-        let mut body = div()
-            .id("wue-modal-scroll")
-            .flex_1()
-            .max_h(px(480.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .pr_1();
-
-        // 1
-        body = body.child(checkbox_row(
-            "wue-1-tpm",
+        body = body.child(flag_row(
+            SharedString::new(format!("{prefix}-tpm")),
             "Remove requirement for 4GB+ RAM, Secure Boot and TPM 2.0",
             Some("LabConfig registry bypasses in windowsPE"),
             wue.bypass_tpm_secureboot_ram,
@@ -1371,9 +1613,8 @@ impl RufixApp {
             }),
         ));
 
-        // 2
-        body = body.child(checkbox_row(
-            "wue-2-nro",
+        body = body.child(flag_row(
+            SharedString::new(format!("{prefix}-nro")),
             "Remove requirement for an online Microsoft account",
             wue.force_s_mode
                 .then_some("Blocked while 'Restrict Windows to S-Mode' is checked"),
@@ -1386,9 +1627,8 @@ impl RufixApp {
             }),
         ));
 
-        // 3
-        body = body.child(checkbox_row(
-            "wue-3-local-user",
+        body = body.child(flag_row(
+            SharedString::new(format!("{prefix}-local-account")),
             "Create a local account with username:",
             None,
             wue.create_local_account,
@@ -1400,31 +1640,30 @@ impl RufixApp {
             }),
         ));
         if wue.create_local_account {
-            let err = self.state.username_error();
+            let error = self.state.username_error();
             body = body.child(
                 div()
-                    .pl_4()
+                    .pl(px(10.0))
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .child(text_input_box(
-                        "wue-username-input",
-                        &user_fh,
-                        window,
+                    .gap(px(theme::SPACE_1))
+                    .child(text_input(
+                        SharedString::new(format!("{prefix}-username")),
+                        &self.wue_username_focus,
+                        self.wue_username_focus.is_focused(window),
                         &wue.local_username,
                         "Enter local username (not Administrator)",
-                        err.is_some(),
+                        error.is_some(),
                         cx.listener(Self::on_wue_username_key),
                     ))
-                    .when_some(err, |d, msg| {
-                        d.child(div().text_xs().text_color(theme::destructive()).child(msg))
+                    .when_some(error, |this, message| {
+                        this.child(components::error_line(message))
                     }),
             );
         }
 
-        // 4
-        body = body.child(checkbox_row(
-            "wue-4-regional",
+        body = body.child(flag_row(
+            SharedString::new(format!("{prefix}-regional")),
             "Set regional options to the same values as this user's",
             Some("Duplicates host locale, keyboard and timezone (with optional overrides)"),
             wue.duplicate_regional_options,
@@ -1438,36 +1677,37 @@ impl RufixApp {
         if wue.duplicate_regional_options {
             body = body.child(
                 div()
-                    .pl_4()
+                    .pl(px(10.0))
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(text_input_box(
-                        "wue-tz-input",
-                        &tz_fh,
-                        window,
+                    .gap(px(theme::SPACE_2))
+                    .child(text_input(
+                        SharedString::new(format!("{prefix}-timezone")),
+                        &self.wue_timezone_focus,
+                        self.wue_timezone_focus.is_focused(window),
                         wue.timezone_override.as_deref().unwrap_or(""),
-                        "Optional Windows TimeZone override (e.g. W. Europe Standard Time)",
+                        "Optional TimeZone override (e.g. W. Europe Standard Time)",
                         false,
                         cx.listener(Self::on_wue_timezone_key),
                     ))
                     .child(
                         div()
                             .flex()
-                            .gap_2()
-                            .child(text_input_box(
-                                "wue-locale-input",
-                                &loc_fh,
-                                window,
+                            .flex_wrap()
+                            .gap(px(theme::SPACE_2))
+                            .child(text_input(
+                                SharedString::new(format!("{prefix}-locale")),
+                                &self.wue_locale_focus,
+                                self.wue_locale_focus.is_focused(window),
                                 wue.locale_override.as_deref().unwrap_or(""),
                                 "Locale override (e.g. en-US)",
                                 false,
                                 cx.listener(Self::on_wue_locale_key),
                             ))
-                            .child(text_input_box(
-                                "wue-kbd-input",
-                                &kbd_fh,
-                                window,
+                            .child(text_input(
+                                SharedString::new(format!("{prefix}-keyboard")),
+                                &self.wue_keyboard_focus,
+                                self.wue_keyboard_focus.is_focused(window),
                                 wue.keyboard_override.as_deref().unwrap_or(""),
                                 "Keyboard override (e.g. 0409:00000409)",
                                 false,
@@ -1477,10 +1717,9 @@ impl RufixApp {
             );
         }
 
-        // 5 & 6
         body = body
-            .child(checkbox_row(
-                "wue-5-privacy",
+            .child(flag_row(
+                SharedString::new(format!("{prefix}-privacy")),
                 "Disable data collection (Skip privacy questions)",
                 Some("Sets ProtectYourPC=3 and disables OOBE privacy prompts"),
                 wue.disable_data_collection,
@@ -1491,8 +1730,8 @@ impl RufixApp {
                     cx.notify();
                 }),
             ))
-            .child(checkbox_row(
-                "wue-6-bitlocker",
+            .child(flag_row(
+                SharedString::new(format!("{prefix}-bitlocker")),
                 "Disable BitLocker automatic device encryption",
                 None,
                 wue.disable_bitlocker,
@@ -1504,10 +1743,9 @@ impl RufixApp {
                 }),
             ));
 
-        // 7
-        body = body.child(checkbox_row(
-            "wue-7-silent",
-            "⚠ SILENTLY erase disk and install Windows",
+        body = body.child(flag_row(
+            SharedString::new(format!("{prefix}-silent")),
+            "SILENTLY erase disk and install Windows",
             Some("Unattended GPT wipe of Disk 0 during Windows Setup"),
             wue.silent_install,
             true,
@@ -1517,38 +1755,36 @@ impl RufixApp {
                 cx.notify();
             }),
         ));
+
         if wue.silent_install {
-            let mut warn_box = div()
-                .ml_4()
-                .p_3()
-                .rounded_md()
-                .bg(theme::faded(theme::destructive(), 0.08))
+            let mut warning = div()
+                .ml(px(10.0))
+                .p(px(theme::SPACE_3))
+                .bg(theme::white())
                 .border_1()
-                .border_color(theme::destructive())
+                .border_color(theme::danger())
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap(px(theme::SPACE_2))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(theme::destructive())
-                                .child(format!(
-                                    "Install Image Edition Index: {}",
-                                    wue.silent_edition_index
-                                )),
-                        )
+                        .gap(px(theme::SPACE_2))
+                        .child(div().flex_1().min_w_0().child(clipped_line(
+                            format!("Install Image Edition Index: {}", wue.silent_edition_index),
+                            true,
+                            true,
+                            theme::TEXT_LABEL,
+                            theme::danger(),
+                        )))
                         .child(
                             div()
                                 .flex()
-                                .gap_1()
-                                .child(action_button(
-                                    "idx-dec",
+                                .gap(px(theme::SPACE_1))
+                                .child(components::button(
+                                    "edition-index-dec",
                                     "-",
                                     ButtonKind::Ghost,
                                     wue.silent_edition_index > 1,
@@ -1557,8 +1793,8 @@ impl RufixApp {
                                         cx.notify();
                                     }),
                                 ))
-                                .child(action_button(
-                                    "idx-inc",
+                                .child(components::button(
+                                    "edition-index-inc",
                                     "+",
                                     ButtonKind::Ghost,
                                     true,
@@ -1569,27 +1805,26 @@ impl RufixApp {
                                 )),
                         ),
                 );
-            for (idx, label) in SILENT_ACK_LABELS.iter().enumerate() {
-                let checked = self.state.silent_ack[idx];
-                warn_box = warn_box.child(checkbox_row(
-                    SharedString::new(format!("silent-ack-{idx}")),
+            for (index, label) in SILENT_ACK_LABELS.iter().enumerate() {
+                let checked = self.state.silent_ack[index];
+                warning = warning.child(flag_row(
+                    SharedString::new(format!("{prefix}-ack-{index}")),
                     *label,
                     None,
                     checked,
                     true,
                     cx.listener(move |view: &mut Self, _, _, cx| {
-                        view.state.toggle_silent_ack(idx);
+                        view.state.toggle_silent_ack(index);
                         cx.notify();
                     }),
                 ));
             }
-            body = body.child(warn_box);
+            body = body.child(warning);
         }
 
-        // 8, 9, 10, 11, 12
         body = body
-            .child(checkbox_row(
-                "wue-8-qol",
+            .child(flag_row(
+                SharedString::new(format!("{prefix}-qol")),
                 "Apply Windows Quality of Life enhancements",
                 Some("Disables Copilot button, OneDrive auto-setup, Fast Startup, etc."),
                 wue.qol_enhancements,
@@ -1600,8 +1835,8 @@ impl RufixApp {
                     cx.notify();
                 }),
             ))
-            .child(checkbox_row(
-                "wue-9-ms2023",
+            .child(flag_row(
+                SharedString::new(format!("{prefix}-ms2023")),
                 "Use 'Windows CA 2023' signed bootloaders (needs compatible PC)",
                 None,
                 wue.use_ms2023_bootloaders,
@@ -1612,8 +1847,8 @@ impl RufixApp {
                     cx.notify();
                 }),
             ))
-            .child(checkbox_row(
-                "wue-10-skusipolicy",
+            .child(flag_row(
+                SharedString::new(format!("{prefix}-skusipolicy")),
                 "Apply SkuSiPolicy.p7b policy on installation (KB5042562)",
                 None,
                 wue.apply_skusipolicy,
@@ -1624,8 +1859,8 @@ impl RufixApp {
                     cx.notify();
                 }),
             ))
-            .child(checkbox_row(
-                "wue-11-offline-internal",
+            .child(flag_row(
+                SharedString::new(format!("{prefix}-offline-internal")),
                 "Prevent Windows To Go from accessing internal disks",
                 None,
                 wue.offline_internal_drives,
@@ -1636,8 +1871,8 @@ impl RufixApp {
                     cx.notify();
                 }),
             ))
-            .child(checkbox_row(
-                "wue-12-s-mode",
+            .child(flag_row(
+                SharedString::new(format!("{prefix}-s-mode")),
                 "Restrict Windows to S-Mode",
                 Some(if expert {
                     "Expert option: disables Online Account Bypass (#2)"
@@ -1653,16 +1888,16 @@ impl RufixApp {
                 }),
             ));
 
-        // Architecture + XML Preview section inside modal
-        let mut arch_row = chip_row();
+        let mut architectures = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(theme::SPACE_1));
         for arch in [Architecture::Amd64, Architecture::Arm64, Architecture::X86] {
-            let active = self.state.xml_arch == arch;
-            arch_row = arch_row.child(chip(
-                SharedString::new(format!("wue-arch-{arch:?}")),
+            architectures = architectures.child(components::segmented(
+                SharedString::new(format!("{prefix}-arch-{arch:?}")),
                 arch.xml_name(),
-                active,
-                true,
-                theme::accent(),
+                self.state.xml_arch == arch,
                 cx.listener(move |view: &mut Self, _, _, cx| {
                     view.state.xml_arch = arch;
                     cx.notify();
@@ -1671,36 +1906,273 @@ impl RufixApp {
         }
 
         body = body
-            .child(div().h(px(1.0)).bg(theme::border()))
-            .child(labeled("XML target architecture", arch_row))
-            .child(checkbox_row(
-                "wue-xml-preview-toggle",
+            .child(div().w_full().h(px(1.0)).bg(theme::rule()))
+            .child(field("XML target architecture", architectures))
+            .child(components::check_row(
+                SharedString::new(format!("{prefix}-xml-toggle")),
                 "Inspect generated XML",
-                Some(self.state.unattend_filename()),
                 self.state.show_xml_preview,
-                true,
                 cx.listener(|view: &mut Self, _, _, cx| {
                     view.state.show_xml_preview = !view.state.show_xml_preview;
                     cx.notify();
                 }),
             ));
+
         if self.state.show_xml_preview {
             body = body.child(
                 div()
-                    .id("wue-xml-code")
+                    .id(SharedString::new(format!("{prefix}-xml-code")))
+                    .w_full()
                     .max_h(px(200.0))
                     .overflow_y_scroll()
-                    .p_3()
-                    .rounded_md()
-                    .bg(theme::canvas())
+                    .p(px(theme::SPACE_3))
+                    .bg(theme::white())
                     .border_1()
-                    .border_color(theme::border())
-                    .font_family("DejaVu Sans Mono")
-                    .text_xs()
+                    .border_color(theme::rule())
+                    .font_family(theme::FONT_MONO)
+                    .text_size(px(10.0))
+                    .line_height(px(12.0))
                     .text_color(theme::muted())
                     .child(self.state.preview_unattend_xml()),
             );
         }
+
+        body
+    }
+
+    // -----------------------------------------------------------------
+    // Render — DETAILS
+    // -----------------------------------------------------------------
+
+    fn render_details(&self, cx: &mut Context<Self>) -> Div {
+        let mut section = section_base("DETAILS");
+
+        section = section.child(field_label("Summary"));
+        for bullet in self.state.review_bullets() {
+            if let Some(rest) = bullet.strip_prefix("Target: ") {
+                section = section.child(components::kv_row("TARGET", rest.to_string(), false));
+            } else if let Some(rest) = bullet.strip_prefix("Layout: ") {
+                section = section.child(components::kv_row("LAYOUT", rest.to_string(), false));
+            } else if let Some(rest) = bullet.strip_prefix("Source (") {
+                if let Some((mode, rest)) = rest.rsplit_once("): ") {
+                    section = section.child(components::kv_row("SOURCE", rest.to_string(), false));
+                    section = section.child(components::kv_row("MODE", mode.to_string(), false));
+                } else {
+                    section = section.child(components::kv_row("SOURCE", rest.to_string(), false));
+                }
+            } else if let Some(rest) = bullet.strip_prefix("WUE: ") {
+                section = section.child(components::kv_row("WUE", rest.to_string(), false));
+            } else if let Some(rest) = bullet.strip_prefix("Boot selection: ") {
+                section = section.child(components::kv_row("BOOT", rest.to_string(), false));
+            } else if let Some(rest) = bullet.strip_prefix("Bad blocks check: ") {
+                section = section.child(components::kv_row("CHECK", rest.to_string(), false));
+            } else {
+                section = section.child(body_line(bullet));
+            }
+        }
+
+        let steps = self.state.plan_steps();
+        section = section.child(components::check_row(
+            "plan-toggle",
+            format!(
+                "Flash plan ({} step{})",
+                steps.len(),
+                if steps.len() == 1 { "" } else { "s" }
+            ),
+            self.show_plan,
+            cx.listener(|view: &mut Self, _, _, cx| {
+                view.show_plan = !view.show_plan;
+                cx.notify();
+            }),
+        ));
+
+        if self.show_plan {
+            if steps.is_empty() {
+                let hint = self.state.start_block_reason().unwrap_or_else(|| {
+                    "Select a target drive and image to preview the plan.".to_string()
+                });
+                section = section.child(components::muted_line(hint));
+            } else {
+                let mut plan = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::SPACE_2))
+                    .py(px(theme::SPACE_2));
+                for (index, step) in steps.iter().enumerate() {
+                    plan = plan.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(theme::SPACE_2))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(24.0))
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(px(theme::TEXT_LABEL))
+                                    .line_height(px(14.0))
+                                    .text_color(theme::muted())
+                                    .child(format!("{}.", index + 1)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(theme::SPACE_1))
+                                    .child(clipped_line(
+                                        step.title.clone(),
+                                        false,
+                                        true,
+                                        theme::TEXT_BODY,
+                                        theme::text(),
+                                    ))
+                                    .child(clipped_line(
+                                        step.detail.clone(),
+                                        true,
+                                        false,
+                                        theme::TEXT_LABEL,
+                                        theme::muted(),
+                                    )),
+                            ),
+                    );
+                }
+                section = section.child(plan);
+            }
+        }
+
+        section = section.child(components::check_row(
+            "log-toggle",
+            format!(
+                "Activity log ({} line{})",
+                self.state.logs.len(),
+                if self.state.logs.len() == 1 { "" } else { "s" }
+            ),
+            self.state.log_open,
+            cx.listener(|view: &mut Self, _, _, cx| {
+                view.state.log_open = !view.state.log_open;
+                cx.notify();
+            }),
+        ));
+
+        if self.state.log_open {
+            let mut log = div()
+                .id("log-scroll")
+                .w_full()
+                .min_w_0()
+                .max_h(px(160.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(theme::SPACE_1))
+                .py(px(theme::SPACE_2));
+            for line in self.state.logs.iter().rev() {
+                log = log.child(clipped_line(
+                    line.clone(),
+                    true,
+                    false,
+                    10.0,
+                    theme::muted(),
+                ));
+            }
+            section =
+                section
+                    .child(log)
+                    .child(div().flex().justify_end().child(components::button(
+                        "clear-log",
+                        "Clear Log",
+                        ButtonKind::Ghost,
+                        !self.state.logs.is_empty(),
+                        cx.listener(|view: &mut Self, _, _, cx| {
+                            view.state.clear_logs();
+                            cx.notify();
+                        }),
+                    )));
+        }
+
+        section
+    }
+
+    // -----------------------------------------------------------------
+    // Render — footer
+    // -----------------------------------------------------------------
+
+    fn render_footer(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+        let can_start = self.state.can_start() && !self.demo_mode;
+        let status = div()
+            .min_w_0()
+            .when(narrow, |this| this.w_full())
+            .when(!narrow, |this| this.flex_1())
+            .child(clipped_line(
+                self.state.status_message.clone(),
+                false,
+                false,
+                theme::TEXT_LABEL,
+                theme::muted(),
+            ));
+
+        let preview = components::button(
+            "preview",
+            "Preview",
+            ButtonKind::Secondary,
+            true,
+            cx.listener(Self::dry_run),
+        );
+        let flash = components::button(
+            "flash",
+            if self.state.is_running {
+                "Flashing…"
+            } else {
+                "Flash"
+            },
+            ButtonKind::Primary,
+            can_start,
+            cx.listener(Self::request_start),
+        );
+
+        let buttons = div()
+            .flex()
+            .items_center()
+            .gap(px(theme::SPACE_2))
+            .when(narrow, |this| this.flex_col().w_full())
+            .child(if narrow { preview.w_full() } else { preview })
+            .child(if narrow { flash.w_full() } else { flash });
+
+        let mut footer = div()
+            .flex_none()
+            .min_h(px(theme::FOOTER_H))
+            .bg(theme::panel())
+            .border_t_1()
+            .border_color(theme::line())
+            .px(px(theme::GUTTER))
+            .py(px(theme::SPACE_2))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(theme::SPACE_3));
+        if narrow {
+            footer = footer.flex_col();
+        }
+        footer.child(status).child(buttons)
+    }
+
+    // -----------------------------------------------------------------
+    // Modals
+    // -----------------------------------------------------------------
+
+    fn render_wue_modal(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = div()
+            .id("wue-modal-scroll")
+            .w_full()
+            .max_h(px(480.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(theme::SPACE_2))
+            .pr(px(theme::SPACE_1))
+            .child(self.render_wue_controls("wue-modal", window, cx));
 
         let ok_label = if self.state.wue_origin == WueOpenOrigin::StartWorkflow {
             "OK & Continue"
@@ -1711,19 +2183,20 @@ impl RufixApp {
             .flex()
             .items_center()
             .justify_between()
-            .gap_2()
-            .child(action_button(
-                "wue-export-xml",
+            .gap(px(theme::SPACE_2))
+            .child(components::button(
+                "wue-export",
                 "Export XML…",
                 ButtonKind::Ghost,
-                wue.any_active() && self.state.wue_valid(),
+                self.state.config.wue.any_active() && self.state.wue_valid(),
                 cx.listener(Self::export_xml),
             ))
             .child(
                 div()
                     .flex()
-                    .gap_2()
-                    .child(action_button(
+                    .items_center()
+                    .gap(px(theme::SPACE_2))
+                    .child(components::button(
                         "wue-cancel",
                         "Cancel",
                         ButtonKind::Secondary,
@@ -1733,43 +2206,50 @@ impl RufixApp {
                             cx.notify();
                         }),
                     ))
-                    .child(action_button(
+                    .child(components::button(
                         "wue-ok",
                         ok_label,
                         ButtonKind::Primary,
                         self.state.wue_valid(),
-                        cx.listener(|view: &mut Self, _, _, cx| {
+                        cx.listener(|view: &mut Self, _, window, cx| {
                             view.state.confirm_wue_modal();
+                            window.focus(&view.modal_focus);
                             cx.notify();
                         }),
                     )),
             );
 
         modal_shell(
-            "wue-modal",
-            px(660.0),
-            theme::border(),
+            660.0,
+            false,
             "Windows User Experience",
-            "Customize unattended Windows installation options (zero presets)",
+            "Customize unattended Windows installation options",
             body,
             footer,
+            &self.modal_focus,
+            cx.listener(Self::dismiss_modals),
+            cx.listener(Self::dismiss_modals_on_key),
         )
     }
 
     fn render_checksums_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut body = div().flex().flex_col().gap_2();
+        let mut body = div().w_full().flex().flex_col().gap(px(theme::SPACE_2));
         if self.state.checksums_loading {
-            body = body.child(
-                div()
-                    .text_xs()
-                    .text_color(theme::muted())
-                    .child("Computing MD5, SHA-1, SHA-256 and SHA-512 in a single streaming pass…"),
-            );
-        } else if let Some(err) = &self.state.checksums_error {
-            body = body.child(div().text_xs().text_color(theme::destructive()).child(err.clone()));
+            body = body.child(components::muted_line(
+                "Computing MD5, SHA-1, SHA-256 and SHA-512 in a single streaming pass…",
+            ));
+        } else if let Some(error) = &self.state.checksums_error {
+            body = body.child(components::error_line(error.clone()));
         } else if let Some(sums) = &self.state.checksums {
-            for (alg, val) in [
-                ("Size", format!("{} bytes ({})", sums.size_bytes, format_bytes(sums.size_bytes))),
+            for (label, value) in [
+                (
+                    "Size",
+                    format!(
+                        "{} bytes ({})",
+                        sums.size_bytes,
+                        format_bytes(sums.size_bytes)
+                    ),
+                ),
                 ("MD5", sums.md5.clone()),
                 ("SHA-1", sums.sha1.clone()),
                 ("SHA-256", sums.sha256.clone()),
@@ -1777,33 +2257,29 @@ impl RufixApp {
             ] {
                 body = body.child(
                     div()
+                        .w_full()
                         .flex()
                         .flex_col()
-                        .gap_1()
-                        .p_2()
-                        .rounded_md()
-                        .bg(theme::canvas())
+                        .gap(px(theme::SPACE_1))
+                        .p(px(theme::SPACE_2))
+                        .bg(theme::white())
                         .border_1()
-                        .border_color(theme::border())
+                        .border_color(theme::rule())
+                        .child(components::status_text(label, false))
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(theme::accent())
-                                .child(alg),
-                        )
-                        .child(
-                            div()
-                                .font_family("DejaVu Sans Mono")
-                                .text_xs()
+                                .w_full()
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(10.0))
+                                .line_height(px(12.0))
                                 .text_color(theme::text())
-                                .child(val),
+                                .child(value),
                         ),
                 );
             }
         }
 
-        let footer = div().flex().justify_end().child(action_button(
+        let footer = div().flex().justify_end().child(components::button(
             "checksums-close",
             "Close",
             ButtonKind::Primary,
@@ -1815,31 +2291,31 @@ impl RufixApp {
         ));
 
         modal_shell(
-            "checksums-modal",
-            px(600.0),
-            theme::border(),
+            600.0,
+            false,
             "Image Checksums",
             "Single-pass MD5 / SHA-1 / SHA-256 / SHA-512 verification",
             body,
             footer,
+            &self.modal_focus,
+            cx.listener(Self::dismiss_modals),
+            cx.listener(Self::dismiss_modals_on_key),
         )
     }
 
     fn render_isohybrid_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.state.config.write_mode;
         let body = div()
+            .w_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme::text())
-                    .child("The image you selected is an ISOHybrid image. You can write it either in ISO Image mode (copies files into a formatted filesystem, allowing WUE/persistence customization) or raw DD Image mode (sector-for-sector clone)."),
-            )
-            .child(checkbox_row(
-                "mode-iso",
-                WriteMode::IsoImage.display_name(),
+            .gap(px(theme::SPACE_2))
+            .child(components::muted_line(
+                "The image you selected is an ISOHybrid image. ISO mode copies files into a formatted filesystem (allowing Windows setup customization), while DD mode clones the image sector-for-sector.",
+            ))
+            .child(flag_row(
+                "isohybrid-iso",
+                "ISO Image mode (recommended)",
                 Some("Recommended for Windows customization and browsing files"),
                 mode == WriteMode::IsoImage,
                 true,
@@ -1848,9 +2324,9 @@ impl RufixApp {
                     cx.notify();
                 }),
             ))
-            .child(checkbox_row(
-                "mode-dd",
-                WriteMode::DdImage.display_name(),
+            .child(flag_row(
+                "isohybrid-dd",
+                "DD Image mode",
                 Some("Raw image write; all target contents will be overwritten"),
                 mode == WriteMode::DdImage,
                 true,
@@ -1863,8 +2339,8 @@ impl RufixApp {
         let footer = div()
             .flex()
             .justify_end()
-            .gap_2()
-            .child(action_button(
+            .gap(px(theme::SPACE_2))
+            .child(components::button(
                 "isohybrid-cancel",
                 "Cancel",
                 ButtonKind::Secondary,
@@ -1874,63 +2350,79 @@ impl RufixApp {
                     cx.notify();
                 }),
             ))
-            .child(action_button(
+            .child(components::button(
                 "isohybrid-ok",
                 "OK",
                 ButtonKind::Primary,
                 true,
-                cx.listener(|view: &mut Self, _, _, cx| {
+                cx.listener(|view: &mut Self, _, window, cx| {
                     view.state.confirm_isohybrid_modal();
+                    window.focus(&view.modal_focus);
                     cx.notify();
                 }),
             ));
 
         modal_shell(
-            "isohybrid-modal",
-            px(520.0),
-            theme::border(),
+            520.0,
+            false,
             "ISOHybrid Image Detected",
             "Select the write mode to use",
             body,
             footer,
+            &self.modal_focus,
+            cx.listener(Self::dismiss_modals),
+            cx.listener(Self::dismiss_modals_on_key),
         )
     }
 
     fn render_confirm_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let dev = self.state.selected_device();
-        let path = dev.map(|d| d.path.clone()).unwrap_or_default();
-        let capacity = dev
-            .map(|d| format_bytes(d.size_bytes))
-            .unwrap_or_else(|| "unknown size".to_string());
-        let model = dev
-            .map(|d| format!("{} {}", d.vendor, d.model).trim().to_string())
+        let device = self.state.selected_device();
+        let path = device
+            .map(|device| device.path.clone())
+            .unwrap_or_else(|| "no drive selected".to_string());
+        let capacity = device
+            .map(|device| format_bytes(device.size_bytes))
+            .unwrap_or_else(|| "unknown capacity".to_string());
+        let model = device
+            .map(|device| {
+                format!("{} {}", device.vendor, device.model)
+                    .trim()
+                    .to_string()
+            })
             .unwrap_or_default();
 
-        let body = div()
+        let mut body = div()
+            .w_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(div().text_sm().text_color(theme::text()).child(format!(
-                "ALL DATA on {} ({} {}) WILL BE DESTROYED.",
-                path, capacity, model
-            )))
+            .gap(px(theme::SPACE_2))
             .child(
                 div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(theme::canvas())
-                    .border_1()
-                    .border_color(theme::destructive())
-                    .text_xs()
-                    .text_color(theme::warning())
-                    .child("This operation requires administrator authorization (pkexec) and cannot be undone."),
-            );
+                    .w_full()
+                    .font_family(theme::FONT_SANS)
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(theme::TEXT_BODY))
+                    .line_height(px(16.0))
+                    .text_color(theme::danger())
+                    .child(format!(
+                        "ALL DATA on {path} ({capacity}) WILL BE DESTROYED."
+                    )),
+            )
+            .child(components::muted_line(
+                "This operation requires administrator authorization (pkexec) and cannot be undone.",
+            ));
+        if let Some(iso) = self.state.config.iso_path.as_deref() {
+            body = body.child(components::kv_row("IMAGE", file_name_of(iso), false));
+        }
+        if !model.is_empty() {
+            body = body.child(components::kv_row("DEVICE", model, false));
+        }
 
         let footer = div()
             .flex()
             .justify_end()
-            .gap_2()
-            .child(action_button(
+            .gap(px(theme::SPACE_2))
+            .child(components::button(
                 "confirm-cancel",
                 "Cancel",
                 ButtonKind::Secondary,
@@ -1940,68 +2432,66 @@ impl RufixApp {
                     cx.notify();
                 }),
             ))
-            .child(action_button(
+            .child(components::button(
                 "confirm-erase",
-                "Confirm Erase & Write",
+                "Confirm erase & flash",
                 ButtonKind::Danger,
                 true,
                 cx.listener(Self::confirm_write),
             ));
 
         modal_shell(
-            "confirm-modal",
-            px(480.0),
-            theme::destructive(),
-            "Confirm Erase & Write",
+            480.0,
+            true,
+            "Confirm Erase & Flash",
             "Final check before writing to USB hardware",
             body,
             footer,
+            &self.modal_focus,
+            cx.listener(Self::dismiss_modals),
+            cx.listener(Self::dismiss_modals_on_key),
         )
     }
 }
 
 impl Render for RufixApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let narrow = window.viewport_size().width < px(560.0);
+
+        let mut body = div()
+            .w_full()
+            .max_w(px(theme::CONTENT_MAX_W))
+            .px(px(theme::GUTTER))
+            .py(px(theme::SPACE_5))
+            .flex()
+            .flex_col()
+            .gap(px(theme::SPACE_5))
+            .child(components::group_box(self.render_image(cx)))
+            .child(components::group_box(self.render_target(cx)))
+            .child(components::group_box(self.render_options(window, cx)));
+        if self.state.is_windows_iso() && self.state.show_wue_button() {
+            body = body.child(components::group_box(self.render_windows_setup(window, cx)));
+        }
+        body = body.child(components::group_box(self.render_details(cx)));
+
         let mut root = div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(theme::canvas())
             .text_color(theme::text())
-            .font_family("Inter")
-            .child(self.render_header(cx))
+            .font_family(theme::FONT_SANS)
+            .child(self.render_topbar(narrow, cx))
             .child(
                 div()
-                    .id("rufix-main-scroll")
+                    .id("body-scroll")
                     .flex_1()
-                    .flex()
-                    .gap_5()
-                    .p_6()
+                    .min_h(px(0.0))
                     .overflow_y_scroll()
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            .child(self.render_drive_properties(cx))
-                            .child(self.render_format_options(window, cx)),
-                    )
-                    .child({
-                        let mut right = div()
-                            .w(px(390.0))
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            .child(self.render_summary_card(cx))
-                            .child(self.render_plan_card());
-                        if self.state.log_open {
-                            right = right.child(self.render_log_card(cx));
-                        }
-                        right.child(self.render_footer(cx))
-                    }),
-            );
+                    .child(div().w_full().flex().justify_center().child(body)),
+            )
+            .child(self.render_footer(narrow, cx));
 
         if self.state.wue_modal_open {
             root = root.child(self.render_wue_modal(window, cx));
@@ -2026,8 +2516,377 @@ impl gpui::Focusable for RufixApp {
 }
 
 // ---------------------------------------------------------------------
-// Reusable UI helpers
+// Small presentational helpers
 // ---------------------------------------------------------------------
+
+fn section_base(title: &str) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(theme::SPACE_3))
+        .child(components::section_header(title))
+}
+
+fn field_label(label: &str) -> Div {
+    div()
+        .font_family(theme::FONT_SANS)
+        .text_size(px(theme::TEXT_LABEL))
+        .line_height(px(14.0))
+        .text_color(theme::muted())
+        .child(label.to_uppercase())
+}
+
+fn field(label: &str, control: impl IntoElement) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(theme::SPACE_2))
+        .child(field_label(label))
+        .child(control)
+}
+
+/// A single truncated line.
+///
+/// GPUI collapses `truncate()` text that sits directly in a flex column to an
+/// ellipsis (its measured width becomes zero). Wrapping the text in a flex row
+/// with a `flex_1` child gives it a definite width, which truncates correctly.
+fn clipped_line(
+    text: impl Into<SharedString>,
+    mono: bool,
+    bold: bool,
+    size: f32,
+    color: Hsla,
+) -> Div {
+    div().w_full().flex().child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .font_family(if mono {
+                theme::FONT_MONO
+            } else {
+                theme::FONT_SANS
+            })
+            .when(bold, |this| this.font_weight(FontWeight::BOLD))
+            .text_size(px(size))
+            .line_height(px(size + 4.0))
+            .text_color(color)
+            .child(text.into()),
+    )
+}
+
+fn body_line(text: impl Into<SharedString>) -> Div {
+    clipped_line(text, false, false, theme::TEXT_BODY, theme::text())
+}
+
+fn iso_meta_line(report: &IsoReport) -> Div {
+    let kind = if report.is_dd_only {
+        "RAW IMAGE (DD)"
+    } else if report.is_windows_iso {
+        "WINDOWS ISO"
+    } else {
+        "BOOTABLE ISO"
+    };
+    let boot = match (report.has_efi_boot, report.has_bios_boot) {
+        (true, true) => "UEFI + BIOS",
+        (true, false) => "UEFI",
+        (false, true) => "BIOS",
+        (false, false) => "boot unknown",
+    };
+    let mut detail = format!(
+        "{} · {boot} · {}",
+        format_bytes(report.size_bytes),
+        report.detected_arch.xml_name()
+    );
+    if report.is_isohybrid {
+        detail.push_str(" · ISOHybrid");
+    }
+    if report.has_4gb_file {
+        detail.push_str(" · >4 GiB file");
+    }
+
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(theme::SPACE_2))
+        .child(
+            div()
+                .flex_none()
+                .font_family(theme::FONT_MONO)
+                .font_weight(FontWeight::BOLD)
+                .text_size(px(10.0))
+                .line_height(px(12.0))
+                .text_color(if report.is_windows_iso {
+                    theme::text()
+                } else {
+                    theme::muted()
+                })
+                .child(kind),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(theme::FONT_MONO)
+                .text_size(px(10.0))
+                .line_height(px(12.0))
+                .text_color(theme::muted())
+                .child(detail),
+        )
+}
+
+fn path_block(path: &Path) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(theme::SPACE_1))
+        .child(clipped_line(
+            file_name_of(path),
+            false,
+            true,
+            theme::TEXT_BODY,
+            theme::text(),
+        ))
+        .child(clipped_line(
+            path.parent()
+                .map(|dir| dir.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            false,
+            false,
+            theme::TEXT_LABEL,
+            theme::muted(),
+        ))
+}
+
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_input(
+    id: impl Into<ElementId>,
+    focus: &FocusHandle,
+    focused: bool,
+    value: &str,
+    placeholder: &str,
+    error: bool,
+    on_key: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let display = if value.is_empty() && !focused {
+        placeholder.to_string()
+    } else if focused {
+        format!("{value}▏")
+    } else {
+        value.to_string()
+    };
+    let text_color = if value.is_empty() && !focused {
+        theme::muted()
+    } else {
+        theme::text()
+    };
+    let handle = focus.clone();
+    let id = id.into();
+
+    components::input_shell(id.clone(), focused)
+        .id(id)
+        .track_focus(focus)
+        .key_context("RufixTextInput")
+        .on_key_down(on_key)
+        .on_click(move |_, window, _| window.focus(&handle))
+        .cursor(CursorStyle::IBeam)
+        .w_full()
+        .max_w(px(360.0))
+        .when(error, |this| this.border_color(theme::danger()))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .text_size(px(theme::TEXT_BODY))
+                .line_height(px(16.0))
+                .text_color(text_color)
+                .child(display),
+        )
+}
+
+fn flag_row(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    note: Option<&str>,
+    checked: bool,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let mut row = div().w_full().flex().flex_col();
+    if enabled {
+        row = row.child(components::check_row(id, label, checked, on_click));
+    } else {
+        row = row.opacity(0.55).child(components::check_row(
+            id,
+            label,
+            checked,
+            |_: &ClickEvent, _: &mut Window, _: &mut App| {},
+        ));
+    }
+    if let Some(note) = note {
+        row = row.child(
+            div()
+                .pl(px(10.0))
+                .pb(px(theme::SPACE_1))
+                .child(components::muted_line(note.to_string())),
+        );
+    }
+    row
+}
+
+fn path_override_row(
+    prefix: &str,
+    label: &str,
+    value: String,
+    has_value: bool,
+    on_choose: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_clear: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(theme::SPACE_2))
+        .p(px(theme::SPACE_2))
+        .bg(theme::white())
+        .border_1()
+        .border_color(theme::rule())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(theme::SPACE_1))
+                .child(clipped_line(
+                    label.to_string(),
+                    false,
+                    true,
+                    theme::TEXT_BODY,
+                    theme::text(),
+                ))
+                .child(clipped_line(value, true, false, 10.0, theme::muted())),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(theme::SPACE_1))
+                .child(components::button(
+                    SharedString::new(format!("{prefix}-choose")),
+                    "Browse…",
+                    ButtonKind::Ghost,
+                    true,
+                    on_choose,
+                ))
+                .when(has_value, |this| {
+                    this.child(components::button(
+                        SharedString::new(format!("{prefix}-clear")),
+                        "Clear",
+                        ButtonKind::Ghost,
+                        true,
+                        on_clear,
+                    ))
+                }),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn modal_shell(
+    width: f32,
+    danger: bool,
+    title: &str,
+    subtitle: &str,
+    body: impl IntoElement,
+    footer: impl IntoElement,
+    focus: &FocusHandle,
+    on_overlay: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_key: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    let strip_color = if danger {
+        theme::danger()
+    } else {
+        theme::rule()
+    };
+    let title_color = if danger {
+        theme::danger()
+    } else {
+        theme::text()
+    };
+
+    let card = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .bg(theme::panel())
+        .id(SharedString::new(format!("{title}-card")))
+        .track_focus(focus)
+        .key_context("RufixModal")
+        .on_key_down(on_key)
+        .on_click(|_: &ClickEvent, _: &mut Window, cx: &mut App| cx.stop_propagation())
+        .child(div().w_full().h(px(2.0)).bg(strip_color))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(theme::SPACE_3))
+                .p(px(theme::SPACE_4))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(theme::SPACE_1))
+                        .child(clipped_line(
+                            title.to_string(),
+                            true,
+                            true,
+                            theme::TEXT_TITLE,
+                            title_color,
+                        ))
+                        .child(components::muted_line(subtitle.to_string())),
+                )
+                .child(body)
+                .child(footer),
+        );
+
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(theme::faded(gpui::black(), 0.5))
+        .id(SharedString::new(format!("{title}-overlay")))
+        .occlude()
+        .on_click(on_overlay)
+        .child(
+            div()
+                .w_full()
+                .px(px(theme::SPACE_4))
+                .flex()
+                .justify_center()
+                .child(
+                    components::modal_frame(card)
+                        .w_full()
+                        .max_w(px(width + 4.0)),
+                ),
+        )
+        .into_any_element()
+}
 
 fn handle_text_key(current: &str, event: &KeyDownEvent) -> Option<String> {
     let modifiers = &event.keystroke.modifiers;
@@ -2045,541 +2904,110 @@ fn handle_text_key(current: &str, event: &KeyDownEvent) -> Option<String> {
             Some(next)
         }
         _ => {
-            let ch = event.keystroke.key_char.as_deref()?;
-            next.push_str(ch);
+            let character = event.keystroke.key_char.as_deref()?;
+            next.push_str(character);
             Some(next)
         }
     }
 }
 
-fn text_input_box(
-    id: impl Into<ElementId>,
-    focus: &FocusHandle,
-    window: &mut Window,
-    value: &str,
-    placeholder: &str,
-    error: bool,
-    on_key: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let focused = focus.is_focused(window);
-    let fh = focus.clone();
-    let display = if value.is_empty() && !focused {
-        placeholder.to_string()
-    } else if focused {
-        format!("{value}▏")
-    } else {
-        value.to_string()
-    };
+// ---------------------------------------------------------------------
+// Demo mode
+// ---------------------------------------------------------------------
 
-    div()
-        .id(id)
-        .track_focus(focus)
-        .on_key_down(on_key)
-        .on_click(move |_, window, _| window.focus(&fh))
-        .flex_1()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .bg(theme::canvas())
-        .border_1()
-        .border_color(if error {
-            theme::destructive()
-        } else if focused {
-            theme::accent()
-        } else {
-            theme::border()
-        })
-        .cursor(CursorStyle::IBeam)
-        .text_xs()
-        .text_color(if value.is_empty() && !focused {
-            theme::muted()
-        } else {
-            theme::text()
-        })
-        .child(display)
-}
-
-#[derive(Clone, Copy)]
-enum ButtonKind {
-    Primary,
-    Secondary,
-    Danger,
-    Ghost,
-}
-
-fn action_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    kind: ButtonKind,
-    enabled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let (bg, fg, border): (Hsla, Hsla, Hsla) = match kind {
-        ButtonKind::Primary => (theme::accent(), theme::text(), theme::accent()),
-        ButtonKind::Secondary => (theme::surface_secondary(), theme::text(), theme::border()),
-        ButtonKind::Danger => (theme::destructive(), theme::text(), theme::destructive()),
-        ButtonKind::Ghost => (theme::canvas(), theme::muted(), theme::border()),
-    };
-    let element = div()
-        .id(id)
-        .flex_none()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .border_1()
-        .border_color(border)
-        .bg(if enabled {
-            bg
-        } else {
-            theme::surface_secondary()
-        })
-        .text_xs()
-        .text_color(if enabled { fg } else { theme::muted() })
-        .child(label.into());
-    if enabled {
-        element
-            .on_click(on_click)
-            .cursor_pointer()
-            .hover(|style| style.bg(bg.opacity(0.84)))
-            .active(|style| style.opacity(0.8))
-    } else {
-        element
+fn demo_variant() -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
     }
+    std::env::var("RUFIX_GUI_DEMO")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty() && value != "0")
 }
 
-fn chip(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    active: bool,
-    enabled: bool,
-    color: Hsla,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let base = div()
-        .id(id)
-        .px_3()
-        .py_1()
-        .rounded_md()
-        .border_1()
-        .border_color(if active && enabled {
-            color
-        } else {
-            theme::border()
-        })
-        .bg(if active && enabled {
-            theme::faded(color, 0.16)
-        } else {
-            theme::surface_secondary()
-        })
-        .text_color(if !enabled {
-            theme::muted()
-        } else if active {
-            color
-        } else {
-            theme::text()
-        })
-        .text_xs()
-        .child(label.into());
-    if enabled {
-        base.cursor_pointer().on_click(on_click)
-    } else {
-        base.opacity(0.55)
-    }
-}
-
-fn chip_row() -> gpui::Div {
-    div().flex().flex_wrap().items_center().gap_2()
-}
-
-fn expander_row(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    expanded: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let prefix = if expanded { "▾ " } else { "▸ " };
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_between()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .bg(theme::canvas())
-        .border_1()
-        .border_color(theme::border())
-        .text_xs()
-        .text_color(theme::muted())
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(format!("{prefix}{}", label.into()))
-}
-
-fn checkbox_row(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    sublabel: Option<&str>,
-    checked: bool,
-    enabled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let badge_color = if checked {
-        theme::success()
-    } else {
-        theme::muted()
-    };
-    let mut row = div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .bg(theme::surface_secondary())
-        .border_1()
-        .border_color(if checked && enabled {
-            theme::faded(theme::accent(), 0.6)
-        } else {
-            theme::border()
-        })
-        .child({
-            let mut col = div().flex_1().flex().flex_col().gap_1().child(
-                div()
-                    .text_xs()
-                    .text_color(if enabled { theme::text() } else { theme::muted() })
-                    .child(label.into()),
-            );
-            if let Some(sub) = sublabel {
-                col = col.child(div().text_xs().text_color(theme::muted()).child(sub.to_string()));
-            }
-            col
-        })
-        .child(
-            div()
-                .flex_none()
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .bg(theme::faded(badge_color, 0.16))
-                .text_xs()
-                .text_color(badge_color)
-                .child(if checked { "✓" } else { " " }),
-        );
-    if enabled {
-        row = row.cursor_pointer().on_click(on_click);
-    } else {
-        row = row.opacity(0.5);
-    }
-    row
-}
-
-fn path_override_row(
-    id_prefix: &str,
-    label: &str,
-    value: String,
-    has_value: bool,
-    on_choose: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_clear: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .bg(theme::surface_secondary())
-        .border_1()
-        .border_color(theme::border())
-        .child(
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .child(div().text_xs().text_color(theme::text()).child(label.to_string()))
-                .child(div().text_xs().text_color(theme::muted()).child(value)),
-        )
-        .child(
-            div()
-                .flex()
-                .gap_1()
-                .child(action_button(
-                    SharedString::new(format!("{id_prefix}-choose")),
-                    "Browse…",
-                    ButtonKind::Ghost,
-                    true,
-                    on_choose,
-                ))
-                .when(has_value, |d| {
-                    d.child(action_button(
-                        SharedString::new(format!("{id_prefix}-clear")),
-                        "Clear",
-                        ButtonKind::Ghost,
-                        true,
-                        on_clear,
-                    ))
-                }),
-        )
-}
-
-fn labeled(label: &str, control: impl IntoElement) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme::muted())
-                .child(label.to_string()),
-        )
-        .child(control)
-}
-
-fn section_card(title: &str, subtitle: &str) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_4()
-        .rounded_lg()
-        .bg(theme::surface())
-        .border_1()
-        .border_color(theme::border())
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme::text())
-                        .child(title.to_string()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::muted())
-                        .child(subtitle.to_string()),
-                ),
-        )
-}
-
-fn modal_shell(
-    id: impl Into<ElementId>,
-    width: gpui::Pixels,
-    border_color: Hsla,
-    title: &str,
-    subtitle: &str,
-    body: impl IntoElement,
-    footer: impl IntoElement,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .bg(theme::faded(gpui::black(), 0.72)),
-        )
-        .child(
-            div()
-                .w(width)
-                .max_h(px(760.0))
-                .p_6()
-                .rounded_lg()
-                .bg(theme::surface())
-                .border_1()
-                .border_color(border_color)
-                .flex()
-                .flex_col()
-                .gap_4()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_lg()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(theme::text())
-                                .child(title.to_string()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::muted())
-                                .child(subtitle.to_string()),
-                        ),
-                )
-                .child(body)
-                .child(footer),
-        )
-}
-
-fn iso_report_pills(report: &IsoReport) -> Vec<impl IntoElement> {
-    let mut pills = vec![meta_pill(
-        "iso-kind",
-        SharedString::new_static(if report.is_windows_iso {
-            "Windows ISO"
-        } else if report.is_dd_only {
-            "Raw DD Image"
-        } else {
-            "Bootable ISO"
-        }),
-        if report.is_windows_iso {
-            theme::success()
-        } else {
-            theme::accent()
+fn demo_iso_report(variant: Option<&str>) -> IsoReport {
+    match variant {
+        Some("raw") => IsoReport {
+            path: "/demo/ubuntu-24.04.img".into(),
+            size_bytes: 3_400_000_000,
+            is_isohybrid: false,
+            is_dd_only: true,
+            is_windows_iso: false,
+            has_efi_boot: false,
+            has_bios_boot: false,
+            has_panther_unattend: false,
+            has_wintogo: false,
+            has_persistence: false,
+            uses_casper: false,
+            detected_arch: Architecture::Amd64,
+            volume_label: None,
+            install_image_path: None,
+            install_image_size: None,
+            has_4gb_file: false,
+            largest_file_path: None,
+            largest_file_size: 0,
+            recommended_scheme: PartitionScheme::Mbr,
+            recommended_target: TargetSystem::BiosOrUefiCsm,
+            recommended_fs: FileSystem::Fat32,
+            needs_uefi_ntfs: false,
+            checksums: None,
         },
-    )];
-    let boot = match (report.has_efi_boot, report.has_bios_boot) {
-        (true, true) => "UEFI + BIOS",
-        (true, false) => "UEFI",
-        (false, true) => "BIOS",
-        (false, false) => "Unclassified boot",
-    };
-    pills.push(meta_pill("iso-boot", SharedString::new_static(boot), theme::accent()));
-    pills.push(meta_pill(
-        "iso-arch",
-        SharedString::new_static(report.detected_arch.xml_name()),
-        theme::muted(),
-    ));
-    if report.is_isohybrid {
-        pills.push(meta_pill(
-            "iso-hybrid",
-            SharedString::new_static("ISOHybrid"),
-            theme::accent(),
-        ));
+        Some("iso") | Some("linux") => IsoReport {
+            path: "/demo/ubuntu-24.04.iso".into(),
+            size_bytes: 3_100_000_000,
+            is_isohybrid: true,
+            is_dd_only: false,
+            is_windows_iso: false,
+            has_efi_boot: true,
+            has_bios_boot: true,
+            has_panther_unattend: false,
+            has_wintogo: false,
+            has_persistence: true,
+            uses_casper: true,
+            detected_arch: Architecture::Amd64,
+            volume_label: Some("UBUNTU_24_04".into()),
+            install_image_path: None,
+            install_image_size: None,
+            has_4gb_file: false,
+            largest_file_path: Some("casper/filesystem.squashfs".into()),
+            largest_file_size: 2_800_000_000,
+            recommended_scheme: PartitionScheme::Mbr,
+            recommended_target: TargetSystem::BiosOrUefiCsm,
+            recommended_fs: FileSystem::Fat32,
+            needs_uefi_ntfs: false,
+            checksums: None,
+        },
+        _ => IsoReport {
+            path: "/demo/Win11_24H2.iso".into(),
+            size_bytes: 6_100_000_000,
+            is_isohybrid: true,
+            is_dd_only: false,
+            is_windows_iso: true,
+            has_efi_boot: true,
+            has_bios_boot: true,
+            has_panther_unattend: false,
+            has_wintogo: true,
+            has_persistence: false,
+            uses_casper: false,
+            detected_arch: Architecture::Amd64,
+            volume_label: Some("WIN11_DEMO".into()),
+            install_image_path: Some("sources/install.wim".into()),
+            install_image_size: Some(5_400_000_000),
+            has_4gb_file: true,
+            largest_file_path: Some("sources/install.wim".into()),
+            largest_file_size: 5_400_000_000,
+            recommended_scheme: PartitionScheme::Gpt,
+            recommended_target: TargetSystem::UefiNonCsm,
+            recommended_fs: FileSystem::Ntfs,
+            needs_uefi_ntfs: true,
+            checksums: None,
+        },
     }
-    if report.has_4gb_file {
-        pills.push(meta_pill(
-            "iso-4gb",
-            SharedString::new_static(">4 GiB file"),
-            theme::warning(),
-        ));
-    }
-    pills.push(meta_pill(
-        "iso-size",
-        SharedString::new(format_bytes(report.size_bytes)),
-        theme::muted(),
-    ));
-    pills
 }
 
-fn meta_pill(id: &'static str, label: SharedString, color: Hsla) -> impl IntoElement {
-    div()
-        .id(id)
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .bg(theme::faded(color, 0.12))
-        .text_xs()
-        .text_color(color)
-        .child(label)
-}
-
-fn device_card(
-    device: &BlockDevice,
-    selected: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let protected = device.has_system_mount || device.read_only;
-    let accent = if protected {
-        theme::destructive()
-    } else if selected {
-        theme::accent()
-    } else {
-        theme::border()
-    };
-    let model = format!("{} {}", device.vendor, device.model);
-    let label_note = device
-        .label
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| format!(" • [{s}]"))
-        .unwrap_or_default();
-
-    div()
-        .id(SharedString::new(format!("device-{}", device.path)))
-        .flex()
-        .flex_col()
-        .gap_1()
-        .p_3()
-        .rounded_md()
-        .bg(if selected {
-            theme::faded(theme::accent(), 0.1)
-        } else {
-            theme::surface_secondary()
-        })
-        .border_1()
-        .border_color(accent)
-        .when(!protected, |this| this.cursor_pointer().on_click(on_click))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(if protected {
-                            theme::muted()
-                        } else {
-                            theme::text()
-                        })
-                        .child(device.path.clone()),
-                )
-                .child(
-                    div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(theme::faded(accent, 0.14))
-                        .text_xs()
-                        .text_color(accent)
-                        .child(if protected {
-                            "PROTECTED"
-                        } else if selected {
-                            "SELECTED"
-                        } else {
-                            "READY"
-                        }),
-                ),
-        )
-        .child(
-            div().text_xs().text_color(theme::muted()).child(format!(
-                "{} • {} • {} ({}B sectors){}",
-                if model.trim().is_empty() {
-                    device.name.clone()
-                } else {
-                    model.trim().to_string()
-                },
-                format_bytes(device.size_bytes),
-                device.transport,
-                device.sector_size,
-                label_note,
-            )),
-        )
-}
+// ---------------------------------------------------------------------
+// CLI helpers
+// ---------------------------------------------------------------------
 
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -2617,10 +3045,7 @@ mod tests {
             "/tmp/rufix-cli.12345"
         );
         assert_eq!(
-            resolve_rufix_bin(
-                Some("   "),
-                Some(Path::new("/usr/local/bin/rufix-gui")),
-            ),
+            resolve_rufix_bin(Some("   "), Some(Path::new("/usr/local/bin/rufix-gui"))),
             "/usr/local/bin/rufix"
         );
         assert_eq!(resolve_rufix_bin(None, None), "rufix");

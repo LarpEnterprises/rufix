@@ -265,7 +265,8 @@ impl GuiState {
                     .and_then(|r| r.volume_label.as_ref())
                 {
                     self.config.volume_label = iso_label.clone();
-                } else if let Some(dev_label) = dev.label.as_ref().filter(|s| !s.trim().is_empty()) {
+                } else if let Some(dev_label) = dev.label.as_ref().filter(|s| !s.trim().is_empty())
+                {
                     self.config.volume_label = dev_label.clone();
                 }
             }
@@ -297,7 +298,11 @@ impl GuiState {
         self.config.target_system = report.recommended_target;
         self.config.file_system = report.recommended_fs;
         if !self.config.user_edited_label {
-            if let Some(lbl) = report.volume_label.as_ref().filter(|s| !s.trim().is_empty()) {
+            if let Some(lbl) = report
+                .volume_label
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+            {
                 self.config.volume_label = lbl.clone();
             } else {
                 self.config.volume_label = "RUFIX_WIN".to_string();
@@ -369,7 +374,9 @@ impl GuiState {
 
     pub fn adjust_persistence_mb(&mut self, delta: i64) {
         let cur = self.config.image_option.persistence_mb() as i64;
-        let max_mb = (self.disk_size() / (1024 * 1024)).saturating_sub(256).max(0) as i64;
+        let max_mb = (self.disk_size() / (1024 * 1024))
+            .saturating_sub(256)
+            .max(0) as i64;
         let next = (cur + delta).clamp(0, max_mb) as u64;
         self.config.image_option = ImageOption::Persistence { size_mb: next };
         self.reconcile();
@@ -585,8 +592,8 @@ impl GuiState {
 
     pub fn set_force_s_mode(&mut self, enabled: bool) {
         if enabled && !self.config.advanced_drive.expert_mode {
-            self.status_message = "Enable Expert mode under Advanced drive properties for S-Mode."
-                .to_string();
+            self.status_message =
+                "Enable Expert mode under Advanced drive properties for S-Mode.".to_string();
             return;
         }
         self.config.wue.force_s_mode = enabled;
@@ -910,7 +917,10 @@ impl GuiState {
             BootSelection::NonBootable | BootSelection::UefiNtfs => {
                 args.push("format".into());
                 args.extend(["--device".into(), dev.path.clone()]);
-                args.extend(["--scheme".into(), cli_scheme(self.config.partition_scheme).into()]);
+                args.extend([
+                    "--scheme".into(),
+                    cli_scheme(self.config.partition_scheme).into(),
+                ]);
                 args.extend(["--fs".into(), cli_fs(self.config.file_system).into()]);
                 args.extend([
                     "--label".into(),
@@ -933,8 +943,14 @@ impl GuiState {
                 args.extend(["--iso".into(), iso.display().to_string()]);
                 args.extend(["--device".into(), dev.path.clone()]);
                 args.extend(["--boot".into(), cli_boot(self.config.boot_selection).into()]);
-                args.extend(["--scheme".into(), cli_scheme(self.config.partition_scheme).into()]);
-                args.extend(["--target".into(), cli_target(self.config.target_system).into()]);
+                args.extend([
+                    "--scheme".into(),
+                    cli_scheme(self.config.partition_scheme).into(),
+                ]);
+                args.extend([
+                    "--target".into(),
+                    cli_target(self.config.target_system).into(),
+                ]);
                 args.extend(["--fs".into(), cli_fs(self.config.file_system).into()]);
                 if let Some(cs) = cli_cluster(self.config.cluster_size) {
                     args.extend(["--cluster-size".into(), cs]);
@@ -955,7 +971,10 @@ impl GuiState {
                         args.extend(["--persistence-mb".into(), size_mb.to_string()]);
                     }
                 }
-                args.extend(["--write-mode".into(), cli_write_mode(self.config.write_mode).into()]);
+                args.extend([
+                    "--write-mode".into(),
+                    cli_write_mode(self.config.write_mode).into(),
+                ]);
                 if let Some(img) = &self.config.uefi_ntfs_img {
                     args.extend(["--uefi-ntfs-img".into(), img.display().to_string()]);
                 }
@@ -1082,7 +1101,10 @@ fn append_format_args(cfg: &RufusJobConfig, args: &mut Vec<String>) {
     let f = &cfg.advanced_format;
     if f.check_bad_blocks {
         args.push("--check-bad-blocks".into());
-        args.extend(["--bad-blocks-passes".into(), cli_passes(f.bad_blocks_passes).into()]);
+        args.extend([
+            "--bad-blocks-passes".into(),
+            cli_passes(f.bad_blocks_passes).into(),
+        ]);
     }
     if !f.quick_format {
         args.push("--no-quick-format".into());
@@ -1109,13 +1131,28 @@ fn append_wue_args(cfg: &RufusJobConfig, args: &mut Vec<String>) {
     if w.duplicate_regional_options {
         args.push("--duplicate-regional-options".into());
     }
-    if let Some(tz) = w.timezone_override.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(tz) = w
+        .timezone_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         args.extend(["--timezone".into(), tz.to_string()]);
     }
-    if let Some(loc) = w.locale_override.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(loc) = w
+        .locale_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         args.extend(["--locale".into(), loc.to_string()]);
     }
-    if let Some(kbd) = w.keyboard_override.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(kbd) = w
+        .keyboard_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         args.extend(["--keyboard".into(), kbd.to_string()]);
     }
     if w.disable_data_collection {
@@ -1183,10 +1220,18 @@ mod tests {
             detected_arch: Architecture::Amd64,
             volume_label: Some("CCCOMA_X64FRE_EN-US_DV9".into()),
             install_image_path: Some("sources/install.wim".into()),
-            install_image_size: Some(if has_4gb_file { 4_700_000_000 } else { 3_500_000_000 }),
+            install_image_size: Some(if has_4gb_file {
+                4_700_000_000
+            } else {
+                3_500_000_000
+            }),
             has_4gb_file,
             largest_file_path: Some("sources/install.wim".into()),
-            largest_file_size: if has_4gb_file { 4_700_000_000 } else { 3_500_000_000 },
+            largest_file_size: if has_4gb_file {
+                4_700_000_000
+            } else {
+                3_500_000_000
+            },
             recommended_scheme: PartitionScheme::Gpt,
             recommended_target: TargetSystem::UefiNonCsm,
             recommended_fs: if has_4gb_file {
@@ -1203,7 +1248,9 @@ mod tests {
     fn no_wue_options_active_by_default() {
         let state = GuiState::new();
         assert_eq!(state.wue_active_count(), 0);
-        assert!(state.preview_unattend_xml().contains("No Windows User Experience"));
+        assert!(state
+            .preview_unattend_xml()
+            .contains("No Windows User Experience"));
     }
 
     #[test]
