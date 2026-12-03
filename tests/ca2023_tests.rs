@@ -328,6 +328,29 @@ fn ntfs_plan_notes_the_ca_2011_uefi_ntfs_loader() {
     assert_eq!(steps.len(), 2, "{steps:?}");
     assert!(steps[1].1.contains("CA 2011") && steps[1].1.contains("v2.8"), "{steps:?}");
     assert!(ca_steps(&opts(FileSystem::Ntfs, false), Some(&r)).is_empty());
+    // NTFS without a UEFI:NTFS partition involves no bundled loader.
+    let mut plain = opts(FileSystem::Ntfs, true);
+    plain.use_uefi_ntfs = false;
+    assert_eq!(ca_steps(&plain, Some(&r)).len(), 1);
+    // exFAT's driver is unsigned: Secure Boot has to be off.
+    let mut exfat = opts(FileSystem::Exfat, true);
+    exfat.use_uefi_ntfs = true;
+    let steps = ca_steps(&exfat, Some(&r));
+    assert!(steps[1].1.contains("Secure Boot off"), "{steps:?}");
+}
+
+#[test]
+fn real_write_without_root_asks_for_root_not_a_mount_error() {
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        eprintln!("skipping: running as root");
+        return;
+    }
+    let r = windows_report("efi/boot/bootx64.efi");
+    let mut o = opts(FileSystem::Fat32, true);
+    o.dry_run = false;
+    let err = format!("{:#}", execute_write(&o, Some(&r)).unwrap_err());
+    assert!(err.contains("root privileges"), "{err}");
 }
 
 #[test]

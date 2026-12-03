@@ -105,16 +105,22 @@ pub fn plan_steps(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> Vec<Wr
             ),
         },
     }];
-    if opts.use_uefi_ntfs || opts.filesystem == FileSystem::Ntfs {
-        steps.push(WriteStep {
-            title: "Note: UEFI:NTFS is CA 2011 signed".into(),
-            detail: format!(
+    if opts.use_uefi_ntfs {
+        let detail = if opts.filesystem == FileSystem::Exfat {
+            format!(
+                "The bundled UEFI:NTFS {} loader is Microsoft UEFI CA 2011 signed and its exFAT driver is \
+                 not signed at all, so this drive needs Secure Boot off. Choose FAT32 for a CA 2023-only boot chain",
+                crate::uefi_ntfs::LOADER_VERSION
+            )
+        } else {
+            format!(
                 "The bundled UEFI:NTFS {} loader and NTFS driver are Microsoft UEFI CA 2011 signed and \
                  chain-load the CA 2023 boot manager, so with Secure Boot on the PC must trust both CAs. \
                  Choose FAT32 for a CA 2023-only boot chain",
                 crate::uefi_ntfs::LOADER_VERSION
-            ),
-        });
+            )
+        };
+        steps.push(WriteStep { title: "Note: UEFI:NTFS is CA 2011 signed".into(), detail });
     }
     steps
 }

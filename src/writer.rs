@@ -1367,6 +1367,9 @@ pub fn execute_write_with_progress(
         crate::ca2023::check_cheap(opts, iso_report)?;
         None
     } else {
+        if !opts.dry_run && crate::ca2023::requested(opts) {
+            ensure_root()?;
+        }
         crate::ca2023::preflight(opts, iso_report)?
     };
 
