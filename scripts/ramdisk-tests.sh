@@ -26,4 +26,4 @@ if [[ -z ${bin} || ! -x ${bin} ]]; then
     exit 1
 fi
 
-exec sudo --preserve-env=RUFIX_RAMDISK_DIR "$bin" --ignored --test-threads=1 --nocapture "$@"
+exec sudo --preserve-env=RUFIX_RAMDISK_DIR,RUFIX_TEST_ISO "$bin" --ignored --test-threads=1 --nocapture "$@"

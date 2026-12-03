@@ -410,3 +410,92 @@ fn ramdisk_fat32_write_refuses_unsplittable_file_before_touching_disk() {
         .unwrap();
     assert!(readback == marker, "the disk was modified before the write was refused");
 }
+
+/// Opt-in: write a real Windows ISO (`RUFIX_TEST_ISO=/path/Win.iso`) whose
+/// install.wim exceeds 4 GiB to a FAT32 RAM disk, then check every file and
+/// the split WIM. Needs roughly the ISO's size in free RAM.
+#[test]
+#[ignore]
+fn ramdisk_real_windows_iso_fat32_split() {
+    require_root!();
+    let Some(iso) = std::env::var_os("RUFIX_TEST_ISO").map(PathBuf::from) else {
+        eprintln!("skipping: set RUFIX_TEST_ISO=/path/to/Windows.iso to run it");
+        return;
+    };
+    let started = std::time::Instant::now();
+    let report = inspect_iso(&iso, false).expect("inspect_iso failed");
+    if !report.fat32_needs_wim_split() {
+        eprintln!(
+            "skipping: {} has no splittable >4 GiB install.wim (largest: {:?})",
+            iso.display(),
+            report.largest_file_path
+        );
+        return;
+    }
+    let install_rel = report.install_image_path.clone().unwrap();
+
+    let iso_size = std::fs::metadata(&iso).unwrap().len();
+    let disk = RamDisk::new((iso_size / GIB + 2) * GIB);
+    let work = RamDir::new();
+    execute_write(&write_opts(&iso, disk.device(), FileSystem::Fat32), Some(&report))
+        .unwrap_or_else(|e| panic!("write failed: {e:#}"));
+    eprintln!("write finished in {:.1?}", started.elapsed());
+    assert_no_leftover_image_mounts();
+
+    let part = disk.part(1);
+    check_fs(&part, FileSystem::Fat32);
+    let usb = Mounted::new(&part, FileSystem::Fat32, &work.path);
+
+    // Every file except the install image is present with the right size.
+    let listing = run("7z", &["l", "-slt", iso.to_str().unwrap()]);
+    let mut checked = 0usize;
+    for entry in rufix::iso::parse_7z_slt(&listing) {
+        if entry.path.eq_ignore_ascii_case(&install_rel) {
+            continue;
+        }
+        let on_usb = usb.path.join(&entry.path);
+        let meta = std::fs::metadata(&on_usb)
+            .unwrap_or_else(|e| panic!("{} missing on USB: {e}", entry.path));
+        if meta.is_dir() {
+            continue;
+        }
+        assert_eq!(meta.len(), entry.size, "size mismatch for {}", entry.path);
+        checked += 1;
+    }
+    eprintln!("{checked} files match the ISO listing");
+
+    // The install image became >= 2 FAT32-sized .swm parts that verify.
+    let sources = usb.path.join(
+        Path::new(&install_rel).parent().unwrap_or(Path::new("")),
+    );
+    assert!(!usb.path.join(&install_rel).exists(), "install.wim was copied, not split");
+    let mut parts: Vec<(String, u64)> = std::fs::read_dir(&sources)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            n.starts_with("install") && n.ends_with(".swm")
+        })
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().unwrap().len()))
+        .collect();
+    parts.sort();
+    eprintln!("split parts: {parts:?}");
+    assert!(parts.len() >= 2, "expected at least 2 .swm parts, got {parts:?}");
+    assert!(parts.iter().all(|(_, len)| *len <= rufix::options::FAT32_MAX_FILE_SIZE));
+    let total: u64 = parts.iter().map(|(_, len)| len).sum();
+    assert!(
+        total + 64 * MIB >= report.install_image_size.unwrap(),
+        "split parts total {total} bytes, far below the original {:?}",
+        report.install_image_size
+    );
+
+    run(
+        "wimlib-imagex",
+        &[
+            "verify",
+            sources.join("install.swm").to_str().unwrap(),
+            &format!("--ref={}/install*.swm", sources.display()),
+        ],
+    );
+    eprintln!("verified in {:.1?} total", started.elapsed());
+}

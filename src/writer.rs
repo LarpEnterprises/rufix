@@ -567,7 +567,10 @@ pub fn build_write_plan(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> 
     if opts.advanced_format.create_extended_label_and_icon {
         steps.push(WriteStep {
             title: "Write extended label".into(),
-            detail: format!("autorun.inf with label={}", opts.label),
+            detail: format!(
+                "autorun.inf with label={} (kept as-is if the image already has one)",
+                opts.label
+            ),
         });
     }
     if let Some(drivers) = &opts.drivers_dir {
@@ -983,12 +986,22 @@ fn mount_partition(part_path: &str, mount_dir: &Path, fs: FileSystem) -> Result<
     }
 }
 
-fn write_autorun(mount_dir: &Path, raw_label: &str, _fs: FileSystem) -> Result<()> {
+/// Write the extended-label `autorun.inf`, unless the image already brought
+/// one (Windows media ship their own, pointing at setup.exe): like Rufus, an
+/// existing file is kept. Returns whether a file was written.
+fn write_autorun(mount_dir: &Path, raw_label: &str, _fs: FileSystem) -> Result<bool> {
+    let existing = std::fs::read_dir(mount_dir)
+        .with_context(|| format!("failed to read {}", mount_dir.display()))?
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case("autorun.inf"));
+    if existing {
+        return Ok(false);
+    }
     let path = mount_dir.join("autorun.inf");
     let content = format!("[autorun]\r\nlabel={raw_label}\r\n");
     std::fs::write(&path, content)
         .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(())
+    Ok(true)
 }
 
 fn write_unattend(mount_dir: &Path, wue: &WindowsUserExperience, arch: Architecture) -> Result<()> {
@@ -1128,7 +1141,7 @@ pub fn format_drive_only_with_progress(
     if opts.advanced_format.create_extended_label_and_icon {
         progress(WriteProgress::Phase("Writing extended volume label".into()));
         mount_with_cleanup(&target, opts.filesystem, |dir| {
-            write_autorun(dir, &opts.label, opts.filesystem)
+            write_autorun(dir, &opts.label, opts.filesystem).map(|_| ())
         })?;
     }
     if opts.use_uefi_ntfs && opts.scheme != PartitionScheme::SuperFloppyDisk {
@@ -1597,6 +1610,25 @@ fn run_checked(program: &str, args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autorun_keeps_an_existing_file_from_the_image() {
+        let dir = std::env::temp_dir().join(format!("rufix-autorun-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(write_autorun(&dir, "MY USB", FileSystem::Fat32).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("autorun.inf")).unwrap(),
+            "[autorun]\r\nlabel=MY USB\r\n"
+        );
+
+        std::fs::remove_file(dir.join("autorun.inf")).unwrap();
+        let shipped = "[AutoRun.Amd64]\r\nopen=setup.exe\r\nicon=setup.exe,0\r\n";
+        std::fs::write(dir.join("AUTORUN.INF"), shipped).unwrap();
+        assert!(!write_autorun(&dir, "MY USB", FileSystem::Fat32).unwrap());
+        assert_eq!(std::fs::read_to_string(dir.join("AUTORUN.INF")).unwrap(), shipped);
+        assert!(!dir.join("autorun.inf").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn partition_naming_handles_sdx_and_nvme() {
