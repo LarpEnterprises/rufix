@@ -10,9 +10,11 @@ Rufix follows **Semantic Versioning 2.0.0** (`MAJOR.MINOR.PATCH[-PRERELEASE]`):
 
 | Channel / Branch | Version Format | Example | When Used |
 |---|---|---|---|
-| Active development (`main`) | `0.MINOR.PATCH-dev.N` | `0.1.0-dev.1` | Ongoing prototype and feature work on `main` |
-| Release candidate (`main`) | `0.MINOR.PATCH-rc.N` | `0.2.0-rc.1` | Stabilization on `main` before tagging a milestone |
-| Milestone / Stable release (`main` + tag `vX.Y.Z`) | `MAJOR.MINOR.PATCH` | `0.2.0`, `1.0.0` | Tagged releases built & published via GitHub Actions |
+| In progress (`wip/…` branch + PR) | inherits from `main` | – | Work that isn't merged yet |
+| Working, unreleased (`main`) | `0.MINOR.PATCH-dev.N` | `0.2.0-dev.1` | Merged, working code that hasn't been released yet |
+| Release (`main` + tag `vX.Y.Z`) | `MAJOR.MINOR.PATCH` | `0.2.0`, `1.0.0` | Fully working; built & published to GitHub Releases by GitHub Actions |
+
+Only releases are tagged. `-dev.N` versions are never tagged.
 
 ### Single Source of Truth
 
@@ -33,7 +35,7 @@ Rufix follows **Semantic Versioning 2.0.0** (`MAJOR.MINOR.PATCH[-PRERELEASE]`):
 1. Increment `-dev.N` (e.g. `0.1.0-dev.1` → `0.1.0-dev.2`) when landing notable increments on `main` before a milestone release.
 2. Bump `MINOR` (`0.1.x` → `0.2.0-dev.1`) when starting the next roadmap milestone.
 3. Bump `PATCH` (`0.2.0` → `0.2.1`) for bug fixes after a tagged release.
-4. Strip `-dev.N` / `-rc.N` in `[workspace.package].version` on `main`, and push an annotated tag `vX.Y.Z` to trigger the GitHub Release AppImage artifact upload.
+4. To release, strip `-dev.N` from `[workspace.package].version` on `main` (e.g. `0.2.0-dev.3` → `0.2.0`), then push an annotated tag `vX.Y.Z` to trigger the GitHub Release AppImage artifact upload.
 
 ### Conventional Commits
 
