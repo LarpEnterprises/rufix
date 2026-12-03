@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 static MOUNT_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-use crate::devices::{refuse_system_device, BlockDevice};
+use crate::devices::{format_bytes, refuse_system_device, BlockDevice};
 use crate::iso::IsoReport;
 use crate::options::{
     AdvancedDriveProperties, AdvancedFormatOptions, Architecture, BootSelection, ClusterSize,
@@ -28,6 +28,61 @@ const PART_ALIGN_SECTORS: u64 = 2048; // 1 MiB
 const UEFI_NTFS_SECTORS: u64 = 2048; // 1 MiB
 const GPT_BACKUP_SECTORS: u64 = 64;
 const COPY_CHUNK: usize = 4 * 1024 * 1024;
+
+/// Live progress reported while a write or format job is running.
+///
+/// Callers can render this however they like (the terminal wizard draws a
+/// progress bar, while the GUI / plain CLI can ignore it).
+#[derive(Debug, Clone)]
+pub enum WriteProgress {
+    /// A named phase (partition table, extraction, sync, ...) has started.
+    Phase(String),
+    /// Completion of the current phase: `fraction` is clamped to `0.0..=1.0`
+    /// and `detail` is a human-readable counter such as `1.2 GiB / 4.0 GiB`.
+    Progress { fraction: f64, detail: String },
+}
+
+/// Callback used by the `*_with_progress` variants.
+pub type ProgressCallback<'a> = &'a mut dyn FnMut(WriteProgress);
+
+fn report_fraction(progress: ProgressCallback<'_>, done: u64, total: u64) {
+    let fraction = if total == 0 {
+        0.0
+    } else {
+        (done as f64 / total as f64).clamp(0.0, 1.0)
+    };
+    let detail = if total > 0 {
+        format!("{} / {}", format_bytes(done), format_bytes(total))
+    } else {
+        format_bytes(done)
+    };
+    progress(WriteProgress::Progress { fraction, detail });
+}
+
+/// Return the last `NN%` value in a raw chunk of tool output.
+///
+/// `7z -bsp1` uses carriage returns / backspaces while overwriting its
+/// progress line, so scanning the bytes directly is more reliable than
+/// splitting lines.
+pub fn last_percent(bytes: &[u8]) -> Option<u8> {
+    let mut found = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let mut value: u32 = 0;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                value = value.saturating_mul(10).saturating_add((bytes[i] - b'0') as u32);
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'%' && value <= 100 {
+                found = Some(value as u8);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
 
 /// Locate an external utility even when `/sbin` is absent from `$PATH`.
 pub fn find_binary(name: &str) -> PathBuf {
@@ -953,6 +1008,14 @@ fn format_target(
 /// Format a drive without writing an ISO. Refuses system disks; `--dry-run` is
 /// non-destructive.
 pub fn format_drive_only(opts: &FormatOnlyOptions) -> Result<()> {
+    format_drive_only_with_progress(opts, &mut |_| {})
+}
+
+/// Progress-reporting variant of [`format_drive_only`].
+pub fn format_drive_only_with_progress(
+    opts: &FormatOnlyOptions,
+    progress: ProgressCallback<'_>,
+) -> Result<()> {
     if opts.device.has_system_mount {
         anyhow::bail!(
             "REFUSED: {} contains a mounted system filesystem (/, /boot, /home, etc.)",
@@ -971,9 +1034,13 @@ pub fn format_drive_only(opts: &FormatOnlyOptions) -> Result<()> {
     }
 
     ensure_root()?;
+    if !mounted_devices(&opts.device).is_empty() {
+        progress(WriteProgress::Phase("Unmounting existing partitions".into()));
+    }
     unmount_child_partitions(&opts.device)?;
 
     if opts.advanced_format.check_bad_blocks {
+        progress(WriteProgress::Phase("Checking device for bad blocks".into()));
         let report = crate::badblocks::run_bad_blocks_check(
             &opts.device.path,
             opts.device.size_bytes,
@@ -992,10 +1059,13 @@ pub fn format_drive_only(opts: &FormatOnlyOptions) -> Result<()> {
     }
 
     let target = if opts.scheme == PartitionScheme::SuperFloppyDisk {
+        progress(WriteProgress::Phase("Formatting super floppy".into()));
         opts.device.path.clone()
     } else {
+        progress(WriteProgress::Phase("Clearing partition table".into()));
         wipefs(&opts.device.path);
         clear_mbr_and_gpt(&opts.device.path, opts.device.size_bytes)?;
+        progress(WriteProgress::Phase("Creating partition table".into()));
         partition_disk(
             &opts.device.path,
             opts.device.size_bytes,
@@ -1009,6 +1079,11 @@ pub fn format_drive_only(opts: &FormatOnlyOptions) -> Result<()> {
         part1
     };
 
+    progress(WriteProgress::Phase(format!(
+        "Formatting {} as {}",
+        target,
+        opts.filesystem.display_name(opts.device.size_bytes)
+    )));
     format_target(
         &target,
         &opts.advanced_format,
@@ -1019,6 +1094,7 @@ pub fn format_drive_only(opts: &FormatOnlyOptions) -> Result<()> {
     )?;
 
     if opts.advanced_format.create_extended_label_and_icon {
+        progress(WriteProgress::Phase("Writing extended volume label".into()));
         mount_with_cleanup(&target, opts.filesystem, |dir| {
             write_autorun(dir, &opts.label, opts.filesystem)
         })?;
@@ -1027,10 +1103,12 @@ pub fn format_drive_only(opts: &FormatOnlyOptions) -> Result<()> {
         let uefi_img = opts.uefi_ntfs_img.as_ref().context(
             "UEFI:NTFS partition enabled, but no --uefi-ntfs-img path was supplied",
         )?;
+        progress(WriteProgress::Phase("Writing UEFI:NTFS boot partition".into()));
         let part2 = partition_path(&opts.device.path, 2);
         wait_for_partition_node(&part2, Duration::from_secs(10))?;
-        write_dd_image(uefi_img, &part2)?;
+        write_dd_image_with_progress(uefi_img, &part2, progress)?;
     }
+    progress(WriteProgress::Phase("Syncing caches".into()));
     run_checked("sync", &[])?;
     Ok(())
 }
@@ -1038,6 +1116,15 @@ pub fn format_drive_only(opts: &FormatOnlyOptions) -> Result<()> {
 /// Execute the write plan on Linux. Refuses system disks and requires root
 /// unless `--dry-run`.
 pub fn execute_write(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> Result<()> {
+    execute_write_with_progress(opts, iso_report, &mut |_| {})
+}
+
+/// Progress-reporting variant of [`execute_write`].
+pub fn execute_write_with_progress(
+    opts: &WriteOptions,
+    iso_report: Option<&IsoReport>,
+    progress: ProgressCallback<'_>,
+) -> Result<()> {
     if opts.device.has_system_mount {
         anyhow::bail!(
             "REFUSED: {} contains a mounted system filesystem (/, /boot, /home, etc.)",
@@ -1056,13 +1143,18 @@ pub fn execute_write(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> Res
     }
 
     ensure_root()?;
+    if !mounted_devices(&opts.device).is_empty() {
+        progress(WriteProgress::Phase("Unmounting existing partitions".into()));
+    }
     unmount_child_partitions(&opts.device)?;
 
     if opts.is_dd() {
-        return write_dd_image(&opts.iso_path, &opts.device.path);
+        progress(WriteProgress::Phase("Writing raw image (DD mode)".into()));
+        return write_dd_image_with_progress(&opts.iso_path, &opts.device.path, progress);
     }
 
     if opts.advanced_format.check_bad_blocks {
+        progress(WriteProgress::Phase("Checking device for bad blocks".into()));
         let report = crate::badblocks::run_bad_blocks_check(
             &opts.device.path,
             opts.device.size_bytes,
@@ -1081,10 +1173,13 @@ pub fn execute_write(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> Res
     }
 
     let target = if opts.scheme == PartitionScheme::SuperFloppyDisk {
+        progress(WriteProgress::Phase("Formatting super floppy".into()));
         opts.device.path.clone()
     } else {
+        progress(WriteProgress::Phase("Clearing partition table".into()));
         wipefs(&opts.device.path);
         clear_mbr_and_gpt(&opts.device.path, opts.device.size_bytes)?;
+        progress(WriteProgress::Phase("Creating partition table".into()));
         partition_disk(
             &opts.device.path,
             opts.device.size_bytes,
@@ -1098,6 +1193,11 @@ pub fn execute_write(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> Res
         part1
     };
 
+    progress(WriteProgress::Phase(format!(
+        "Formatting {} as {}",
+        target,
+        opts.filesystem.display_name(opts.device.size_bytes)
+    )));
     format_target(
         &target,
         &opts.advanced_format,
@@ -1111,9 +1211,10 @@ pub fn execute_write(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> Res
         let uefi_img = opts.uefi_ntfs_img.as_ref().context(
             "UEFI:NTFS partition enabled, but no --uefi-ntfs-img path was supplied",
         )?;
+        progress(WriteProgress::Phase("Writing UEFI:NTFS boot partition".into()));
         let part2 = partition_path(&opts.device.path, 2);
         wait_for_partition_node(&part2, Duration::from_secs(10))?;
-        write_dd_image(uefi_img, &part2)?;
+        write_dd_image_with_progress(uefi_img, &part2, progress)?;
     }
 
     if opts.persistence_mb() > 0 && opts.scheme != PartitionScheme::SuperFloppyDisk {
@@ -1122,6 +1223,7 @@ pub fn execute_write(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> Res
             persistence_part_number(opts.use_uefi_ntfs),
         );
         wait_for_partition_node(&part, Duration::from_secs(10))?;
+        progress(WriteProgress::Phase("Creating persistence partition".into()));
         let label = persistence_label(iso_report);
         run_checked("mkfs.ext4", &["-F", "-L", label, &part])?;
         if label == "persistence" {
@@ -1133,22 +1235,22 @@ pub fn execute_write(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> Res
         }
     }
 
+    progress(WriteProgress::Phase("Extracting image contents".into()));
     mount_with_cleanup(&target, opts.filesystem, |mount_dir| {
-        let out_arg = format!("-o{}", mount_dir.display());
-        run_checked(
-            "7z",
-            &["x", "-y", &out_arg, &opts.iso_path.to_string_lossy()],
-        )?;
+        extract_iso_with_progress(&opts.iso_path, mount_dir, progress)?;
         if let Some(wue) = &opts.wue {
+            progress(WriteProgress::Phase("Writing unattended answer file".into()));
             let arch = iso_report
                 .map(|r| r.detected_arch)
                 .unwrap_or(Architecture::Amd64);
             write_unattend(mount_dir, wue, arch)?;
         }
         if opts.advanced_format.create_extended_label_and_icon {
+            progress(WriteProgress::Phase("Writing extended volume label".into()));
             write_autorun(mount_dir, &opts.label, opts.filesystem)?;
         }
         if let Some(drivers_src) = &opts.drivers_dir {
+            progress(WriteProgress::Phase("Copying extra Windows drivers".into()));
             let dst = mount_dir.join("$WinPEDriver$");
             std::fs::create_dir_all(&dst)?;
             run_checked(
@@ -1160,8 +1262,10 @@ pub fn execute_write(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> Res
                 ],
             )?;
         }
+        progress(WriteProgress::Phase("Syncing caches".into()));
         run_checked("sync", &[])
-    })
+    })?;
+    Ok(())
 }
 
 /// Fill `buf` up to `buf.len()` bytes before returning (fewer only at EOF),
@@ -1180,6 +1284,16 @@ fn read_full_chunk(reader: &mut File, buf: &mut [u8]) -> Result<usize> {
 
 /// Stream an image to a raw device or partition in 4 MiB aligned blocks with fsync.
 pub fn write_dd_image(src: &Path, dst_device: &str) -> Result<()> {
+    write_dd_image_with_progress(src, dst_device, &mut |_| {})
+}
+
+/// Progress-reporting variant of [`write_dd_image`].
+pub fn write_dd_image_with_progress(
+    src: &Path,
+    dst_device: &str,
+    progress: ProgressCallback<'_>,
+) -> Result<()> {
+    let total = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
     let mut input =
         File::open(src).with_context(|| format!("failed to open image {}", src.display()))?;
     let mut output = OpenOptions::new()
@@ -1187,14 +1301,90 @@ pub fn write_dd_image(src: &Path, dst_device: &str) -> Result<()> {
         .open(dst_device)
         .with_context(|| format!("failed to open device {} for writing", dst_device))?;
     let mut buf = vec![0u8; COPY_CHUNK];
+    let mut written = 0u64;
     loop {
         let n = read_full_chunk(&mut input, &mut buf)?;
         if n == 0 {
             break;
         }
         output.write_all(&buf[..n])?;
+        written += n as u64;
+        report_fraction(progress, written, total);
     }
     output.sync_all()?;
+    report_fraction(progress, total.max(written), total.max(written));
+    Ok(())
+}
+
+/// Extract an ISO/image into `mount_dir` with `7z -bsp1`, forwarding the
+/// percentage it prints as progress events.
+fn extract_iso_with_progress(
+    iso: &Path,
+    mount_dir: &Path,
+    progress: ProgressCallback<'_>,
+) -> Result<()> {
+    let mut child = Command::new(find_binary("7z"))
+        .arg("x")
+        .arg("-y")
+        .arg("-bsp1")
+        .arg(format!("-o{}", mount_dir.display()))
+        .arg(iso)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to execute `7z` to extract {}", iso.display()))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("`7z` produced no stdout handle")?;
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        })
+    });
+
+    let mut carry: Vec<u8> = Vec::new();
+    let mut last_reported: Option<u8> = None;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = stdout.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        let mut window = carry.clone();
+        window.extend_from_slice(&chunk[..n]);
+        if let Some(percent) = last_percent(&window) {
+            if last_reported != Some(percent) {
+                last_reported = Some(percent);
+                progress(WriteProgress::Progress {
+                    fraction: percent as f64 / 100.0,
+                    detail: format!("{percent}%"),
+                });
+            }
+        }
+        let keep = window.len().saturating_sub(16);
+        carry = window[keep..].to_vec();
+    }
+
+    let status = child.wait().context("failed to wait for `7z`")?;
+    let stderr_text = stderr_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        anyhow::bail!(
+            "`7z` failed to extract {}: {}",
+            iso.display(),
+            stderr_text.trim()
+        );
+    }
+    progress(WriteProgress::Progress {
+        fraction: 1.0,
+        detail: "100%".to_string(),
+    });
     Ok(())
 }
 
@@ -1320,5 +1510,41 @@ mod tests {
             "ABC"
         );
         assert_eq!(sanitize_volume_label("", FileSystem::Ntfs), "RUFIX");
+    }
+
+    #[test]
+    fn last_percent_reads_carriage_return_progress() {
+        assert_eq!(last_percent(b"  0% 1 - a.iso"), Some(0));
+        assert_eq!(last_percent(b" 42%\r 43%\r"), Some(43));
+        assert_eq!(last_percent(b"100%"), Some(100));
+        assert_eq!(last_percent(b"no progress here"), None);
+        assert_eq!(last_percent(b"150%"), None);
+    }
+
+    #[test]
+    fn dd_write_reports_monotonic_progress_and_copies_bytes() {
+        let dir = std::env::temp_dir().join(format!("rufix-dd-progress-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("in.bin");
+        let dst = dir.join("out.bin");
+        let data: Vec<u8> = (0..(5 * 1024 * 1024 + 123))
+            .map(|index| (index % 251) as u8)
+            .collect();
+        std::fs::write(&src, &data).unwrap();
+        File::create(&dst).unwrap();
+
+        let mut fractions = Vec::new();
+        write_dd_image_with_progress(&src, dst.to_str().unwrap(), &mut |event| {
+            if let WriteProgress::Progress { fraction, .. } = event {
+                fractions.push(fraction);
+            }
+        })
+        .unwrap();
+
+        assert!(!fractions.is_empty());
+        assert!(fractions.windows(2).all(|window| window[0] <= window[1]));
+        assert_eq!(fractions.last().copied(), Some(1.0));
+        assert_eq!(std::fs::read(&dst).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
