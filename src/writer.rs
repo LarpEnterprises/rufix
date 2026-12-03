@@ -94,8 +94,16 @@ pub fn last_percent(bytes: &[u8]) -> Option<u8> {
 
 /// Tools the AppImage ships next to the `rufix` binary. A copy beside the
 /// running executable wins over `$PATH`: under `pkexec` the AppImage stages
-/// `rufix` and these tools together in one private directory.
-const BUNDLED_TOOLS: &[&str] = &["ms-sys"];
+/// `rufix` and these tools together in one private `usr/bin`, with their data
+/// files in the matching `usr/share/rufix` (see [`bundled_data_dir`]).
+const BUNDLED_TOOLS: &[&str] = &["ms-sys", "syslinux", "grub-install"];
+
+/// `<prefix>/share/rufix/<name>` for the running executable at
+/// `<prefix>/bin/`: where the AppImage keeps bundled tools' data files.
+pub fn bundled_data_dir(name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.parent()?.join("share/rufix").join(name))
+}
 
 /// The bundled copy of `name` beside `exe`, if `name` is a bundled tool and
 /// the copy is there.
@@ -564,6 +572,12 @@ pub fn build_write_plan(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> 
             extract_note
         ),
     });
+    if let Some((from, to)) = iso_label_rewrite(opts, iso_report) {
+        steps.push(WriteStep {
+            title: "Match boot menus to the drive label".into(),
+            detail: format!("Change label references (CDLABEL=, archisolabel=, search --label) from '{from}' to '{to}'"),
+        });
+    }
     if let Some(rel) = split_src {
         steps.push(WriteStep {
             title: "Split install.wim for FAT32".into(),
@@ -1220,6 +1234,46 @@ pub fn format_drive_only_with_progress(
 }
 
 /// What BIOS boot code this write gets (see [`crate::bios_boot`]).
+/// For an ISO-mode write of a Linux ISO whose label the drive can't carry
+/// as-is (FAT holds 11 upper-case characters), the (ISO label, drive label)
+/// pair whose references the boot menus need changed.
+pub fn iso_label_rewrite(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> Option<(String, String)> {
+    let r = iso_report.filter(|r| !r.is_dd_only && !r.is_windows_iso)?;
+    if opts.is_dd() {
+        return None;
+    }
+    let iso_label = r.volume_label.clone()?;
+    let stick = sanitize_volume_label(&opts.label, opts.filesystem);
+    (iso_label != stick).then_some((iso_label, stick))
+}
+
+/// Decide, before the disk is touched, which Linux BIOS loader to install.
+/// `Ok(None)` with a reason means the drive will boot on UEFI only.
+fn resolve_linux_loader(
+    plan: BiosBootPlan,
+    iso: &Path,
+) -> Result<(Option<crate::linux_boot::LinuxLoader>, Option<String>)> {
+    let BiosBootPlan::Linux { required } = plan else { return Ok((None, None)) };
+    let loader = match crate::linux_boot::detect_loader_in_iso(iso)? {
+        Some(l) => l,
+        None if required => anyhow::bail!(
+            "found no ISOLINUX or GRUB BIOS boot loader in {}, so it can't be made to boot on BIOS. \
+             Choose \"UEFI (non CSM)\" as the target system, or write in DD mode.",
+            iso.display()
+        ),
+        None => return Ok((None, Some("the ISO has no ISOLINUX or GRUB BIOS loader".into()))),
+    };
+    match crate::linux_boot::missing_for(&loader) {
+        None => Ok((Some(loader), None)),
+        Some(missing) if required => anyhow::bail!(
+            "this ISO boots on BIOS with {}, and installing it needs {missing}. Or choose \
+             \"UEFI (non CSM)\" as the target system, or write in DD mode.",
+            loader.name()
+        ),
+        Some(missing) => Ok((None, Some(format!("{} needs {missing}", loader.name())))),
+    }
+}
+
 pub fn bios_boot_plan(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> BiosBootPlan {
     crate::bios_boot::plan_for_write(opts.write_mode, opts.scheme, opts.target, opts.filesystem, iso_report)
 }
@@ -1299,6 +1353,7 @@ pub fn execute_write_with_progress(
     check_large_files(opts, iso_report)?;
     let bios_plan = bios_boot_plan(opts, iso_report);
     crate::bios_boot::preflight(bios_plan)?;
+    let (linux_loader, linux_skip) = resolve_linux_loader(bios_plan, &opts.iso_path)?;
 
     let plan = build_write_plan(opts, iso_report);
     if opts.dry_run {
@@ -1395,6 +1450,11 @@ pub fn execute_write_with_progress(
             )));
         }
     }
+    if let Some(reason) = &linux_skip {
+        progress(WriteProgress::Phase(format!(
+            "Skipping BIOS boot loader: {reason} (the drive will boot on UEFI only)"
+        )));
+    }
 
     if opts.persistence_mb() > 0 && opts.scheme != PartitionScheme::SuperFloppyDisk {
         let part = partition_path(
@@ -1442,6 +1502,21 @@ pub fn execute_write_with_progress(
             progress(WriteProgress::Phase("Writing extended volume label".into()));
             write_autorun(mount_dir, &opts.label, opts.filesystem)?;
         }
+        if let Some((from, to)) = iso_label_rewrite(opts, iso_report) {
+            progress(WriteProgress::Phase(format!("Pointing boot menus at drive label {to}")));
+            crate::linux_boot::rewrite_iso_label(mount_dir, &from, &to)?;
+        }
+        match &linux_loader {
+            Some(crate::linux_boot::LinuxLoader::Syslinux { dir }) => {
+                progress(WriteProgress::Phase("Preparing Syslinux (BIOS boot)".into()));
+                crate::linux_boot::prepare_syslinux(mount_dir, dir)?;
+            }
+            Some(crate::linux_boot::LinuxLoader::Grub { config }) => {
+                progress(WriteProgress::Phase("Installing GRUB (BIOS boot)".into()));
+                crate::linux_boot::install_grub(&opts.device.path, mount_dir, config)?;
+            }
+            None => {}
+        }
         if let Some(drivers_src) = &opts.drivers_dir {
             progress(WriteProgress::Phase("Copying extra Windows drivers".into()));
             let dst = mount_dir.join("$WinPEDriver$");
@@ -1458,6 +1533,11 @@ pub fn execute_write_with_progress(
         progress(WriteProgress::Phase("Syncing caches".into()));
         run_checked("sync", &[])
     })?;
+    // Syslinux installs into the unmounted file system.
+    if let Some(crate::linux_boot::LinuxLoader::Syslinux { dir }) = &linux_loader {
+        progress(WriteProgress::Phase("Installing Syslinux (BIOS boot)".into()));
+        crate::linux_boot::install_syslinux(&opts.device.path, &target, dir)?;
+    }
     Ok(())
 }
 
@@ -1527,7 +1607,16 @@ pub fn extract_iso_with_progress(
         cmd.arg(format!("-x!{path}"));
     }
     cmd.arg(iso);
-    run_with_percent_progress(cmd, &format!("`7z` failed to extract {}", iso.display()), progress)
+    run_with_percent_progress(cmd, &format!("`7z` failed to extract {}", iso.display()), progress).map_err(|e| {
+        if format!("{e:#}").contains("Dangerous link path") {
+            e.context(
+                "this ISO relies on symbolic links, which can't be copied to the drive in ISO mode \
+                 (some, like Proxmox VE, say to write them in DD mode). Write it in DD mode instead.",
+            )
+        } else {
+            e
+        }
+    })
 }
 
 /// Split a (non-solid) WIM into `install.swm`, `install2.swm`, ... inside
@@ -1717,11 +1806,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("rufix");
         assert_eq!(bundled_tool(&exe, "ms-sys"), None, "nothing staged yet");
-        for name in ["ms-sys", "sfdisk"] {
+        for name in ["ms-sys", "syslinux", "grub-install", "sfdisk"] {
             std::fs::write(dir.join(name), "#!/bin/sh\n").unwrap();
             std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         assert_eq!(bundled_tool(&exe, "ms-sys"), Some(dir.join("ms-sys")));
+        assert_eq!(bundled_tool(&exe, "syslinux"), Some(dir.join("syslinux")));
+        assert_eq!(bundled_tool(&exe, "grub-install"), Some(dir.join("grub-install")));
         assert_eq!(bundled_tool(&exe, "sfdisk"), None, "only bundled tools come from beside the exe");
         std::fs::remove_dir_all(&dir).unwrap();
     }

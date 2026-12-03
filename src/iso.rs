@@ -312,6 +312,11 @@ pub fn analyze_entries(path: &str, size_bytes: u64, entries: &[ArchiveEntry]) ->
     }
 
     let is_windows_iso = has_boot_wim || install_image_path.is_some();
+    // Linux ISOs boot on BIOS through ISOLINUX or a GRUB El Torito image,
+    // which Rufix replaces with Syslinux or GRUB on the stick.
+    if !is_windows_iso && crate::linux_boot::detect_loader(entries).is_some() {
+        has_bios_boot = true;
+    }
     let has_wintogo = (has_bios_boot || has_efi_boot) && has_efi_boot && install_image_path.is_some();
     let detected_arch = if has_efi_aa64 && !has_efi_x64 {
         Architecture::Arm64
@@ -322,7 +327,9 @@ pub fn analyze_entries(path: &str, size_bytes: u64, entries: &[ArchiveEntry]) ->
     };
     let has_4gb_file = largest_file_size > FAT32_MAX_FILE_SIZE;
 
-    let recommended_scheme = if has_efi_boot {
+    // A Linux ISO that boots both ways gets MBR, so it can keep booting on
+    // BIOS ("BIOS or UEFI" needs MBR), as Rufus does.
+    let recommended_scheme = if has_efi_boot && !(has_bios_boot && !is_windows_iso) {
         PartitionScheme::Gpt
     } else {
         PartitionScheme::Mbr

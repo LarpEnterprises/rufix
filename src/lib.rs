@@ -9,6 +9,7 @@ pub mod devices;
 pub mod fat12;
 pub mod hash;
 pub mod iso;
+pub mod linux_boot;
 pub mod options;
 pub mod rules;
 pub mod uefi_ntfs;

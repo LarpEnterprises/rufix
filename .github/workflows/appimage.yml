@@ -102,7 +102,10 @@ jobs:
             dosfstools \
             desktop-file-utils \
             file \
-            squashfs-tools
+            squashfs-tools \
+            bison \
+            flex \
+            uuid-dev
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -143,6 +146,28 @@ jobs:
           /tmp/squashfs-root/usr/bin/ms-sys --version
           test -f /tmp/squashfs-root/usr/share/rufix/third-party/ms-sys/COPYING
           test -f /tmp/squashfs-root/usr/share/rufix/third-party/ms-sys/ms-sys-2.8.0.tar.gz
+          # Bundled Syslinux and GRUB (BIOS boot of Linux ISOs), with their GPL sources.
+          /tmp/squashfs-root/usr/bin/syslinux --version
+          /tmp/squashfs-root/usr/bin/grub-install --version
+          test -f /tmp/squashfs-root/usr/share/rufix/syslinux/ldlinux.c32
+          test -f /tmp/squashfs-root/usr/share/rufix/syslinux/mbr.bin
+          test -f /tmp/squashfs-root/usr/share/rufix/grub/i386-pc/normal.mod
+          test -f /tmp/squashfs-root/usr/share/rufix/third-party/syslinux/syslinux-6.03.tar.xz
+          test -f /tmp/squashfs-root/usr/share/rufix/third-party/grub/grub-2.14.tar.xz
+          ldd /tmp/squashfs-root/usr/bin/syslinux /tmp/squashfs-root/usr/bin/grub-install
+
+      - name: Boot-test the bundled Syslinux and GRUB (RAM disk + QEMU)
+        run: |
+          # The RAM-disk tests, run from inside the extracted AppImage, so they
+          # use exactly the bundled tools and boot files (RUFIX_EXPECT_BUNDLED
+          # fails them if anything comes from the runner instead).
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 isolinux
+          bin=$(cargo test --release --test ramdisk_tests --no-run --message-format=json \
+            | jq -r 'select(.target.name == "ramdisk_tests" and .executable != null) | .executable' | tail -n1)
+          test -x "$bin"
+          cp "$bin" /tmp/squashfs-root/usr/bin/ramdisk_tests
+          sudo RUFIX_EXPECT_BUNDLED=1 /tmp/squashfs-root/usr/bin/ramdisk_tests \
+            --ignored --test-threads=1 --nocapture isolinux_iso_boots grub_iso_boots
 
       - name: Upload AppImage artifact
         uses: actions/upload-artifact@v4

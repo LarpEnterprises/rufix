@@ -6,7 +6,7 @@
 
 Rufix reproduces the exact **Rufus 4.17** drive, format, write-mode, checksum, bad-blocks, and Windows User Experience controls directly on Linux using an independent MIT-licensed Rust codebase (`rufix` CLI/core + `rufix-gui` GPUI desktop app) — with **zero synthetic presets**. Pick your ISO and USB drive, inspect dynamic partition/filesystem rules, configure any of the 12 explicit WUE checkboxes if installing Windows, review the generated execution plan, and write safely.
 
-> **Current status (`v0.2.0-dev.3` on `main`):** Rufus 4.17 parity option & cascade engine, single-pass MD5/SHA-1/SHA-256/SHA-512 hashing, hardware-tested multi-filesystem Linux writer & verifier (with automatic `install.wim` splitting for FAT32, a built-in UEFI:NTFS partition, and BIOS boot code for MBR Windows sticks), 12-option WUE `autounattend.xml` / `unattend.xml` generator, [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
+> **Current status (`v0.2.0-dev.4` on `main`):** Rufus 4.17 parity option & cascade engine, single-pass MD5/SHA-1/SHA-256/SHA-512 hashing, hardware-tested multi-filesystem Linux writer & verifier (with automatic `install.wim` splitting for FAT32, a built-in UEFI:NTFS partition, and BIOS boot code for MBR Windows sticks), 12-option WUE `autounattend.xml` / `unattend.xml` generator, [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
 
 ---
 
@@ -25,7 +25,7 @@ See [docs/rufus-parity-spec.md](docs/rufus-parity-spec.md) for the complete cont
 | **Integrity Verification** | Read-only filesystem checks (`fsck.fat -n`, `ntfsfix -n`, `fsck.exfat -n`, `e2fsck -fn`, `udfinfo`), raw prefix SHA-256 check, write/sync/re-read payload test, and structural validation of generated XML across `windowsPE`, `specialize`, `oobeSystem`, and `offlineServicing`. |
 | **Interactive Terminal Wizard** | `rufix wizard` walks through target-drive selection (with USB hard-drive toggle), local image discovery, boot/image/write-mode options, partition scheme, target system, file system, cluster size, label, advanced drive/format properties, all 12 WUE flags, a destructive confirmation, and a live progress bar during partitioning, formatting, DD writing and ISO extraction. |
 
-> **Note:** Windows ISO-mode writes on MBR get BIOS boot code (see *Legacy BIOS Boot* below). The other legacy bootloaders (`FreeDOS`, `Syslinux`, `ReactOS`, `Grub 2`, `Grub4DOS`) are modeled in the option/cascade engine but refused at write time until their payloads land in `v0.3.x`; `MS-DOS` is refused permanently (Rufus takes it from Microsoft's own files). Offline `boot.wim`/CA 2023 bootloader extraction is also scheduled for `v0.3.x`.
+> **Note:** ISO-mode writes on MBR get BIOS boot code: Windows ISOs a Windows MBR and boot record, Linux ISOs Syslinux or GRUB to match the ISO (see *Legacy BIOS Boot* below). The legacy boot *selections* (`FreeDOS`, `Syslinux`, `ReactOS`, `Grub 2`, `Grub4DOS`) are modeled in the option/cascade engine but refused at write time until their payloads land in `v0.3.x`; `MS-DOS` is refused permanently (Rufus takes it from Microsoft's own files). Offline `boot.wim`/CA 2023 bootloader extraction is also scheduled for `v0.3.x`.
 
 ---
 
@@ -85,12 +85,12 @@ PREFIX=/custom ./install   # install binaries into /custom/bin
 ### Option 3: Build from Source
 
 Workspace layout:
-- `.` (`rufix`) — core Rust library (`src/{options,rules,devices,iso,hash,wue,badblocks,writer,verify,wizard,uefi_ntfs,fat12,bios_boot}.rs`) and CLI (`src/main.rs`)
+- `.` (`rufix`) — core Rust library (`src/{options,rules,devices,iso,hash,wue,badblocks,writer,verify,wizard,uefi_ntfs,fat12,bios_boot,linux_boot}.rs`) and CLI (`src/main.rs`)
 - `crates/rufix-gui` (`rufix-gui`) — clean dark-neutral GPUI desktop frontend (`src/{app,state,theme,main}.rs`)
 
 Prerequisites:
 - Rust toolchain (`cargo`)
-- Runtime/test tools: `lsblk`, `sfdisk`, `wipefs`, `partprobe`, `udevadm`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, `mkfs.ext4`, `fsck.fat`, `ntfsfix`, `fsck.exfat`, `e2fsck`, `badblocks`, `7z`, `mkisofs` (or `genisoimage`), `wimlib-imagex` (`wimtools`, to split >4 GiB `install.wim` for FAT32), `curl` (to fetch the UEFI:NTFS payload), `ms-sys` (BIOS boot code for MBR Windows sticks; bundled in the AppImage, otherwise from [ms-sys.sourceforge.net](https://ms-sys.sourceforge.net/): packaged in the AUR, Gentoo and NixOS but not Debian/Ubuntu/Fedora, so build it from source there; `/usr/local/bin` is searched even under `pkexec`)
+- Runtime/test tools: `lsblk`, `sfdisk`, `wipefs`, `partprobe`, `udevadm`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, `mkfs.ext4`, `fsck.fat`, `ntfsfix`, `fsck.exfat`, `e2fsck`, `badblocks`, `7z`, `mkisofs` (or `genisoimage`), `wimlib-imagex` (`wimtools`, to split >4 GiB `install.wim` for FAT32), `curl` (to fetch the UEFI:NTFS payload), `ms-sys` (BIOS boot code for MBR Windows sticks; bundled in the AppImage, otherwise from [ms-sys.sourceforge.net](https://ms-sys.sourceforge.net/): packaged in the AUR, Gentoo and NixOS but not Debian/Ubuntu/Fedora, so build it from source there; `/usr/local/bin` is searched even under `pkexec`), `syslinux` and GRUB with BIOS support (`grub-install` plus its `i386-pc` files) for BIOS boot of Linux ISOs (both bundled in the AppImage)
 - Optional, for the boot tests: `qemu-system-x86_64` (SeaBIOS is built in) and OVMF (`edk2-ovmf` / `ovmf`) for UEFI
 - Native libs for `gpui`: `libxkbcommon`, `libxcb`, `libwayland`, `vulkan`, `fontconfig`, `freetype`, `openssl`, `zstd`, `alsa`, `glib`
 
@@ -197,6 +197,21 @@ Rufix then writes the partition's real start sector and BIOS drive number into t
 
 When the target system is `BIOS (or UEFI-CSM)` or `BIOS or UEFI`, a missing `ms-sys` stops the write before the drive is touched (the plan shows it as an `ERROR:` step). exFAT has no Windows boot record Rufix can write: a BIOS-only target refuses it, and `BIOS or UEFI` writes it without BIOS boot code (UEFI only, via UEFI:NTFS). With `UEFI (non CSM)` the boot code is added when `ms-sys` is installed and skipped otherwise. GPT, super floppy and DD-mode writes are left alone.
 
+#### Linux ISOs
+
+Rufix picks the loader from the ISO itself, the same way the BIOS boots it from a CD:
+
+| The ISO boots on BIOS with | e.g. | Rufix installs on the stick |
+|---|---|---|
+| ISOLINUX (`isolinux.bin` + `isolinux.cfg`) | Mint, Debian, Arch, CachyOS, Void | Syslinux: `ldlinux.sys` next to `isolinux.bin`, a `syslinux.cfg` copied from `isolinux.cfg` (kept if the ISO has one), and Syslinux's MBR |
+| a GRUB El Torito image (`eltorito.img`) | Fedora, Proxmox | GRUB for BIOS via `grub-install`: `core.img` before partition 1, modules in `/boot/grub`, and a one-line `/boot/grub/grub.cfg` handing over to the ISO's own menu when that lives elsewhere (Fedora: `/boot/grub2`) |
+
+Syslinux's `.c32` modules only work with the `ldlinux.sys` of the same release, so the ISO's modules are replaced with the installer's own where it has one of the same name, and the installer's `lib*.c32` libraries are added where the ISO lacks them. GRUB's modules are installed fresh for the same reason.
+
+Live ISOs find their files again by volume label (`root=live:CDLABEL=…`, `archisolabel=…`, `search --label …`), but a FAT label holds only 11 upper-case characters: `Fedora-KDE-Live-42` becomes `FEDORA-KDE-`. For every Linux ISO-mode write (BIOS or UEFI), Rufix points those references in the boot configs at the drive's label. Menu titles are left alone.
+
+With the default `BIOS or UEFI` target, a missing `syslinux` or GRUB only means no BIOS boot (the plan says so and the drive boots on UEFI); a `BIOS (or UEFI-CSM)` target stops the write before the drive is touched. Syslinux and GRUB are installed on FAT only; the same `ERROR:`/UEFI-only rules as exFAT above apply to other file systems. ISOs that rely on symbolic links (Proxmox VE) can't be copied to FAT at all: write those in DD mode, as their makers say. The AppImage carries both, built from pinned, hash-checked upstream releases: Syslinux 6.03 (`packaging/appimage/build-syslinux.sh`: the installer is compiled from source, the BIOS boot files are the release's own) and GRUB 2.14 for BIOS (`packaging/appimage/build-grub.sh`). CI boots both from the extracted AppImage on a RAM disk in QEMU. Other installs use the system's `syslinux`, and GRUB with BIOS support (`grub` on Arch, `grub-pc-bin` on Debian/Ubuntu, `grub2-pc-modules` on Fedora).
+
 ### RAM-Disk "Virtual USB" Test Suite (Root — Opt-In, No Hardware)
 
 `tests/ramdisk_tests.rs` runs real partition/format/write/verify jobs against a loop device backed by a sparse file in RAM (`/dev/shm`, tmpfs). It covers everything a USB stick would except USB detection and flash-media quirks, without wearing out real hardware. Prefer it over the hardware suite for day-to-day testing.
@@ -205,12 +220,18 @@ When the target system is `BIOS (or UEFI-CSM)` or `BIOS or UEFI`, a missing `ms-
 ./scripts/ramdisk-tests.sh            # builds as you, runs the test binary under sudo
 ./scripts/ramdisk-tests.sh wim        # only tests whose name contains "wim"
 ./scripts/ramdisk-tests.sh uefi_ntfs  # NTFS + UEFI:NTFS writes, including a QEMU/OVMF boot
-./scripts/ramdisk-tests.sh bios       # MBR Windows BIOS boot code, including a QEMU/SeaBIOS boot
+./scripts/ramdisk-tests.sh bios       # BIOS boot (Windows, Syslinux, GRUB), including QEMU/SeaBIOS boots
 ```
 
 The UEFI:NTFS boot test writes an NTFS stick whose `efi/boot/bootx64.efi` is a tiny marker app, then boots the RAM disk in QEMU with OVMF (no NTFS driver in firmware). It passes only if UEFI:NTFS starts from partition 2, loads the NTFS driver, and launches the marker from partition 1.
 
-The BIOS boot test does the same on legacy BIOS: `bootmgr` is a 16-bit marker program that writes to COM1, and QEMU's SeaBIOS must reach it through the MBR and the NTFS or FAT32 boot record.
+The BIOS boot test does the same on legacy BIOS: `bootmgr` is a 16-bit marker program that writes to COM1, and QEMU's SeaBIOS must reach it through the MBR and the NTFS or FAT32 boot record. The Linux BIOS tests build small ISOLINUX and GRUB ISOs whose menus print to COM1: the Syslinux one only shows its menu once a stale `menu.c32` has been replaced, and the GRUB one (laid out like Fedora's) only prints its marker if `search --label` finds the stick under its shortened FAT label.
+
+To try real Linux ISOs, set `RUFIX_TEST_LINUX_ISO` (several separated by `:`) and, to keep screenshots of each boot, `RUFIX_TEST_SCREENSHOT_DIR`:
+
+```bash
+RUFIX_TEST_LINUX_ISO=~/Downloads/void.iso:~/Downloads/fedora.iso RUFIX_TEST_SCREENSHOT_DIR=/tmp/shots ./scripts/ramdisk-tests.sh real_linux
+```
 
 Each test attaches its own loop device, refuses any device not backed by its own RAM file, and detaches and deletes it afterwards (even on failure). `RUFIX_RAMDISK_DIR` overrides the backing directory, which must be tmpfs.
 
@@ -234,7 +255,7 @@ Rufix follows SemVer (`0.MINOR.PATCH[-dev.N]`) defined in [AGENTS.md](AGENTS.md)
 - **`v0.2` — Rufus 4.17 Parity Engine, GPUI App & AppImage CI** 🚧 *(in progress on `main`)*
   - Rufus 4.17 option model & dynamic cascade rules (`src/options.rs`, `src/rules.rs`, **zero presets**), single-pass 4-hash calculator (`src/hash.rs`), `badblocks` integration, Linux persistence partition formatting, `save-image`, 12-option WUE XML engine (`src/wue.rs`), interactive terminal wizard (`src/wizard.rs`) with live write/extraction progress, clean dark-neutral GPUI desktop app (`crates/rufix-gui`) with WUE / Checksums `#` / ISOHybrid / Confirm modals, portable x86_64 AppImage CI.
 - **`v0.3` — Bundled Bootloaders, WIM Splitting & ISO Downloader**
-  - ✅ UEFI:NTFS partition builder (pinned, hash-checked upstream payload), ✅ automatic `install.wim` splitting for FAT32 (`wimlib`), Fido-style Windows ISO downloader + checksum database checks, ✅ BIOS boot code for MBR Windows sticks, FreeDOS / Syslinux / GRUB legacy BIOS bootloader payloads, CA 2023 `boot.wim` patching.
+  - ✅ UEFI:NTFS partition builder (pinned, hash-checked upstream payload), ✅ automatic `install.wim` splitting for FAT32 (`wimlib`), Fido-style Windows ISO downloader + checksum database checks, ✅ BIOS boot code for MBR Windows sticks, ✅ Syslinux / GRUB BIOS boot for Linux ISOs in ISO mode, FreeDOS and the standalone Syslinux / GRUB boot selections, CA 2023 `boot.wim` patching.
 - **`v0.4` — Extended Unattend Customization & Config Import/Export**
   - Portable `.rufix.json` config import/export in GUI, extra unattended customization panels, Wi-Fi profiles, custom script hooks, raw XML escape hatch, and hardware-test polish.
 - **`v1.0` — Stable Release**
@@ -256,5 +277,6 @@ Ideas, bug reports, and pull requests against `main` are welcome! **Before start
 - [Unattend generator](https://github.com/cschneegans/unattend-generator) by Christoph Schneegans (MIT licensed) for unattended Windows XML reference concepts.
 - Rufix is licensed under the **MIT License**.
 - The AppImage bundles [ms-sys](https://ms-sys.sourceforge.net/) (GPL-2.0-or-later) as a separate, unmodified program; its licence and exact source tarball are in `usr/share/rufix/third-party/ms-sys/` inside the AppImage.
+- The AppImage also bundles [Syslinux](https://www.syslinux.org/) 6.03 (GPL-2.0-or-later) and [GNU GRUB](https://www.gnu.org/software/grub/) 2.14 for BIOS (GPL-3.0-or-later), likewise as separate, unmodified programs, with their licences and source tarballs in `usr/share/rufix/third-party/{syslinux,grub}/`.
 
 Rufix is not affiliated with Microsoft or Rufus.

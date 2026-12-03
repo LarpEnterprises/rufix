@@ -1,4 +1,6 @@
-//! Legacy BIOS boot code for ISO-mode Windows writes on MBR drives.
+//! Legacy BIOS boot code for ISO-mode writes on MBR drives: the plan for
+//! Windows and Linux ISOs, and the Windows boot code itself (Linux gets
+//! Syslinux or GRUB, see [`crate::linux_boot`]).
 //!
 //! `mkfs.ntfs` and `mkfs.fat` leave a "This is not a bootable disk" stub in the
 //! partition boot record (PBR), and a freshly partitioned disk has no MBR boot
@@ -73,21 +75,38 @@ impl WindowsPbr {
     }
 }
 
+/// Which kind of ISO a BIOS boot plan is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootOs {
+    Windows,
+    Linux,
+}
+
 /// What a write does about BIOS boot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BiosBootPlan {
-    /// Not applicable: DD mode, GPT, super floppy, or not a Windows image.
+    /// Not applicable: DD mode, GPT, super floppy, or an image without a
+    /// BIOS boot loader.
     None,
     /// Write the Windows MBR and this boot record. `required` is false when
     /// the target is UEFI only: then the boot code is a bonus, written when
     /// `ms-sys` is installed and skipped (with a note) when it isn't.
     Windows { pbr: WindowsPbr, required: bool },
-    /// The target is BIOS only, but the file system has no Windows boot
-    /// record Rufix can write: the write is refused.
-    UnsupportedFs(FileSystem),
-    /// The target is "BIOS or UEFI" on a file system with no Windows boot
-    /// record: the drive gets no BIOS boot code and boots on UEFI only.
-    SkippedFs(FileSystem),
+    /// Install Syslinux or GRUB, whichever the ISO uses for BIOS (decided at
+    /// write time from the ISO's files). `required` only for a BIOS-only
+    /// target; otherwise a missing loader is skipped with a note.
+    Linux { required: bool },
+    /// The target is BIOS only, but Rufix can't make this file system boot
+    /// on BIOS for this kind of ISO: the write is refused.
+    UnsupportedFs(FileSystem, BootOs),
+    /// The target is "BIOS or UEFI" on such a file system: the drive gets no
+    /// BIOS boot code and boots on UEFI only.
+    SkippedFs(FileSystem, BootOs),
+}
+
+/// File systems the Linux loaders are installed on (Syslinux needs FAT).
+fn linux_bios_fs(fs: FileSystem) -> bool {
+    fs.is_fat()
 }
 
 /// Decide what BIOS boot code an ISO-mode write gets.
@@ -98,15 +117,26 @@ pub fn plan_for_write(
     fs: FileSystem,
     iso: Option<&IsoReport>,
 ) -> BiosBootPlan {
-    let windows = iso.is_some_and(|r| r.is_windows_iso && r.has_bios_boot);
-    if write_mode == WriteMode::DdImage || scheme != PartitionScheme::Mbr || !windows {
+    let Some(iso) = iso.filter(|r| r.has_bios_boot && !r.is_dd_only) else {
+        return BiosBootPlan::None;
+    };
+    if write_mode == WriteMode::DdImage || scheme != PartitionScheme::Mbr {
         return BiosBootPlan::None;
     }
-    let required = target != TargetSystem::UefiNonCsm;
-    match (WindowsPbr::for_fs(fs), target) {
-        (Some(pbr), _) => BiosBootPlan::Windows { pbr, required },
-        (None, TargetSystem::BiosOrUefiCsm) => BiosBootPlan::UnsupportedFs(fs),
-        (None, TargetSystem::BiosOrUefi) => BiosBootPlan::SkippedFs(fs),
+    let (os, supported) = if iso.is_windows_iso {
+        let required = target != TargetSystem::UefiNonCsm;
+        (BootOs::Windows, WindowsPbr::for_fs(fs).map(|pbr| BiosBootPlan::Windows { pbr, required }))
+    } else {
+        // "BIOS or UEFI" is the default for Linux ISOs, and Syslinux/GRUB
+        // aren't bundled: there a missing loader means a UEFI-only stick
+        // (as before Rufix had BIOS boot for Linux), not a refused write.
+        let required = target == TargetSystem::BiosOrUefiCsm;
+        (BootOs::Linux, linux_bios_fs(fs).then_some(BiosBootPlan::Linux { required }))
+    };
+    match (supported, target) {
+        (Some(plan), _) => plan,
+        (None, TargetSystem::BiosOrUefiCsm) => BiosBootPlan::UnsupportedFs(fs, os),
+        (None, TargetSystem::BiosOrUefi) => BiosBootPlan::SkippedFs(fs, os),
         (None, TargetSystem::UefiNonCsm) => BiosBootPlan::None,
     }
 }
@@ -127,9 +157,18 @@ pub fn preflight(plan: BiosBootPlan) -> Result<()> {
              (https://ms-sys.sourceforge.net/; packaged in the AUR, Gentoo and NixOS, \
              otherwise build it from source), or choose \"UEFI (non CSM)\" as the target system."
         ),
-        BiosBootPlan::UnsupportedFs(fs) => bail!(
+        BiosBootPlan::Linux { required: true } if !crate::linux_boot::any_loader_available() => bail!(
+            "BIOS boot of a Linux ISO needs Syslinux or GRUB, and neither was found. Install \
+             the `syslinux` package (and GRUB with BIOS support for GRUB-based ISOs), choose \
+             \"UEFI (non CSM)\" as the target system, or write in DD mode."
+        ),
+        BiosBootPlan::UnsupportedFs(fs, BootOs::Windows) => bail!(
             "BIOS boot of Windows needs NTFS or FAT32; {fs:?} has no Windows boot record \
              Rufix can write. Choose NTFS or FAT32, or a target system that includes UEFI."
+        ),
+        BiosBootPlan::UnsupportedFs(fs, BootOs::Linux) => bail!(
+            "BIOS boot of a Linux ISO needs FAT32 (Syslinux only installs on FAT); {fs:?} can't \
+             boot it. Choose FAT32, a target system that includes UEFI, or DD mode."
         ),
         _ => Ok(()),
     }
@@ -139,7 +178,9 @@ pub fn preflight(plan: BiosBootPlan) -> Result<()> {
 /// say. Problems that will stop the write start with `ERROR:`.
 pub fn describe(plan: BiosBootPlan) -> Option<String> {
     match plan {
-        BiosBootPlan::Windows { required: true, .. } | BiosBootPlan::UnsupportedFs(_)
+        BiosBootPlan::Windows { required: true, .. }
+        | BiosBootPlan::Linux { required: true }
+        | BiosBootPlan::UnsupportedFs(..)
             if preflight(plan).is_err() =>
         {
             Some(format!("ERROR: {}", preflight(plan).unwrap_err()))
@@ -149,10 +190,17 @@ pub fn describe(plan: BiosBootPlan) -> Option<String> {
             pbr.name(),
             if required { "" } else { ", if installed" }
         )),
-        BiosBootPlan::SkippedFs(fs) => Some(format!(
+        BiosBootPlan::Linux { required } => Some(format!(
+            "Syslinux or GRUB, matching the ISO's own BIOS boot loader{}",
+            if required { "" } else { ", if installed (otherwise the drive boots on UEFI only)" }
+        )),
+        BiosBootPlan::SkippedFs(fs, BootOs::Windows) => Some(format!(
             "None: {fs:?} has no Windows boot record, so the drive boots on UEFI only"
         )),
-        BiosBootPlan::UnsupportedFs(_) | BiosBootPlan::None => None,
+        BiosBootPlan::SkippedFs(fs, BootOs::Linux) => Some(format!(
+            "None: Syslinux and GRUB are only installed on FAT, so on {fs:?} the drive boots on UEFI only"
+        )),
+        BiosBootPlan::UnsupportedFs(..) | BiosBootPlan::None => None,
     }
 }
 
@@ -284,15 +332,37 @@ mod tests {
         assert_eq!(plan_for_write(iso, SuperFloppyDisk, BiosOrUefiCsm, Ntfs, Some(&w)), BiosBootPlan::None);
         assert_eq!(plan_for_write(WriteMode::DdImage, Mbr, BiosOrUefiCsm, Ntfs, Some(&w)), BiosBootPlan::None);
         assert_eq!(plan_for_write(iso, Mbr, BiosOrUefiCsm, Ntfs, None), BiosBootPlan::None);
-        let mut linux = windows_iso();
-        linux.is_windows_iso = false;
-        assert_eq!(plan_for_write(iso, Mbr, BiosOrUefiCsm, Fat32, Some(&linux)), BiosBootPlan::None);
-        assert_eq!(plan_for_write(iso, Mbr, BiosOrUefiCsm, Exfat, Some(&w)), BiosBootPlan::UnsupportedFs(Exfat));
-        assert_eq!(plan_for_write(iso, Mbr, BiosOrUefi, Exfat, Some(&w)), BiosBootPlan::SkippedFs(Exfat));
-        assert!(preflight(BiosBootPlan::SkippedFs(Exfat)).is_ok());
-        assert!(describe(BiosBootPlan::UnsupportedFs(Exfat)).unwrap().starts_with("ERROR:"));
+        let mut uefi_only = windows_iso();
+        uefi_only.has_bios_boot = false;
+        assert_eq!(plan_for_write(iso, Mbr, BiosOrUefiCsm, Fat32, Some(&uefi_only)), BiosBootPlan::None);
+        let win = BootOs::Windows;
+        assert_eq!(plan_for_write(iso, Mbr, BiosOrUefiCsm, Exfat, Some(&w)), BiosBootPlan::UnsupportedFs(Exfat, win));
+        assert_eq!(plan_for_write(iso, Mbr, BiosOrUefi, Exfat, Some(&w)), BiosBootPlan::SkippedFs(Exfat, win));
+        assert!(preflight(BiosBootPlan::SkippedFs(Exfat, win)).is_ok());
+        assert!(describe(BiosBootPlan::UnsupportedFs(Exfat, win)).unwrap().starts_with("ERROR:"));
         assert_eq!(plan_for_write(iso, Mbr, UefiNonCsm, Exfat, Some(&w)), BiosBootPlan::None);
-        assert!(preflight(BiosBootPlan::UnsupportedFs(Exfat)).is_err());
+        assert!(preflight(BiosBootPlan::UnsupportedFs(Exfat, win)).is_err());
+    }
+
+    #[test]
+    fn linux_isos_get_a_linux_plan_on_fat_only() {
+        use FileSystem::*;
+        use PartitionScheme::*;
+        use TargetSystem::*;
+        let mut l = windows_iso();
+        l.is_windows_iso = false;
+        let iso = WriteMode::IsoImage;
+        let lin = BootOs::Linux;
+        assert_eq!(plan_for_write(iso, Mbr, BiosOrUefiCsm, Fat32, Some(&l)), BiosBootPlan::Linux { required: true });
+        // The default target: never refused for a missing loader.
+        assert_eq!(plan_for_write(iso, Mbr, BiosOrUefi, Fat32, Some(&l)), BiosBootPlan::Linux { required: false });
+        assert!(preflight(BiosBootPlan::Linux { required: false }).is_ok());
+        assert_eq!(plan_for_write(iso, Mbr, UefiNonCsm, Fat32, Some(&l)), BiosBootPlan::Linux { required: false });
+        assert_eq!(plan_for_write(iso, Gpt, UefiNonCsm, Fat32, Some(&l)), BiosBootPlan::None);
+        assert_eq!(plan_for_write(iso, Mbr, BiosOrUefiCsm, Ntfs, Some(&l)), BiosBootPlan::UnsupportedFs(Ntfs, lin));
+        assert_eq!(plan_for_write(iso, Mbr, BiosOrUefi, Ext4, Some(&l)), BiosBootPlan::SkippedFs(Ext4, lin));
+        assert!(preflight(BiosBootPlan::UnsupportedFs(Ntfs, lin)).unwrap_err().to_string().contains("FAT32"));
+        assert!(describe(BiosBootPlan::SkippedFs(Ext4, lin)).unwrap().contains("UEFI only"));
     }
 
     fn sector(oem: &[u8; 8], fs_type_at_82: Option<&[u8; 8]>) -> [u8; SECTOR] {

@@ -10,20 +10,30 @@ if [ "${1:-}" = "--cli" ]; then
 fi
 
 # Root (via pkexec) cannot traverse a user-owned FUSE AppImage mountpoint.
-# Stage the CLI helper, and the bundled tools it runs from its own directory
-# (ms-sys), in a private /tmp directory and clean it up on exit.
+# Stage the CLI helper and the bundled tools it runs (ms-sys, syslinux,
+# grub-install) in a private /tmp directory, keeping the AppDir's
+# usr/bin + usr/share/rufix layout: rufix finds the tools beside itself and
+# their boot files (Syslinux modules, GRUB i386-pc) in ../share/rufix.
+# Removed on exit.
 TMP_CLI_DIR="$(mktemp -d /tmp/rufix-cli.XXXXXX)"
 cleanup() {
     rm -rf "$TMP_CLI_DIR"
 }
 trap cleanup EXIT INT TERM
 
-for tool in rufix ms-sys; do
+mkdir -p "$TMP_CLI_DIR/usr/bin" "$TMP_CLI_DIR/usr/share/rufix"
+for tool in rufix ms-sys syslinux grub-install; do
     if [ -x "$APPDIR/usr/bin/$tool" ]; then
-        cp "$APPDIR/usr/bin/$tool" "$TMP_CLI_DIR/$tool"
-        chmod 0755 "$TMP_CLI_DIR/$tool"
+        cp "$APPDIR/usr/bin/$tool" "$TMP_CLI_DIR/usr/bin/$tool"
+        chmod 0755 "$TMP_CLI_DIR/usr/bin/$tool"
     fi
 done
-export RUFIX_CLI_BIN="$TMP_CLI_DIR/rufix"
+for data in syslinux grub; do
+    if [ -d "$APPDIR/usr/share/rufix/$data" ]; then
+        cp -r "$APPDIR/usr/share/rufix/$data" "$TMP_CLI_DIR/usr/share/rufix/$data"
+    fi
+done
+chmod -R go-w "$TMP_CLI_DIR"
+export RUFIX_CLI_BIN="$TMP_CLI_DIR/usr/bin/rufix"
 
 "$APPDIR/usr/bin/rufix-gui" "$@"
