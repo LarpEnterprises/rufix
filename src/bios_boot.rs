@@ -93,7 +93,8 @@ pub enum BiosBootPlan {
     /// `ms-sys` is installed and skipped (with a note) when it isn't.
     Windows { pbr: WindowsPbr, required: bool },
     /// Install Syslinux or GRUB, whichever the ISO uses for BIOS (decided at
-    /// write time from the ISO's files). `required` works as for Windows.
+    /// write time from the ISO's files). `required` only for a BIOS-only
+    /// target; otherwise a missing loader is skipped with a note.
     Linux { required: bool },
     /// The target is BIOS only, but Rufix can't make this file system boot
     /// on BIOS for this kind of ISO: the write is refused.
@@ -122,10 +123,14 @@ pub fn plan_for_write(
     if write_mode == WriteMode::DdImage || scheme != PartitionScheme::Mbr {
         return BiosBootPlan::None;
     }
-    let required = target != TargetSystem::UefiNonCsm;
     let (os, supported) = if iso.is_windows_iso {
+        let required = target != TargetSystem::UefiNonCsm;
         (BootOs::Windows, WindowsPbr::for_fs(fs).map(|pbr| BiosBootPlan::Windows { pbr, required }))
     } else {
+        // "BIOS or UEFI" is the default for Linux ISOs, and Syslinux/GRUB
+        // aren't bundled: there a missing loader means a UEFI-only stick
+        // (as before Rufix had BIOS boot for Linux), not a refused write.
+        let required = target == TargetSystem::BiosOrUefiCsm;
         (BootOs::Linux, linux_bios_fs(fs).then_some(BiosBootPlan::Linux { required }))
     };
     match (supported, target) {
@@ -187,7 +192,7 @@ pub fn describe(plan: BiosBootPlan) -> Option<String> {
         )),
         BiosBootPlan::Linux { required } => Some(format!(
             "Syslinux or GRUB, matching the ISO's own BIOS boot loader{}",
-            if required { "" } else { ", if installed" }
+            if required { "" } else { ", if installed (otherwise the drive boots on UEFI only)" }
         )),
         BiosBootPlan::SkippedFs(fs, BootOs::Windows) => Some(format!(
             "None: {fs:?} has no Windows boot record, so the drive boots on UEFI only"
@@ -348,7 +353,10 @@ mod tests {
         l.is_windows_iso = false;
         let iso = WriteMode::IsoImage;
         let lin = BootOs::Linux;
-        assert_eq!(plan_for_write(iso, Mbr, BiosOrUefi, Fat32, Some(&l)), BiosBootPlan::Linux { required: true });
+        assert_eq!(plan_for_write(iso, Mbr, BiosOrUefiCsm, Fat32, Some(&l)), BiosBootPlan::Linux { required: true });
+        // The default target: never refused for a missing loader.
+        assert_eq!(plan_for_write(iso, Mbr, BiosOrUefi, Fat32, Some(&l)), BiosBootPlan::Linux { required: false });
+        assert!(preflight(BiosBootPlan::Linux { required: false }).is_ok());
         assert_eq!(plan_for_write(iso, Mbr, UefiNonCsm, Fat32, Some(&l)), BiosBootPlan::Linux { required: false });
         assert_eq!(plan_for_write(iso, Gpt, UefiNonCsm, Fat32, Some(&l)), BiosBootPlan::None);
         assert_eq!(plan_for_write(iso, Mbr, BiosOrUefiCsm, Ntfs, Some(&l)), BiosBootPlan::UnsupportedFs(Ntfs, lin));

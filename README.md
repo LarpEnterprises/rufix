@@ -186,14 +186,14 @@ Rufix picks the loader from the ISO itself, the same way the BIOS boots it from 
 
 | The ISO boots on BIOS with | e.g. | Rufix installs on the stick |
 |---|---|---|
-| ISOLINUX (`isolinux.bin` + `isolinux.cfg`) | Mint, Ubuntu-based, Debian, Arch, CachyOS, Void | Syslinux: `ldlinux.sys` next to `isolinux.bin`, a `syslinux.cfg` copied from `isolinux.cfg` (kept if the ISO has one), and Syslinux's MBR |
+| ISOLINUX (`isolinux.bin` + `isolinux.cfg`) | Mint, Debian, Arch, CachyOS, Void | Syslinux: `ldlinux.sys` next to `isolinux.bin`, a `syslinux.cfg` copied from `isolinux.cfg` (kept if the ISO has one), and Syslinux's MBR |
 | a GRUB El Torito image (`eltorito.img`) | Fedora, Proxmox | GRUB for BIOS via `grub-install`: `core.img` before partition 1, modules in `/boot/grub`, and a one-line `/boot/grub/grub.cfg` handing over to the ISO's own menu when that lives elsewhere (Fedora: `/boot/grub2`) |
 
-Syslinux's `.c32` modules only work with the `ldlinux.sys` of the same release, so the ISO's modules are replaced with the installer's own where it has one of the same name. GRUB's modules are installed fresh for the same reason.
+Syslinux's `.c32` modules only work with the `ldlinux.sys` of the same release, so the ISO's modules are replaced with the installer's own where it has one of the same name, and the installer's `lib*.c32` libraries are added where the ISO lacks them. GRUB's modules are installed fresh for the same reason.
 
 Live ISOs find their files again by volume label (`root=live:CDLABEL=…`, `archisolabel=…`, `search --label …`), but a FAT label holds only 11 upper-case characters: `Fedora-KDE-Live-42` becomes `FEDORA-KDE-`. For every Linux ISO-mode write (BIOS or UEFI), Rufix points those references in the boot configs at the drive's label. Menu titles are left alone.
 
-Syslinux and GRUB are installed on FAT only; the same `ERROR:`/UEFI-only rules as exFAT above apply to other file systems. ISOs that rely on symbolic links (Proxmox VE) can't be copied to FAT at all: write those in DD mode, as their makers say. Neither tool is bundled in the AppImage yet: install `syslinux`, and GRUB with BIOS support (`grub` on Arch, `grub-pc-bin` on Debian/Ubuntu, `grub2-pc-modules` on Fedora).
+With the default `BIOS or UEFI` target, a missing `syslinux` or GRUB only means no BIOS boot (the plan says so and the drive boots on UEFI); a `BIOS (or UEFI-CSM)` target stops the write before the drive is touched. Syslinux and GRUB are installed on FAT only; the same `ERROR:`/UEFI-only rules as exFAT above apply to other file systems. ISOs that rely on symbolic links (Proxmox VE) can't be copied to FAT at all: write those in DD mode, as their makers say. Neither tool is bundled in the AppImage yet: install `syslinux`, and GRUB with BIOS support (`grub` on Arch, `grub-pc-bin` on Debian/Ubuntu, `grub2-pc-modules` on Fedora).
 
 ### RAM-Disk "Virtual USB" Test Suite (Root — Opt-In, No Hardware)
 

@@ -243,6 +243,46 @@ fn raw_image_extensions_are_detected_as_dd_only() {
     }
 }
 
+fn listing(paths: &[&str]) -> Vec<ArchiveEntry> {
+    paths.iter().map(|p| ArchiveEntry { path: p.to_string(), size: 1_000 }).collect()
+}
+
+#[test]
+fn linux_isos_with_a_bios_loader_recommend_mbr_bios_or_uefi() {
+    for paths in [
+        // ISOLINUX (Mint-like) and a GRUB El Torito image (Fedora-like).
+        &["isolinux/isolinux.bin", "isolinux/isolinux.cfg", "EFI/BOOT/BOOTX64.EFI", "casper/vmlinuz"][..],
+        &["boot/x86_64/loader/eltorito.img", "boot/grub2/grub.cfg", "EFI/BOOT/BOOTX64.EFI"][..],
+    ] {
+        let r = analyze_entries("linux.iso", 1, &listing(paths));
+        assert!(r.has_bios_boot && r.has_efi_boot && !r.is_windows_iso, "{paths:?}");
+        assert_eq!(r.recommended_scheme, PartitionScheme::Mbr, "{paths:?}");
+        assert_eq!(r.recommended_target, TargetSystem::BiosOrUefi, "{paths:?}");
+    }
+}
+
+#[test]
+fn efi_only_linux_isos_stay_gpt_uefi() {
+    // GRUB for UEFI only: a grub.cfg but no El Torito image for BIOS.
+    let r = analyze_entries("efi-only.iso", 1, &listing(&["boot/grub/grub.cfg", "EFI/BOOT/BOOTX64.EFI"]));
+    assert!(!r.has_bios_boot);
+    assert_eq!(r.recommended_scheme, PartitionScheme::Gpt);
+    assert_eq!(r.recommended_target, TargetSystem::UefiNonCsm);
+}
+
+#[test]
+fn windows_isos_are_not_treated_as_linux_bios_isos() {
+    // Even with an isolinux.bin lying around, a Windows ISO keeps the Windows rules.
+    let r = analyze_entries(
+        "win.iso",
+        1,
+        &listing(&["bootmgr", "efi/boot/bootx64.efi", "sources/boot.wim", "sources/install.wim", "isolinux/isolinux.bin", "isolinux/isolinux.cfg"]),
+    );
+    assert!(r.is_windows_iso && r.has_bios_boot);
+    assert_eq!(r.recommended_scheme, PartitionScheme::Gpt);
+    assert_eq!(r.recommended_target, TargetSystem::UefiNonCsm);
+}
+
 #[test]
 fn iso_analysis_detects_oversized_wim_and_recommends_uefi_ntfs() {
     let entries = vec![

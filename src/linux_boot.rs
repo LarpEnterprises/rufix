@@ -222,6 +222,15 @@ pub fn prepare_syslinux(root: &Path, dir: &str) -> Result<usize> {
         }
     }
     std::fs::copy(modules.join("ldlinux.c32"), boot_dir.join("ldlinux.c32")).context("cannot copy ldlinux.c32")?;
+    // Syslinux 5+ menu modules need these libraries, which ISOs built with
+    // older releases (4.x) don't ship.
+    for lib in std::fs::read_dir(&modules)?.flatten().map(|e| e.file_name()) {
+        let name = lib.to_string_lossy();
+        if name.starts_with("lib") && name.ends_with(".c32") && !boot_dir.join(&lib).exists() {
+            std::fs::copy(modules.join(&lib), boot_dir.join(&lib))
+                .with_context(|| format!("cannot copy {name}"))?;
+        }
+    }
 
     let syslinux_cfg = boot_dir.join("syslinux.cfg");
     if !syslinux_cfg.exists() {
@@ -332,7 +341,7 @@ pub fn rewrite_iso_label(root: &Path, iso_label: &str, stick_label: &str) -> Res
 }
 
 /// Replace label references in one config. Only occurrences right after a
-/// `label=` or `label ` (any case, optional quote) are touched, so menu titles
+/// `label=`, `label ` or GRUB's ` -l ` (any case, optional quote) are touched, so menu titles
 /// that happen to contain the label stay as they are. Labels with spaces
 /// are also matched in their `\x20`-escaped form, which kernel command lines use.
 pub fn replace_label_refs(text: &str, iso_label: &str, stick_label: &str) -> Option<String> {
@@ -358,7 +367,7 @@ pub fn replace_label_refs(text: &str, iso_label: &str, stick_label: &str) -> Opt
             let end = i + from.len();
             let next = rest[end..].chars().next();
             let token_ends = next.map_or(true, |c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'));
-            if (p.ends_with("label=") || p.ends_with("label ")) && token_ends {
+            if (p.ends_with("label=") || p.ends_with("label ") || p.ends_with(" -l ")) && token_ends {
                 result.push_str(to);
                 any = true;
             } else {
@@ -433,6 +442,11 @@ mod tests {
             replace_label_refs(spaced, "My Distro 1", "MY DISTRO").unwrap(),
             "linux /vmlinuz root=live:LABEL=MY\\x20DISTRO quiet\n"
         );
+    }
+
+    #[test]
+    fn rewrites_grub_short_label_flag() {
+        assert_eq!(replace_label_refs("search -s -l 'MY ISO 1'", "MY ISO 1", "MY ISO").unwrap(), "search -s -l 'MY ISO'");
     }
 
     #[test]
