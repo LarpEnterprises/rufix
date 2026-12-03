@@ -153,9 +153,11 @@ UEFI firmware usually reads only FAT, so an NTFS or exFAT stick gets a 1 MiB FAT
 
 | File in partition | Source | License | Secure Boot |
 |---|---|---|---|
-| `efi/boot/boot{x64,ia32,aa64}.efi` | [pbatard/uefi-ntfs](https://github.com/pbatard/uefi-ntfs) v2.9 (`*_signed.efi`) | GPLv2 | Signed |
-| `efi/rufus/ntfs_{x64,ia32,aa64}.efi` | [pbatard/ntfs-3g](https://github.com/pbatard/ntfs-3g) 1.9 (`*_signed.efi`) | GPLv2 | Signed |
+| `efi/boot/boot{x64,ia32,aa64}.efi` | [pbatard/uefi-ntfs](https://github.com/pbatard/uefi-ntfs) v2.8 (`*_signed.efi`) | GPLv2 | Microsoft UEFI CA 2011 |
+| `efi/rufus/ntfs_{x64,ia32,aa64}.efi` | [pbatard/ntfs-3g](https://github.com/pbatard/ntfs-3g) 1.9 (`*_signed.efi`) | GPLv2 | Microsoft UEFI CA 2011 |
 | `efi/rufus/exfat_{x64,ia32,aa64}.efi` | [pbatard/efifs](https://github.com/pbatard/efifs) v1.13 | GPLv3 | **Not signed**: exFAT + UEFI:NTFS needs Secure Boot off |
+
+The loader is pinned to v2.8 rather than v2.9 on purpose: v2.9's signed loaders carry only a UEFI CA 2023 signature, while the signed NTFS driver is 2011-signed, so that pair would need both CAs trusted by the firmware. The signatures are upstream's (checked with `sbverify --list`); boot is tested in QEMU with Secure Boot off, not under Secure Boot.
 
 Rufix does not ship these binaries. They are downloaded once into `~/.cache/rufix/` and found there even when the write runs under `sudo`/`pkexec`. Writes download them automatically if needed, before the drive is touched. `--uefi-ntfs-img` still overrides everything.
 

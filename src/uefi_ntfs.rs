@@ -11,8 +11,8 @@
 //! SHA-256 every time it is used, and builds the FAT partition image itself
 //! with [`crate::fat12`]. The files are placed where the loader looks for them:
 //!
-//! * `\efi\boot\boot<arch>.efi` — UEFI:NTFS loader (GPLv2, Secure Boot signed)
-//! * `\efi\rufus\ntfs_<arch>.efi` — ntfs-3g UEFI driver (GPLv2, Secure Boot signed)
+//! * `\efi\boot\boot<arch>.efi` — UEFI:NTFS loader (GPLv2, Microsoft UEFI CA 2011 signed)
+//! * `\efi\rufus\ntfs_<arch>.efi` — ntfs-3g UEFI driver (GPLv2, Microsoft UEFI CA 2011 signed)
 //! * `\efi\rufus\exfat_<arch>.efi` — EfiFs exFAT driver (GPLv3, **not** signed,
 //!   so exFAT + UEFI:NTFS needs Secure Boot disabled)
 
@@ -27,7 +27,13 @@ use crate::fat12::build_fat12_image;
 pub const IMAGE_BYTES: u64 = 1024 * 1024;
 pub const IMAGE_LABEL: &str = "UEFI_NTFS";
 
-pub const LOADER_VERSION: &str = "v2.9";
+/// v2.8, not v2.9: v2.9's signed loaders carry only a Microsoft UEFI CA 2023
+/// signature, while the signed ntfs-3g driver carries a UEFI CA 2011 one.
+/// Under Secure Boot that pair needs both CAs in the firmware's db; v2.8 is
+/// 2011-signed like the driver, so it boots wherever the 2011 CA is trusted
+/// (nearly every Secure Boot PC). Move to a 2023-signed loader once a
+/// 2023-signed NTFS driver is available too.
+pub const LOADER_VERSION: &str = "v2.8";
 pub const NTFS_DRIVER_VERSION: &str = "1.9";
 pub const EXFAT_DRIVER_VERSION: &str = "v1.13";
 
@@ -50,12 +56,12 @@ macro_rules! payload {
 
 /// Every file in the UEFI:NTFS partition, pinned by URL and SHA-256.
 pub const PAYLOAD: &[PayloadFile] = &[
-    payload!("bootx64_signed.efi", "https://github.com/pbatard/uefi-ntfs/releases/download/v2.9/",
-        "be0ba052b0a76e0b27e5669b61de36c37502afb5399b53410dc970e042dc2939", "efi/boot/bootx64.efi"),
-    payload!("bootia32_signed.efi", "https://github.com/pbatard/uefi-ntfs/releases/download/v2.9/",
-        "b760f57adb5c2609038d9f880e3294892ec73cc7ea1fdd357298f8946b260145", "efi/boot/bootia32.efi"),
-    payload!("bootaa64_signed.efi", "https://github.com/pbatard/uefi-ntfs/releases/download/v2.9/",
-        "b8746dff0f586363674a5a0e23a70b5e3fad914eb36c6bad47e0b748251289f0", "efi/boot/bootaa64.efi"),
+    payload!("bootx64_signed.efi", "https://github.com/pbatard/uefi-ntfs/releases/download/v2.8/",
+        "5e22e6209ea557fce49cdbab7d06be4fc99e65d45c4fba01da928e763776bb94", "efi/boot/bootx64.efi"),
+    payload!("bootia32_signed.efi", "https://github.com/pbatard/uefi-ntfs/releases/download/v2.8/",
+        "32f7c8cb505ce7b32f560a9c51fe6abe14361823a46cb1541039cb52164769c1", "efi/boot/bootia32.efi"),
+    payload!("bootaa64_signed.efi", "https://github.com/pbatard/uefi-ntfs/releases/download/v2.8/",
+        "2a991a37ddfccd8152b043c3cc507bf578708ffb9f8f4c84c72a919d6c4457e3", "efi/boot/bootaa64.efi"),
     payload!("ntfs_x64_signed.efi", "https://github.com/pbatard/ntfs-3g/releases/download/1.9/",
         "d77e7f1c317a42467d3f7ade7b3e0a20996b9bf541492fbc15d6245d8d46dcac", "efi/rufus/ntfs_x64.efi"),
     payload!("ntfs_ia32_signed.efi", "https://github.com/pbatard/ntfs-3g/releases/download/1.9/",
@@ -127,6 +133,13 @@ fn invoking_user_cache_dir() -> Option<PathBuf> {
     let line = String::from_utf8(out.stdout).ok()?;
     let home = line.trim().split(':').nth(5).filter(|h| !h.is_empty())?;
     Some(PathBuf::from(home).join(".cache").join("rufix").join(payload_id()))
+}
+
+/// Running as root on behalf of another user (`sudo`/`pkexec`).
+fn elevated_for_another_user() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let root = std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0);
+    root && (std::env::var_os("SUDO_UID").is_some() || std::env::var_os("PKEXEC_UID").is_some())
 }
 
 /// Places a payload is looked for, in order. Every one is hash-checked, so
@@ -236,7 +249,6 @@ pub struct PreparedImage {
 impl Drop for PreparedImage {
     fn drop(&mut self) {
         if self.temp {
-            let _ = std::fs::remove_file(&self.path);
             if let Some(dir) = self.path.parent() {
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -249,6 +261,9 @@ impl Drop for PreparedImage {
 /// cannot leave a half-written drive behind.
 pub fn prepare_image(supplied: Option<&Path>, log: &mut dyn FnMut(&str)) -> Result<PreparedImage> {
     let source = resolve_source(supplied);
+    let work = std::env::temp_dir().join(format!("rufix-uefi-ntfs-{}", std::process::id()));
+    // Removes `work` (and any payload downloaded into it) on every exit path.
+    let prepared = PreparedImage { path: work.join("uefi-ntfs.img"), temp: true };
     let payload_dir = match &source {
         ImageSource::Supplied(p) => {
             let len = std::fs::metadata(p).with_context(|| format!("cannot read {}", p.display()))?.len();
@@ -259,16 +274,20 @@ pub fn prepare_image(supplied: Option<&Path>, log: &mut dyn FnMut(&str)) -> Resu
         }
         ImageSource::Payload(dir) => dir.clone(),
         ImageSource::Download => {
-            let dir = user_cache_dir().context("no cache directory (HOME is not set)")?;
+            // Root with the invoking user's HOME kept (`sudo -E`) would leave
+            // root-owned files in that user's cache; use a throwaway dir then.
+            let dir = if elevated_for_another_user() {
+                work.join("payload")
+            } else {
+                user_cache_dir().context("no cache directory (HOME is not set)")?
+            };
             log(&format!("Fetching {} into {}", payload_description(), dir.display()));
             fetch_payload(&dir, log)?;
             dir
         }
     };
     let image = build_image(&payload_dir)?;
-    let work = std::env::temp_dir().join(format!("rufix-uefi-ntfs-{}", std::process::id()));
     std::fs::create_dir_all(&work)?;
-    let prepared = PreparedImage { path: work.join("uefi-ntfs.img"), temp: true };
     std::fs::write(&prepared.path, image)?;
     Ok(prepared)
 }

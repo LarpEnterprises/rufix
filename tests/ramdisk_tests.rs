@@ -729,3 +729,31 @@ fn ramdisk_uefi_ntfs_partition_boots_ntfs_in_qemu() {
         Err(log) => panic!("{marker} never appeared on the QEMU console:\n{log}"),
     }
 }
+
+/// Format-only jobs (boot selection "UEFI:NTFS", or an image given) also get
+/// the automatically built partition.
+#[test]
+#[ignore]
+fn ramdisk_format_only_builds_uefi_ntfs_partition() {
+    require_root!();
+    let expected = rufix::uefi_ntfs::build_image(&uefi_ntfs_payload()).unwrap();
+    let disk = RamDisk::new(GIB);
+    for (scheme, fs) in [(PartitionScheme::Gpt, FileSystem::Ntfs), (PartitionScheme::Mbr, FileSystem::Exfat)] {
+        let opts = FormatOnlyOptions {
+            device: disk.device(),
+            scheme,
+            filesystem: fs,
+            cluster_size: ClusterSize::Default,
+            label: "RUFIX".into(),
+            use_uefi_ntfs: true,
+            uefi_ntfs_img: None,
+            advanced_format: AdvancedFormatOptions::default(),
+            dry_run: false,
+        };
+        format_drive_only(&opts).unwrap_or_else(|e| panic!("{scheme:?}/{fs:?}: {e:#}"));
+        assert_no_leftover_uefi_ntfs_temp();
+        check_fs(&disk.part(1), fs);
+        assert_eq!(read_prefix(&disk.part(2), expected.len()), expected, "{scheme:?}/{fs:?}: partition 2");
+        run("fsck.fat", &["-n", &disk.part(2)]);
+    }
+}
