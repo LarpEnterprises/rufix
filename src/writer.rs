@@ -1033,6 +1033,11 @@ pub(crate) fn mount_partition(part_path: &str, mount_dir: &Path, fs: FileSystem)
                 format!("`mount` failed ({mount_err}); ntfs-3g fallback also failed")
             })
         }
+        Err(mount_err) if fs == FileSystem::Exfat => {
+            run_checked("mount.exfat-fuse", &[part_path, &mountpoint]).with_context(|| {
+                format!("`mount` failed ({mount_err}); mount.exfat-fuse fallback also failed")
+            })
+        }
         Err(e) => Err(e),
     }
 }

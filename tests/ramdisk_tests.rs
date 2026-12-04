@@ -195,10 +195,13 @@ impl Mounted {
             .args(["-t", mount_fs_type(fs), part, target])
             .status()
             .is_ok_and(|s| s.success());
-        // Kernels without ntfs3 (CI's): fall back to ntfs-3g, like the writer does.
+        // Kernels without ntfs3/exfat (CI's): fall back to FUSE helpers, like the writer does.
         if !mounted {
-            assert_eq!(fs, FileSystem::Ntfs, "cannot mount {part} as {fs:?}");
-            run("ntfs-3g", &[part, target]);
+            match fs {
+                FileSystem::Ntfs => run("ntfs-3g", &[part, target]),
+                FileSystem::Exfat => run("mount.exfat-fuse", &[part, target]),
+                _ => panic!("cannot mount {part} as {fs:?}"),
+            };
         }
         Self { path }
     }
