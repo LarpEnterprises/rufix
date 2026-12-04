@@ -190,7 +190,16 @@ impl Mounted {
     fn new(part: &str, fs: FileSystem, under: &Path) -> Self {
         let path = under.join(format!("mnt-{}", COUNTER.fetch_add(1, Ordering::SeqCst)));
         std::fs::create_dir_all(&path).unwrap();
-        run("mount", &["-t", mount_fs_type(fs), part, path.to_str().unwrap()]);
+        let target = path.to_str().unwrap();
+        let mounted = Command::new(find_binary("mount"))
+            .args(["-t", mount_fs_type(fs), part, target])
+            .status()
+            .is_ok_and(|s| s.success());
+        // Kernels without ntfs3 (CI's): fall back to ntfs-3g, like the writer does.
+        if !mounted {
+            assert_eq!(fs, FileSystem::Ntfs, "cannot mount {part} as {fs:?}");
+            run("ntfs-3g", &[part, target]);
+        }
         Self { path }
     }
 }
