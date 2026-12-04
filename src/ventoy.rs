@@ -1,0 +1,789 @@
+//! Ventoy bootable multi-ISO USB creator and integrity verifier.
+//!
+//! Fetches the latest official Ventoy Linux release tarball from GitHub
+//! (`ventoy/Ventoy`), verifies its SHA-256 against `sha256.txt`, runs
+//! `Ventoy2Disk.sh` against the target block device, optionally reformats
+//! partition 1 to the chosen Ventoy-supported filesystem (exFAT, NTFS, FAT32,
+//! UDF, ext2/3/4), copies selected bootable image files, and verifies both
+//! copied file SHA-256 hashes (via unmount + read-only remount) and partition
+//! filesystem integrity.
+
+use anyhow::{bail, Context, Result};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use crate::devices::{format_bytes, refuse_system_device, BlockDevice};
+use crate::options::{ClusterSize, FileSystem, PartitionScheme};
+use crate::rules::check_ventoy_images_fit_device;
+use crate::verify::verify_partition_fs;
+use crate::writer::{
+    ensure_root, find_binary, format_partition, mount_partition, mount_with_cleanup,
+    mounted_devices, partition_path, sanitize_volume_label, unmount_child_partitions,
+    unmount_retrying, wait_for_partition_node, ProgressCallback, WriteProgress, WriteStep,
+};
+
+/// Base URL for official Ventoy GitHub releases.
+pub const VENTOY_RELEASES_URL: &str = "https://github.com/ventoy/Ventoy/releases";
+
+/// Official Ventoy-supported bootable image file extensions (case-insensitive).
+///
+/// Per Ventoy documentation: ISO, WIM, IMG, VHD, VHDX, and EFI files.
+pub const SUPPORTED_EXTENSIONS: &[&str] = &["iso", "wim", "img", "vhd", "vhdx", "efi"];
+
+/// Options for flashing Ventoy and copying bootable images onto a drive.
+#[derive(Debug, Clone)]
+pub struct VentoyOptions {
+    pub device: BlockDevice,
+    pub scheme: PartitionScheme,
+    pub filesystem: FileSystem,
+    pub label: String,
+    /// Enable Secure Boot support (`Ventoy2Disk.sh -s` vs `-S`).
+    pub secure_boot: bool,
+    /// Bootable images to copy to the Ventoy data partition after installation.
+    pub images: Vec<PathBuf>,
+    pub dry_run: bool,
+}
+
+/// Extracted Ventoy release directory (cleaned up on drop when temporary).
+pub struct VentoyBundle {
+    pub version: String,
+    pub dir: PathBuf,
+    temp_dir: Option<PathBuf>,
+}
+
+impl Drop for VentoyBundle {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.temp_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// True if `path` has a Ventoy-supported image extension
+/// (`.iso`, `.wim`, `.img`, `.vhd`, `.vhdx`, `.efi`).
+pub fn is_supported_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            let lower = e.to_ascii_lowercase();
+            SUPPORTED_EXTENSIONS.contains(&lower.as_str())
+        })
+        .unwrap_or(false)
+}
+
+/// Human-readable list of supported extensions for error messages and UI hints.
+pub fn supported_extensions_display() -> String {
+    SUPPORTED_EXTENSIONS
+        .iter()
+        .map(|ext| format!(".{ext}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Validate a list of Ventoy image paths: each must exist, be a regular file,
+/// have a Ventoy-supported extension, and have a unique filename (since all
+/// images are copied into the Ventoy partition root).
+pub fn validate_ventoy_image_paths(paths: &[PathBuf]) -> Result<Vec<(PathBuf, String, u64)>> {
+    let mut seen_names = HashSet::new();
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !is_supported_image(path) {
+            bail!(
+                "Unsupported file format '{}': Ventoy only accepts {} images.",
+                path.display(),
+                supported_extensions_display()
+            );
+        }
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("cannot read Ventoy image '{}'", path.display()))?;
+        if !meta.is_file() {
+            bail!("'{}' is not a regular file.", path.display());
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .with_context(|| format!("invalid image filename '{}'", path.display()))?
+            .to_string();
+        let lower_name = name.to_ascii_lowercase();
+        if !seen_names.insert(lower_name) {
+            bail!("Duplicate Ventoy image filename '{name}': two selected files have the same name.");
+        }
+        out.push((path.clone(), name, meta.len()));
+    }
+    Ok(out)
+}
+
+/// Parse Ventoy's `sha256.txt` for `asset_name` and return its lowercase hex SHA-256.
+pub fn parse_sha256_txt(contents: &str, asset_name: &str) -> Option<String> {
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        if name == asset_name
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Resolve the latest Ventoy release version from GitHub (`releases/latest`),
+/// or return `RUFIX_VENTOY_VERSION` when overridden.
+pub fn resolve_latest_version() -> Result<String> {
+    if let Ok(override_ver) = std::env::var("RUFIX_VENTOY_VERSION") {
+        let v = override_ver.trim().trim_start_matches('v').to_string();
+        if !v.is_empty() {
+            return Ok(v);
+        }
+    }
+    let latest_url = format!("{VENTOY_RELEASES_URL}/latest");
+    let out = Command::new(find_binary("curl"))
+        .args([
+            "--proto",
+            "=https",
+            "-fsSL",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{url_effective}",
+            &latest_url,
+        ])
+        .output()
+        .context("failed to run `curl` to check latest Ventoy release")?;
+    if !out.status.success() {
+        bail!(
+            "could not reach Ventoy releases ({}): {}",
+            latest_url,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let effective = String::from_utf8_lossy(&out.stdout).trim().trim_end_matches('/').to_string();
+    let tag = effective.rsplit('/').next().unwrap_or("");
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    if version.is_empty() || !version.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        bail!("unexpected Ventoy release redirect URL: {effective}");
+    }
+    Ok(version.to_string())
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn ventoy_cache_dir(version: &str) -> Option<PathBuf> {
+    // Under sudo/pkexec, reuse the invoking user's cache when possible so
+    // Ventoy doesn't need to be downloaded repeatedly.
+    if let Ok(uid) = std::env::var("PKEXEC_UID").or_else(|_| std::env::var("SUDO_UID")) {
+        if let Ok(out) = Command::new("getent").args(["passwd", uid.trim()]).output() {
+            if out.status.success() {
+                if let Some(home) = String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .split(':')
+                    .nth(5)
+                    .filter(|h| !h.is_empty())
+                {
+                    return Some(PathBuf::from(home).join(".cache/rufix/ventoy").join(version));
+                }
+            }
+        }
+    }
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(base.join("rufix/ventoy").join(version))
+}
+
+fn download_https(url: &str, dest: &Path) -> Result<()> {
+    let dest_str = dest.to_string_lossy().to_string();
+    let out = Command::new(find_binary("curl"))
+        .args([
+            "--proto",
+            "=https",
+            "-fsSL",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "15",
+            "-o",
+            &dest_str,
+            url,
+        ])
+        .output()
+        .with_context(|| format!("failed to run `curl` for {url}"))?;
+    if !out.status.success() {
+        bail!(
+            "failed to download {url}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Download (or reuse cached) Ventoy Linux release tarball, verify its SHA-256
+/// against Ventoy's `sha256.txt`, and extract it into a temporary directory.
+pub fn fetch_or_cached_ventoy(
+    version_override: Option<&str>,
+    progress: ProgressCallback<'_>,
+) -> Result<VentoyBundle> {
+    if let Ok(dir) = std::env::var("RUFIX_VENTOY_DIR") {
+        let dir = PathBuf::from(dir);
+        if dir.join("Ventoy2Disk.sh").is_file() {
+            return Ok(VentoyBundle {
+                version: version_override.unwrap_or("local").to_string(),
+                dir,
+                temp_dir: None,
+            });
+        }
+    }
+
+    progress(WriteProgress::Phase(
+        "Resolving latest Ventoy release".into(),
+    ));
+    let version = match version_override {
+        Some(v) => v.trim().trim_start_matches('v').to_string(),
+        None => resolve_latest_version()?,
+    };
+
+    let asset_name = format!("ventoy-{version}-linux.tar.gz");
+    let tag = format!("v{version}");
+    let sha_url = format!("{VENTOY_RELEASES_URL}/download/{tag}/sha256.txt");
+    let tarball_url = format!("{VENTOY_RELEASES_URL}/download/{tag}/{asset_name}");
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "rufix-ventoy-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&work_dir)?;
+
+    let cache_dir = ventoy_cache_dir(&version);
+    let cached_tarball = cache_dir.as_ref().map(|d| d.join(&asset_name));
+    let cached_sha = cache_dir.as_ref().map(|d| d.join("sha256.txt"));
+
+    // Always download or read sha256.txt and verify the tarball against it.
+    let sha_path = work_dir.join("sha256.txt");
+    if let Some(c_sha) = cached_sha.as_ref().filter(|p| p.is_file()) {
+        std::fs::copy(c_sha, &sha_path)?;
+    } else {
+        download_https(&sha_url, &sha_path)?;
+    }
+    let sha_contents = std::fs::read_to_string(&sha_path)?;
+    let expected_sha = parse_sha256_txt(&sha_contents, &asset_name)
+        .with_context(|| format!("could not find SHA-256 for {asset_name} in sha256.txt"))?;
+
+    let tarball_path = work_dir.join(&asset_name);
+    let mut have_valid_cache = false;
+    if let Some(c_tar) = cached_tarball.as_ref().filter(|p| p.is_file()) {
+        if sha256_file(c_tar).ok().as_deref() == Some(expected_sha.as_str()) {
+            progress(WriteProgress::Phase(format!(
+                "Using cached Ventoy v{version} (SHA-256 verified)"
+            )));
+            std::fs::copy(c_tar, &tarball_path)?;
+            have_valid_cache = true;
+        }
+    }
+
+    if !have_valid_cache {
+        progress(WriteProgress::Phase(format!(
+            "Downloading Ventoy v{version} ({asset_name})"
+        )));
+        download_https(&tarball_url, &tarball_path)?;
+        let actual_sha = sha256_file(&tarball_path)?;
+        if actual_sha != expected_sha {
+            bail!(
+                "Ventoy tarball SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+            );
+        }
+        // Best-effort cache write (non-fatal if unwritable).
+        if let Some(dir) = &cache_dir {
+            if std::fs::create_dir_all(dir).is_ok() {
+                let _ = std::fs::copy(&tarball_path, dir.join(&asset_name));
+                let _ = std::fs::copy(&sha_path, dir.join("sha256.txt"));
+            }
+        }
+    }
+
+    progress(WriteProgress::Phase(format!(
+        "Extracting Ventoy v{version}"
+    )));
+    let extract_dir = work_dir.join("extract");
+    std::fs::create_dir_all(&extract_dir)?;
+    let status = Command::new(find_binary("tar"))
+        .args([
+            "-xzf",
+            &tarball_path.to_string_lossy(),
+            "-C",
+            &extract_dir.to_string_lossy(),
+        ])
+        .status()
+        .context("failed to run `tar` to extract Ventoy")?;
+    if !status.success() {
+        bail!("`tar` failed to extract Ventoy archive");
+    }
+
+    let script_dir = std::fs::read_dir(&extract_dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.join("Ventoy2Disk.sh").is_file())
+        .or_else(|| {
+            extract_dir
+                .join("Ventoy2Disk.sh")
+                .is_file()
+                .then_some(extract_dir.clone())
+        })
+        .context("extracted Ventoy archive did not contain Ventoy2Disk.sh")?;
+
+    Ok(VentoyBundle {
+        version,
+        dir: script_dir,
+        temp_dir: Some(work_dir),
+    })
+}
+
+/// Build the human-readable execution plan for a Ventoy flash job.
+pub fn build_ventoy_plan(opts: &VentoyOptions) -> Vec<WriteStep> {
+    let mut steps = Vec::new();
+    let label = sanitize_volume_label(&opts.label, opts.filesystem);
+    let scheme_flag = match opts.scheme {
+        PartitionScheme::Gpt => "GPT (-g)",
+        _ => "MBR",
+    };
+    let sb_flag = if opts.secure_boot {
+        "Secure Boot enabled (-s)"
+    } else {
+        "Secure Boot disabled (-S)"
+    };
+
+    steps.push(WriteStep {
+        title: "Verify target & capacity".into(),
+        detail: format!(
+            "{} ({}) — {} image(s) queued",
+            opts.device.path,
+            format_bytes(opts.device.size_bytes),
+            opts.images.len()
+        ),
+    });
+    steps.push(WriteStep {
+        title: "Fetch & verify latest Ventoy".into(),
+        detail: "Download official Ventoy Linux release from GitHub and verify SHA-256".into(),
+    });
+    steps.push(WriteStep {
+        title: "Flash Ventoy bootloader & partitions".into(),
+        detail: format!(
+            "Ventoy2Disk.sh -I ({scheme_flag}, {sb_flag}, label '{label}') on {}",
+            opts.device.path
+        ),
+    });
+    if opts.filesystem != FileSystem::Exfat {
+        steps.push(WriteStep {
+            title: "Format Ventoy data partition".into(),
+            detail: format!(
+                "Reformat {} as {} (label '{label}'), keeping VTOYEFI intact",
+                partition_path(&opts.device.path, 1),
+                opts.filesystem.display_name(opts.device.size_bytes)
+            ),
+        });
+    }
+    if !opts.images.is_empty() {
+        let total: u64 = opts
+            .images
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .sum();
+        steps.push(WriteStep {
+            title: "Copy & SHA-256 verify bootable images".into(),
+            detail: format!(
+                "Copy {} image(s) ({}) to Ventoy partition, remount read-only, and verify SHA-256",
+                opts.images.len(),
+                format_bytes(total)
+            ),
+        });
+    }
+    steps.push(WriteStep {
+        title: "Verify filesystem integrity".into(),
+        detail: format!(
+            "Run read-only fsck on {} and VTOYEFI ({})",
+            partition_path(&opts.device.path, 1),
+            partition_path(&opts.device.path, 2)
+        ),
+    });
+    steps
+}
+
+/// Build the exact `Ventoy2Disk.sh` argument list for `opts`.
+pub fn ventoy2disk_args(opts: &VentoyOptions) -> Vec<String> {
+    let label = sanitize_volume_label(&opts.label, opts.filesystem);
+    let mut args = vec!["-I".to_string()];
+    if opts.scheme == PartitionScheme::Gpt {
+        args.push("-g".to_string());
+    }
+    if opts.secure_boot {
+        args.push("-s".to_string());
+    } else {
+        args.push("-S".to_string());
+    }
+    if !label.is_empty() {
+        args.push("-L".to_string());
+        args.push(label);
+    }
+    args.push(opts.device.path.clone());
+    args
+}
+
+/// Copy `src` to `dst` while computing the SHA-256 of the source stream and
+/// reporting fractional progress.
+fn copy_and_hash(
+    src: &Path,
+    dst: &Path,
+    bytes_done_before: u64,
+    total_bytes: u64,
+    display_name: &str,
+    progress: ProgressCallback<'_>,
+) -> Result<String> {
+    let mut reader = File::open(src).with_context(|| format!("cannot open {}", src.display()))?;
+    let mut writer =
+        File::create(dst).with_context(|| format!("cannot create {}", dst.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut copied = 0u64;
+
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+        copied += n as u64;
+        if total_bytes > 0 {
+            let frac = ((bytes_done_before + copied) as f64 / total_bytes as f64).clamp(0.0, 1.0);
+            progress(WriteProgress::Progress {
+                fraction: frac,
+                detail: format!("Copying {display_name} ({})", format_bytes(copied)),
+            });
+        }
+    }
+    writer.sync_all()?;
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Flash Ventoy onto `opts.device`, optionally reformat partition 1, copy
+/// selected bootable images, and verify full SHA-256 + filesystem integrity.
+pub fn execute_ventoy_with_progress(
+    opts: &VentoyOptions,
+    progress: ProgressCallback<'_>,
+) -> Result<()> {
+    if opts.device.has_system_mount {
+        bail!(
+            "REFUSED: {} contains a mounted system filesystem (/, /boot, /home, etc.)",
+            opts.device.path
+        );
+    }
+    if opts.device.read_only {
+        bail!("REFUSED: {} is read-only.", opts.device.path);
+    }
+    refuse_system_device(&opts.device.path)?;
+
+    if opts.scheme == PartitionScheme::SuperFloppyDisk {
+        bail!("Ventoy does not support Super Floppy Disk; choose MBR or GPT.");
+    }
+    if opts.filesystem == FileSystem::Fat16 {
+        bail!("Ventoy does not support FAT16; choose exFAT, NTFS, FAT32, UDF, or ext2/3/4.");
+    }
+
+    let validated_images = validate_ventoy_image_paths(&opts.images)?;
+    let size_pairs: Vec<(String, u64)> = validated_images
+        .iter()
+        .map(|(_, name, size)| (name.clone(), *size))
+        .collect();
+    check_ventoy_images_fit_device(&size_pairs, opts.device.size_bytes, opts.filesystem)?;
+
+    let plan = build_ventoy_plan(opts);
+    if opts.dry_run {
+        println!("[DRY RUN] Planned Ventoy operations (no disk writes performed):");
+        for (i, step) in plan.iter().enumerate() {
+            println!("  {}. {} — {}", i + 1, step.title, step.detail);
+        }
+        return Ok(());
+    }
+
+    ensure_root()?;
+
+    let bundle = fetch_or_cached_ventoy(None, progress)?;
+
+    if !mounted_devices(&opts.device).is_empty() {
+        progress(WriteProgress::Phase("Unmounting existing partitions".into()));
+        unmount_child_partitions(&opts.device)?;
+    }
+
+    progress(WriteProgress::Phase(format!(
+        "Flashing Ventoy v{} onto {}",
+        bundle.version, opts.device.path
+    )));
+    let script_args = ventoy2disk_args(opts);
+    let mut child = Command::new(find_binary("sh"))
+        .arg("Ventoy2Disk.sh")
+        .args(&script_args)
+        .current_dir(&bundle.dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to spawn Ventoy2Disk.sh in {}", bundle.dir.display()))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        // Ventoy2Disk.sh prompts twice ("Continue? (y/n)" and double-check).
+        let _ = stdin.write_all(b"y\ny\n");
+    }
+    let output = child
+        .wait_with_output()
+        .context("failed while waiting for Ventoy2Disk.sh")?;
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "Ventoy2Disk.sh exited with {}:\n{}\n{}",
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        );
+    }
+
+    let part1 = partition_path(&opts.device.path, 1);
+    let part2 = partition_path(&opts.device.path, 2);
+    wait_for_partition_node(&part1, Duration::from_secs(10))?;
+    wait_for_partition_node(&part2, Duration::from_secs(10))?;
+
+    if opts.filesystem != FileSystem::Exfat {
+        let label = sanitize_volume_label(&opts.label, opts.filesystem);
+        progress(WriteProgress::Phase(format!(
+            "Reformatting {} as {}",
+            part1,
+            opts.filesystem.display_name(opts.device.size_bytes)
+        )));
+        format_partition(
+            &part1,
+            opts.filesystem,
+            &label,
+            ClusterSize::Default,
+            opts.device.sector_size,
+            true,
+        )?;
+    }
+
+    if !validated_images.is_empty() {
+        let total_bytes: u64 = validated_images.iter().map(|(_, _, s)| *s).sum();
+        let mut expected_hashes: Vec<(String, String)> = Vec::with_capacity(validated_images.len());
+
+        progress(WriteProgress::Phase(format!(
+            "Copying {} bootable image(s) to Ventoy partition",
+            validated_images.len()
+        )));
+        mount_with_cleanup(&part1, opts.filesystem, |mount_dir| {
+            let mut done = 0u64;
+            for (src_path, file_name, size) in &validated_images {
+                let dst = mount_dir.join(file_name);
+                let digest =
+                    copy_and_hash(src_path, &dst, done, total_bytes, file_name, progress)?;
+                done += *size;
+                expected_hashes.push((file_name.clone(), digest));
+            }
+            let _ = Command::new(find_binary("sync")).status();
+            Ok(())
+        })?;
+
+        // Remount read-only (drops mount cache) and verify SHA-256 of every
+        // copied image directly from the Ventoy partition.
+        progress(WriteProgress::Phase(
+            "Verifying SHA-256 integrity of copied images".into(),
+        ));
+        let verify_dir = std::env::temp_dir().join(format!(
+            "rufix-ventoy-verify-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&verify_dir)?;
+        let mount_res = mount_partition(&part1, &verify_dir, opts.filesystem);
+        let verify_res = if let Err(e) = mount_res {
+            Err(e)
+        } else {
+            let mut inner_res = Ok(());
+            for (file_name, expected_sha) in &expected_hashes {
+                let target_file = verify_dir.join(file_name);
+                match sha256_file(&target_file) {
+                    Ok(actual_sha) if actual_sha == *expected_sha => {
+                        progress(WriteProgress::Phase(format!(
+                            "Verified {file_name} (SHA-256 OK)"
+                        )));
+                    }
+                    Ok(actual_sha) => {
+                        inner_res = Err(anyhow::anyhow!(
+                            "Integrity verification failed for '{file_name}': expected SHA-256 {expected_sha}, got {actual_sha}"
+                        ));
+                        break;
+                    }
+                    Err(e) => {
+                        inner_res = Err(e);
+                        break;
+                    }
+                }
+            }
+            let umount_res = unmount_retrying(&verify_dir);
+            inner_res.and(umount_res)
+        };
+        let _ = std::fs::remove_dir(&verify_dir);
+        verify_res?;
+    }
+
+    progress(WriteProgress::Phase(
+        "Verifying Ventoy partition filesystems".into(),
+    ));
+    let fs_report = verify_partition_fs(&part1, opts.filesystem)?;
+    if !fs_report.passed {
+        bail!(
+            "Filesystem integrity check failed on {}: {}",
+            part1,
+            fs_report.output.trim()
+        );
+    }
+    let efi_report = verify_partition_fs(&part2, FileSystem::Fat16)?;
+    if !efi_report.passed {
+        bail!(
+            "VTOYEFI filesystem check failed on {}: {}",
+            part2,
+            efi_report.output.trim()
+        );
+    }
+
+    progress(WriteProgress::Phase(format!(
+        "Ventoy v{} flashed and verified on {}",
+        bundle.version, opts.device.path
+    )));
+    Ok(())
+}
+
+pub fn execute_ventoy(opts: &VentoyOptions) -> Result<()> {
+    execute_ventoy_with_progress(opts, &mut |_| {})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supported_extensions_filter_matches_ventoy_docs() {
+        for ok in [
+            "ubuntu-24.04.iso",
+            "WIN11.ISO",
+            "boot.wim",
+            "raspi.img",
+            "windows.vhd",
+            "disk.VHDX",
+            "shell.efi",
+        ] {
+            assert!(is_supported_image(Path::new(ok)), "should accept {ok}");
+        }
+        for bad in [
+            "notes.txt",
+            "archive.zip",
+            "archive.tar.gz",
+            "setup.exe",
+            "document.pdf",
+            "no_extension",
+        ] {
+            assert!(!is_supported_image(Path::new(bad)), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn parses_ventoy_sha256_txt() {
+        let sample = "\
+7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9  ventoy-1.1.19-linux.tar.gz
+3ef9d79c62c266f1eaadcd992b7c60fd77f2ec317e47a1fe1ad5359eb8685cc3  ventoy-1.1.19-livecd.iso
+";
+        assert_eq!(
+            parse_sha256_txt(sample, "ventoy-1.1.19-linux.tar.gz").as_deref(),
+            Some("7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9")
+        );
+        assert_eq!(parse_sha256_txt(sample, "missing.tar.gz"), None);
+    }
+
+    #[test]
+    fn ventoy2disk_args_match_scheme_secure_boot_and_label() {
+        let dev = BlockDevice {
+            name: "sdb".into(),
+            path: "/dev/sdb".into(),
+            size_bytes: 32 * crate::options::GIB,
+            model: "USB".into(),
+            vendor: "Test".into(),
+            transport: "usb".into(),
+            removable: true,
+            is_usb: true,
+            sector_size: 512,
+            label: None,
+            read_only: false,
+            has_system_mount: false,
+            partitions: Vec::new(),
+        };
+        let opts = VentoyOptions {
+            device: dev,
+            scheme: PartitionScheme::Gpt,
+            filesystem: FileSystem::Exfat,
+            label: "MY_VENTOY".into(),
+            secure_boot: true,
+            images: Vec::new(),
+            dry_run: true,
+        };
+        assert_eq!(
+            ventoy2disk_args(&opts),
+            vec!["-I", "-g", "-s", "-L", "MY_VENTOY", "/dev/sdb"]
+        );
+    }
+
+    #[test]
+    fn validate_ventoy_image_paths_rejects_unsupported_and_duplicates() {
+        let dir = std::env::temp_dir().join(format!("rufix-vtest-{}", std::process::id()));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let bad = dir.join("readme.txt");
+        let iso1 = dir.join("linux.iso");
+        let iso2 = sub.join("linux.iso");
+        std::fs::write(&bad, b"hello").unwrap();
+        std::fs::write(&iso1, b"iso1").unwrap();
+        std::fs::write(&iso2, b"iso2").unwrap();
+
+        assert!(validate_ventoy_image_paths(&[bad]).is_err());
+        assert!(validate_ventoy_image_paths(&[iso1.clone(), iso2]).is_err());
+        let ok = validate_ventoy_image_paths(&[iso1]).unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].1, "linux.iso");
+        assert_eq!(ok[0].2, 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

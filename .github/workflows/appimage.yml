@@ -242,12 +242,13 @@ jobs:
           # FreeDOS, ReactOS, Grub4DOS, GRUB 2 and Syslinux 4/6 drives, made with the
           # bundled tools, each booted on SeaBIOS. The pinned upstream files are
           # fetched (hash-checked) as the runner user; the tests find them under sudo.
-          sudo apt-get install -y --no-install-recommends ntfs-3g
+          sudo apt-get install -y --no-install-recommends ntfs-3g exfatprogs exfat-fuse
           APPIMAGE_EXTRACT_AND_RUN=1 "$(ls dist/*.AppImage)" --cli boot-files fetch
           mkdir -p /tmp/rufix-failed-boots
           sudo RUFIX_TEST_KEEP_FAILED=/tmp/rufix-failed-boots /tmp/squashfs-root/usr/bin/ramdisk_tests \
             --ignored --test-threads=1 --nocapture \
-            freedos reactos grub4dos grub2_boots syslinux6 syslinux4 standalone
+            freedos reactos grub4dos grub2_boots syslinux6 syslinux4 standalone \
+            ramdisk_ventoy_flashes_and_verifies_random_iso ramdisk_oversize_image_refused_before_touching_disk
 
       - name: Upload drive images that failed to boot
         if: failure()
