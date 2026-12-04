@@ -11,18 +11,21 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    actions, div, prelude::*, px, size, App, Application, Bounds, ClickEvent, Context, CursorStyle,
-    Div, ElementId, FocusHandle, FontWeight, Hsla, KeyDownEvent, PathPromptOptions, Render,
+    actions, div, point, prelude::*, px, size, App, Application, Bounds, ClickEvent, Context,
+    CursorStyle, Div, ElementId, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Render, ScrollHandle,
     SharedString, Timer, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
-use rufix::devices::{format_bytes, list_devices, BlockDevice};
+use rufix::devices::{format_bytes, list_devices, BlockDevice, BlockDeviceMonitor};
 use rufix::download::{self as dl, Arch as DlArch, Release};
 use rufix::hash::compute_all_checksums;
 use rufix::iso::{inspect_iso, IsoReport};
+use rufix::notify::{send_notification, Urgency};
 use rufix::options::{
     Architecture, BadBlocksPasses, BootSelection, ClusterSize, FileSystem, ImageOption,
     PartitionScheme, TargetSystem, WriteMode, GIB,
 };
+use rufix::ventoy::supported_extensions_display;
 
 use crate::components::{self, ButtonKind};
 use crate::state::{GuiState, WueOpenOrigin, SILENT_ACK_LABELS};
@@ -54,8 +57,12 @@ pub struct RufixApp {
     modal_focus: FocusHandle,
     demo_mode: bool,
     scan_in_flight: bool,
+    rescan_pending: bool,
     wue_expanded: bool,
     show_plan: bool,
+    body_scroll: ScrollHandle,
+    scrollbar_drag: Option<(f32, f32)>,
+    _device_monitor: Option<BlockDeviceMonitor>,
 }
 
 impl RufixApp {
@@ -72,13 +79,18 @@ impl RufixApp {
             modal_focus: cx.focus_handle(),
             demo_mode,
             scan_in_flight: false,
+            rescan_pending: false,
             wue_expanded: false,
             show_plan: false,
+            body_scroll: ScrollHandle::new(),
+            scrollbar_drag: None,
+            _device_monitor: None,
         };
         if app.demo_mode {
             app.seed_demo(variant.as_deref());
         } else {
             app.spawn_device_scan(cx);
+            app.start_usb_hotplug_monitor(cx);
         }
         app
     }
@@ -111,11 +123,24 @@ impl RufixApp {
     // -----------------------------------------------------------------
 
     fn spawn_device_scan(&mut self, cx: &mut Context<Self>) {
-        if self.demo_mode || self.scan_in_flight {
+        self.spawn_device_scan_inner(false, cx);
+    }
+
+    fn spawn_device_scan_inner(&mut self, from_hotplug: bool, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            return;
+        }
+        if self.scan_in_flight {
+            if from_hotplug {
+                self.rescan_pending = true;
+            }
             return;
         }
         self.scan_in_flight = true;
-        self.state.status_message = "Scanning drives…".to_string();
+        if !from_hotplug {
+            self.state.status_message = "Scanning drives…".to_string();
+            cx.notify();
+        }
         let include_usb_hard_drives = self.state.config.advanced_drive.list_usb_hard_drives;
         cx.spawn(async move |this, cx| {
             let devices = cx
@@ -123,19 +148,105 @@ impl RufixApp {
                 .await;
             this.update(cx, |view, cx| {
                 view.scan_in_flight = false;
+                let mut should_notify = !from_hotplug;
                 match devices {
-                    Ok(devices) => view.state.refresh_devices(devices),
+                    Ok(devices) => {
+                        if from_hotplug {
+                            should_notify = view.state.refresh_devices_hotplug(devices);
+                        } else {
+                            view.state.refresh_devices(devices);
+                        }
+                    }
                     Err(error) => {
-                        view.state.status_message = "Could not list block devices.".to_string();
-                        view.state.push_log(format!("lsblk error: {error:#}"));
+                        if !from_hotplug {
+                            view.state.status_message = "Could not list block devices.".to_string();
+                            view.state.push_log(format!("lsblk error: {error:#}"));
+                        }
                     }
                 }
+                if view.rescan_pending {
+                    view.rescan_pending = false;
+                    view.spawn_device_scan_inner(true, cx);
+                }
+                if should_notify {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Listen to kernel/udev block device events via `udevadm monitor` with
+    /// ~0% idle CPU and instant wakeup on USB plug/unplug.
+    fn start_usb_hotplug_monitor(&mut self, cx: &mut Context<Self>) {
+        match BlockDeviceMonitor::start(Duration::from_millis(250)) {
+            Ok(monitor) => {
+                let rx = monitor.receiver();
+                self._device_monitor = Some(monitor);
+                cx.spawn(async move |this, cx| loop {
+                    let rx_clone = rx.clone();
+                    let event = cx
+                        .background_spawn(async move {
+                            rx_clone.lock().ok().and_then(|guard| guard.recv().ok())
+                        })
+                        .await;
+                    if event.is_none() {
+                        break;
+                    }
+                    let alive = this.update(cx, |view, cx| {
+                        // Ignore udev churn caused by our own flashing steps.
+                        if !view.state.is_running {
+                            view.spawn_device_scan_inner(true, cx);
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.state
+                    .push_log(format!("USB auto-detection unavailable: {err:#}"));
+            }
+        }
+    }
+
+    fn choose_ventoy_images(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Select Ventoy bootable images (.iso, .wim, .img, .vhd, .vhdx, .efi)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let paths = match receiver.await {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => paths,
+                Ok(Ok(_)) => return,
+                Ok(Err(error)) => {
+                    this.update(cx, |view, cx| {
+                        view.state
+                            .push_log(format!("Ventoy image picker error: {error}"));
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+                Err(_) => return,
+            };
+            this.update(cx, |view, cx| {
+                view.state.add_ventoy_images(paths);
                 cx.notify();
             })
             .ok();
         })
         .detach();
-        cx.notify();
     }
 
     // -----------------------------------------------------------------
@@ -204,9 +315,13 @@ impl RufixApp {
                         });
                     }
                     Err(error) => {
-                        view.state.set_iso_error(format!("{error:#}"));
+                        let msg = format!("{error:#}");
+                        view.state.set_iso_error(msg.clone());
                         view.state
                             .push_log(format!("ISO inspect failed: {}", path.display()));
+                        if !view.demo_mode {
+                            send_notification("Rufix — Image Error", msg, Urgency::Critical);
+                        }
                     }
                 }
                 cx.notify();
@@ -374,6 +489,13 @@ impl RufixApp {
                             view.state.push_log(format!("SHA-256 {} ({verdict})", verified.sha256));
                             view.state.status_message = format!("Downloaded {}", verified.path.display());
                             view.state.download.finish(None);
+                            if !view.demo_mode {
+                                send_notification(
+                                    "Rufix — Download Complete",
+                                    format!("Saved {}", verified.path.display()),
+                                    Urgency::Normal,
+                                );
+                            }
                             if view.state.is_running {
                                 view.state.push_log(format!(
                                     "Downloaded {}; select it when the current write finishes.",
@@ -388,6 +510,13 @@ impl RufixApp {
                             let message = format!("{error:#}");
                             view.state.push_log(format!("Download failed: {message}"));
                             view.state.status_message = "ISO download failed — see log.".to_string();
+                            if !view.demo_mode {
+                                send_notification(
+                                    "Rufix — Download Failed",
+                                    message.clone(),
+                                    Urgency::Critical,
+                                );
+                            }
                             view.state.download.finish(Some(message));
                         }
                     }
@@ -688,6 +817,7 @@ impl RufixApp {
                             WritePurpose::Flash => "Flash failed",
                             WritePurpose::Save(_) => "Save image failed",
                         };
+                        let succeeded = matches!(result, Ok(Some(0)));
                         let message = match result {
                             Ok(Some(0)) => match &purpose {
                                 WritePurpose::Flash => "Flash completed.".to_string(),
@@ -705,7 +835,24 @@ impl RufixApp {
                                 format!("{failure} — could not launch pkexec: {error}")
                             }
                         };
+                        if !view.demo_mode {
+                            if succeeded {
+                                send_notification(
+                                    "Rufix — Completed",
+                                    message.clone(),
+                                    Urgency::Normal,
+                                );
+                            } else {
+                                send_notification(
+                                    "Rufix — Error",
+                                    message.clone(),
+                                    Urgency::Critical,
+                                );
+                            }
+                        }
                         view.state.finish_write(message);
+                        // Refresh drives silently after flashing settles.
+                        view.spawn_device_scan_inner(true, cx);
                     }
                     cx.notify();
                 });
@@ -1096,6 +1243,110 @@ impl RufixApp {
             if let Some(option) = self.render_image_option(cx) {
                 section = section.child(option);
             }
+
+            if let Some(cap_err) = self.state.capacity_error() {
+                section = section.child(components::error_line(cap_err));
+            }
+        } else if cfg.boot_selection == BootSelection::Ventoy {
+            let total_bytes = self.state.ventoy_images_total_bytes();
+            let count = cfg.ventoy_images.len();
+            let summary = if count == 0 {
+                "NO IMAGES QUEUED".to_string()
+            } else {
+                format!("{count} IMAGE{} ({})", if count == 1 { "" } else { "S" }, format_bytes(total_bytes))
+            };
+            section = section.child(components::muted_line(format!(
+                "Flashes the latest official Ventoy release (SHA-256 verified) and copies & verifies your images. Supported formats: {}.",
+                supported_extensions_display()
+            )));
+            let row = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(theme::SPACE_2))
+                .child(components::button(
+                    "ventoy-add-images",
+                    "Add Images…",
+                    ButtonKind::Secondary,
+                    !self.state.is_running,
+                    cx.listener(Self::choose_ventoy_images),
+                ))
+                .child(components::button(
+                    "ventoy-clear-images",
+                    "Clear",
+                    ButtonKind::Ghost,
+                    !self.state.is_running && !cfg.ventoy_images.is_empty(),
+                    cx.listener(|view: &mut Self, _, _, cx| {
+                        view.state.clear_ventoy_images();
+                        cx.notify();
+                    }),
+                ))
+                .child(components::status_text(summary, false));
+            section = section.child(row);
+
+            if cfg.ventoy_images.is_empty() {
+                section = section.child(components::empty_box(
+                    "Optional: add one or more .iso / .wim / .img / .vhd / .vhdx / .efi files to copy & verify right after flashing Ventoy.",
+                ));
+            } else {
+                let mut list = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::SPACE_1));
+                for (idx, path) in cfg.ventoy_images.iter().enumerate() {
+                    let size_text = std::fs::metadata(path)
+                        .map(|m| format_bytes(m.len()))
+                        .unwrap_or_else(|_| "missing".to_string());
+                    let item = div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(theme::SPACE_2))
+                        .px(px(theme::SPACE_2))
+                        .py(px(theme::SPACE_1))
+                        .bg(theme::white())
+                        .border_1()
+                        .border_color(theme::rule())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(theme::SPACE_2))
+                                .child(clipped_line(
+                                    file_name_of(path),
+                                    false,
+                                    true,
+                                    theme::TEXT_BODY,
+                                    theme::text(),
+                                ))
+                                .child(components::status_text(size_text, false)),
+                        )
+                        .child(components::button(
+                            SharedString::new(format!("ventoy-rm-{idx}")),
+                            "Remove",
+                            ButtonKind::Ghost,
+                            !self.state.is_running,
+                            cx.listener(move |view: &mut Self, _, _, cx| {
+                                view.state.remove_ventoy_image(idx);
+                                cx.notify();
+                            }),
+                        ));
+                    list = list.child(item);
+                }
+                section = section.child(list);
+            }
+
+            if let Some(err) = &self.state.ventoy_image_error {
+                section = section.child(components::error_line(err.clone()));
+            }
+            if let Some(cap_err) = self.state.capacity_error() {
+                section = section.child(components::error_line(cap_err));
+            }
         } else if cfg.boot_selection == BootSelection::UefiNtfs && cfg.uefi_ntfs_img.is_none() {
             section = section.child(components::error_line(
                 "UEFI:NTFS requires a uefi-ntfs.img — choose one under Advanced drive properties.",
@@ -1272,7 +1523,7 @@ impl RufixApp {
 
         if self.state.devices.is_empty() {
             section = section.child(components::empty_box(
-                "No removable drives detected. Plug in a USB drive and press Refresh.",
+                "No removable drives detected. Plug in a USB drive — it will appear automatically.",
             ));
         } else {
             let mut list = div()
@@ -1322,7 +1573,7 @@ impl RufixApp {
             )));
         }
 
-        if self.state.show_advanced_drive {
+        if self.state.show_advanced_drive && !self.state.is_ventoy() {
             section = section.child(self.render_advanced_drive(cx));
         }
 
@@ -1514,6 +1765,22 @@ impl RufixApp {
             ));
         }
         section = section.child(field("File system", filesystems));
+
+        if self.state.is_ventoy() {
+            section = section.child(flag_row(
+                "ventoy-secure-boot",
+                "Enable Secure Boot support (Ventoy2Disk -s)",
+                Some("Recommended for modern UEFI systems with Secure Boot enabled."),
+                cfg.ventoy_secure_boot,
+                !self.state.is_running,
+                cx.listener(|view: &mut Self, _, _, cx| {
+                    let next = !view.state.config.ventoy_secure_boot;
+                    view.state.set_ventoy_secure_boot(next);
+                    cx.notify();
+                }),
+            ));
+            return section;
+        }
 
         let (clusters, _) = self.state.allowed_cluster_sizes();
         let mut cluster_row = div()
@@ -2754,6 +3021,85 @@ impl RufixApp {
             cx.listener(Self::dismiss_modals_on_key),
         )
     }
+    fn render_scrollbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let bounds = self.body_scroll.bounds();
+        let viewport_h: f32 = bounds.size.height.into();
+        let max_y: f32 = self.body_scroll.max_offset().height.into();
+        let offset_y: f32 = self.body_scroll.offset().y.into();
+        let scrolled = (-offset_y).clamp(0.0, max_y.max(0.0));
+        let track_top: f32 = bounds.top().into();
+
+        let scrollable = max_y > 0.5 && viewport_h > 0.0;
+        let thumb_h = if scrollable {
+            let content_h = viewport_h + max_y;
+            ((viewport_h / content_h) * viewport_h).clamp(28.0, viewport_h)
+        } else {
+            0.0
+        };
+        let thumb_travel = (viewport_h - thumb_h).max(0.0);
+        let thumb_top = if scrollable && thumb_travel > 0.0 {
+            (scrolled / max_y) * thumb_travel
+        } else {
+            0.0
+        };
+
+        let mut track = div()
+            .id("body-scrollbar-track")
+            .relative()
+            .flex_none()
+            .w(px(14.0))
+            .h_full()
+            .bg(theme::panel())
+            .border_l_1()
+            .border_color(theme::rule())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view: &mut Self, event: &MouseDownEvent, _, cx| {
+                    if !scrollable || thumb_travel <= 0.0 {
+                        return;
+                    }
+                    let click_y: f32 = event.position.y.into();
+                    let local_y = click_y - track_top;
+                    let ratio = ((local_y - thumb_h * 0.5) / thumb_travel).clamp(0.0, 1.0);
+                    view.body_scroll
+                        .set_offset(point(px(0.0), px(-ratio * max_y)));
+                    cx.notify();
+                }),
+            );
+
+        if scrollable {
+            let thumb_bg = if self.scrollbar_drag.is_some() {
+                theme::pressed()
+            } else {
+                theme::canvas()
+            };
+            let thumb = div()
+                .id("body-scrollbar-thumb")
+                .absolute()
+                .left(px(1.0))
+                .right(px(1.0))
+                .top(px(thumb_top))
+                .h(px(thumb_h))
+                .bg(thumb_bg)
+                .border_1()
+                .border_color(theme::line())
+                .hover(|style| style.bg(theme::hover()))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view: &mut Self, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let start_y: f32 = event.position.y.into();
+                        let cur_offset_y: f32 = view.body_scroll.offset().y.into();
+                        view.scrollbar_drag = Some((start_y, (-cur_offset_y).max(0.0)));
+                        cx.notify();
+                    }),
+                );
+            track = track.child(thumb);
+        }
+
+        track
+    }
 }
 
 impl Render for RufixApp {
@@ -2776,6 +3122,24 @@ impl Render for RufixApp {
         }
         body = body.child(components::group_box(self.render_details(cx)));
 
+        let scroll_area = div()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .flex()
+            .flex_row()
+            .child(
+                div()
+                    .id("body-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.body_scroll)
+                    .child(div().w_full().flex().justify_center().child(body)),
+            )
+            .child(self.render_scrollbar(cx));
+
         let mut root = div()
             .relative()
             .size_full()
@@ -2784,15 +3148,35 @@ impl Render for RufixApp {
             .bg(theme::canvas())
             .text_color(theme::text())
             .font_family(theme::FONT_SANS)
-            .child(self.render_topbar(narrow, cx))
-            .child(
-                div()
-                    .id("body-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .child(div().w_full().flex().justify_center().child(body)),
+            .on_mouse_move(cx.listener(|view: &mut Self, event: &MouseMoveEvent, _, cx| {
+                let Some((start_y, start_scrolled)) = view.scrollbar_drag else {
+                    return;
+                };
+                let bounds = view.body_scroll.bounds();
+                let viewport_h: f32 = bounds.size.height.into();
+                let max_y: f32 = view.body_scroll.max_offset().height.into();
+                if max_y <= 0.5 || viewport_h <= 0.0 {
+                    return;
+                }
+                let content_h = viewport_h + max_y;
+                let thumb_h = ((viewport_h / content_h) * viewport_h).clamp(28.0, viewport_h);
+                let thumb_travel = (viewport_h - thumb_h).max(1.0);
+                let cur_y: f32 = event.position.y.into();
+                let delta_scroll = ((cur_y - start_y) / thumb_travel) * max_y;
+                let next = (start_scrolled + delta_scroll).clamp(0.0, max_y);
+                view.body_scroll.set_offset(point(px(0.0), px(-next)));
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view: &mut Self, _: &MouseUpEvent, _, cx| {
+                    if view.scrollbar_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
             )
+            .child(self.render_topbar(narrow, cx))
+            .child(scroll_area)
             .child(self.render_footer(narrow, cx));
 
         if self.state.wue_modal_open {

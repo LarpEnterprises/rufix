@@ -35,6 +35,7 @@ pub enum BootSelection {
     Grub2,
     Grub4Dos,
     UefiNtfs,
+    Ventoy,
 }
 
 impl Default for BootSelection {
@@ -70,6 +71,7 @@ impl BootSelection {
             Self::Grub2 => "Grub 2",
             Self::Grub4Dos => "Grub4DOS",
             Self::UefiNtfs => "UEFI:NTFS",
+            Self::Ventoy => "Ventoy",
         }
     }
 
@@ -583,6 +585,17 @@ pub struct RufusJobConfig {
     /// Required acknowledgement for `WindowsUserExperience::silent_install`.
     #[serde(default)]
     pub confirm_silent_wipe: bool,
+    /// Bootable image files (`.iso`, `.wim`, `.img`, `.vhd`, `.vhdx`, `.efi`)
+    /// to copy onto the Ventoy data partition after flashing Ventoy.
+    #[serde(default)]
+    pub ventoy_images: Vec<PathBuf>,
+    /// Enable Ventoy Secure Boot support (`Ventoy2Disk.sh -s` vs `-S`).
+    #[serde(default = "default_true")]
+    pub ventoy_secure_boot: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for RufusJobConfig {
@@ -606,6 +619,8 @@ impl Default for RufusJobConfig {
             write_mode: WriteMode::default(),
             dry_run: false,
             confirm_silent_wipe: false,
+            ventoy_images: Vec::new(),
+            ventoy_secure_boot: true,
         }
     }
 }

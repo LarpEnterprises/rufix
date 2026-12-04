@@ -99,6 +99,7 @@ enum CliBoot {
     Grub2,
     Grub4Dos,
     UefiNtfs,
+    Ventoy,
 }
 impl From<CliBoot> for BootSelection {
     fn from(b: CliBoot) -> Self {
@@ -113,6 +114,7 @@ impl From<CliBoot> for BootSelection {
             CliBoot::Grub2 => Self::Grub2,
             CliBoot::Grub4Dos => Self::Grub4Dos,
             CliBoot::UefiNtfs => Self::UefiNtfs,
+            CliBoot::Ventoy => Self::Ventoy,
         }
     }
 }
@@ -421,6 +423,27 @@ enum Commands {
         device: String,
         #[arg(short, long)]
         output: PathBuf,
+    },
+    /// Flash the latest Ventoy onto a drive and optionally copy & verify bootable images
+    Ventoy {
+        #[arg(long)]
+        device: String,
+        #[arg(long, value_enum, default_value = "mbr")]
+        scheme: CliScheme,
+        #[arg(long, value_enum, default_value = "exfat")]
+        fs: CliFs,
+        #[arg(long, default_value = "Ventoy")]
+        label: String,
+        /// Disable Secure Boot support (Ventoy2Disk.sh -S; enabled by default)
+        #[arg(long)]
+        no_secure_boot: bool,
+        /// Bootable image (.iso, .wim, .img, .vhd, .vhdx, .efi) to copy & verify (repeatable)
+        #[arg(long = "image")]
+        images: Vec<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        yes: bool,
     },
     /// Download an official ISO from Microsoft and check it against the bundled checksums
     Download {
@@ -940,6 +963,35 @@ fn main() -> Result<()> {
         Commands::SaveImage { device, output } => {
             let written = save_drive_to_image(&device, &output)?;
             println!("Saved {} bytes from {device} to {}", written, output.display());
+        }
+
+        Commands::Ventoy {
+            device,
+            scheme,
+            fs,
+            label,
+            no_secure_boot,
+            images,
+            dry_run,
+            yes,
+        } => {
+            let dev = find_device(&device)?;
+            let opts = rufix::ventoy::VentoyOptions {
+                device: dev.clone(),
+                scheme: scheme.into(),
+                filesystem: fs.into(),
+                label,
+                secure_boot: !no_secure_boot,
+                images,
+                dry_run,
+            };
+            confirm_destructive(&dev, yes, dry_run)?;
+            rufix::ventoy::execute_ventoy_with_progress(&opts, &mut |event| match event {
+                rufix::writer::WriteProgress::Phase(msg) => println!("{msg}"),
+                rufix::writer::WriteProgress::Progress { fraction, detail } => {
+                    println!("[{:3.0}%] {detail}", fraction * 100.0);
+                }
+            })?;
         }
 
         Commands::Wizard { dry_run, yes } => {

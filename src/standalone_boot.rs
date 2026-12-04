@@ -539,7 +539,11 @@ mod tests {
         for sel in crate::rules::allowed_boot_selections(true) {
             let expected = !matches!(
                 sel,
-                BootSelection::NonBootable | BootSelection::DiskOrIsoImage | BootSelection::UefiNtfs | BootSelection::MsDos
+                BootSelection::NonBootable
+                    | BootSelection::DiskOrIsoImage
+                    | BootSelection::UefiNtfs
+                    | BootSelection::MsDos
+                    | BootSelection::Ventoy
             );
             assert_eq!(Loader::for_selection(sel).is_some(), expected, "{sel:?}");
         }

@@ -19,7 +19,11 @@ use rufix::options::{
 use rufix::rules::{
     allowed_boot_selections, allowed_cluster_sizes, allowed_filesystems, allowed_partition_schemes,
     allowed_target_systems, can_enable_old_bios_fixes, can_enable_uefi_validation,
-    reconcile_config,
+    check_image_fits_device, check_ventoy_images_fit_device, reconcile_config,
+};
+use rufix::ventoy::{
+    build_ventoy_plan, is_supported_image, supported_extensions_display,
+    validate_ventoy_image_paths, VentoyOptions,
 };
 use rufix::writer::{
     build_format_plan, build_write_plan, format_options_from_config, sanitize_volume_label,
@@ -67,6 +71,7 @@ pub struct GuiState {
     pub status_message: String,
     pub logs: Vec<String>,
     pub download: DownloadUi,
+    pub ventoy_image_error: Option<String>,
 }
 
 impl Default for GuiState {
@@ -103,6 +108,7 @@ impl GuiState {
             status_message: "Select an ISO or drive to begin.".to_string(),
             logs: vec![format!("Rufix v{} ready.", env!("CARGO_PKG_VERSION"))],
             download: DownloadUi::default(),
+            ventoy_image_error: None,
         }
     }
 
@@ -256,6 +262,182 @@ impl GuiState {
         };
     }
 
+    /// Update the drive list from a udev hotplug event. Returns `false` when
+    /// the visible drive list did not change, avoiding log/status noise on
+    /// unrelated kernel block events.
+    pub fn refresh_devices_hotplug(&mut self, devices: Vec<BlockDevice>) -> bool {
+        if self.devices == devices {
+            return false;
+        }
+        let old_paths: Vec<String> = self.devices.iter().map(|d| d.path.clone()).collect();
+        let new_paths: Vec<String> = devices.iter().map(|d| d.path.clone()).collect();
+
+        for dev in &devices {
+            if !old_paths.contains(&dev.path) {
+                self.push_log(format!(
+                    "USB drive connected: {} ({})",
+                    dev.path,
+                    format_bytes(dev.size_bytes)
+                ));
+            }
+        }
+        for old_path in &old_paths {
+            if !new_paths.contains(old_path) {
+                self.push_log(format!("USB drive removed: {old_path}"));
+            }
+        }
+
+        self.devices = devices;
+        let current_valid = self
+            .selected_device()
+            .is_some_and(|d| !d.has_system_mount && !d.read_only);
+        if !current_valid {
+            self.config.device_path = self
+                .devices
+                .iter()
+                .find(|d| !d.has_system_mount && !d.read_only)
+                .map(|d| d.path.clone())
+                .unwrap_or_default();
+        }
+        self.reconcile();
+        self.status_message = match self.selected_device() {
+            Some(dev) => format!(
+                "Selected {} ({}, {}).",
+                dev.path,
+                format_bytes(dev.size_bytes),
+                dev.transport
+            ),
+            None if self.devices.is_empty() => "No USB drives detected.".to_string(),
+            None => "Only protected drives found — plug in an unprotected USB key.".to_string(),
+        };
+        true
+    }
+
+    pub fn is_ventoy(&self) -> bool {
+        self.config.boot_selection == BootSelection::Ventoy
+    }
+
+    pub fn add_ventoy_images(&mut self, paths: Vec<PathBuf>) {
+        self.ventoy_image_error = None;
+        let mut rejected = Vec::new();
+        let mut added = 0usize;
+
+        for path in paths {
+            if !is_supported_image(&path) {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| path.display().to_string());
+                rejected.push(name);
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let duplicate = self.config.ventoy_images.iter().any(|existing| {
+                existing == &path
+                    || existing
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(file_name))
+            });
+            if duplicate {
+                rejected.push(format!("{file_name} (duplicate filename)"));
+                continue;
+            }
+            self.config.ventoy_images.push(path);
+            added += 1;
+        }
+
+        if !rejected.is_empty() {
+            let msg = format!(
+                "Skipped unsupported/duplicate file(s): {} (Ventoy accepts {}).",
+                rejected.join(", "),
+                supported_extensions_display()
+            );
+            self.ventoy_image_error = Some(msg.clone());
+            self.push_log(msg);
+        }
+        if added > 0 {
+            self.push_log(format!(
+                "Added {added} Ventoy image(s) ({} total).",
+                self.config.ventoy_images.len()
+            ));
+            self.status_message = format!(
+                "Ventoy: {} image(s) queued ({}).",
+                self.config.ventoy_images.len(),
+                format_bytes(self.ventoy_images_total_bytes())
+            );
+        }
+        self.reconcile();
+    }
+
+    pub fn remove_ventoy_image(&mut self, index: usize) {
+        if index < self.config.ventoy_images.len() {
+            self.config.ventoy_images.remove(index);
+            self.ventoy_image_error = None;
+            self.reconcile();
+        }
+    }
+
+    pub fn clear_ventoy_images(&mut self) {
+        self.config.ventoy_images.clear();
+        self.ventoy_image_error = None;
+        self.reconcile();
+    }
+
+    pub fn set_ventoy_secure_boot(&mut self, enabled: bool) {
+        self.config.ventoy_secure_boot = enabled;
+    }
+
+    pub fn ventoy_images_total_bytes(&self) -> u64 {
+        self.config
+            .ventoy_images
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Returns a human-readable error if the selected image(s) do not fit on
+    /// the selected USB target drive.
+    pub fn capacity_error(&self) -> Option<String> {
+        let dev = self.selected_device()?;
+        match self.config.boot_selection {
+            BootSelection::DiskOrIsoImage => {
+                let report = self.iso_report.as_ref()?;
+                let use_uefi_ntfs = self.config.uefi_ntfs_img.is_some()
+                    || (self.config.file_system == FileSystem::Ntfs
+                        && self.config.write_mode == WriteMode::IsoImage);
+                check_image_fits_device(
+                    report.size_bytes,
+                    dev.size_bytes,
+                    self.config.write_mode,
+                    use_uefi_ntfs,
+                    self.config.image_option.persistence_mb(),
+                )
+                .err()
+                .map(|e| e.to_string())
+            }
+            BootSelection::Ventoy => {
+                let pairs: Vec<(String, u64)> = self
+                    .config
+                    .ventoy_images
+                    .iter()
+                    .filter_map(|p| {
+                        let meta = std::fs::metadata(p).ok()?;
+                        let name = p.file_name()?.to_str()?.to_string();
+                        Some((name, meta.len()))
+                    })
+                    .collect();
+                check_ventoy_images_fit_device(&pairs, dev.size_bytes, self.config.file_system)
+                    .err()
+                    .map(|e| e.to_string())
+            }
+            _ => None,
+        }
+    }
+
     pub fn select_device(&mut self, path: &str) {
         if let Some(dev) = self.devices.iter().find(|d| d.path == path) {
             if dev.has_system_mount || dev.read_only {
@@ -360,7 +542,14 @@ impl GuiState {
     // -----------------------------------------------------------------------
 
     pub fn set_boot_selection(&mut self, boot: BootSelection) {
+        let switched_to_ventoy =
+            boot == BootSelection::Ventoy && self.config.boot_selection != BootSelection::Ventoy;
         self.config.boot_selection = boot;
+        if switched_to_ventoy {
+            // Default to Ventoy's native exFAT (supports >4 GiB ISOs); users
+            // can still switch to NTFS, FAT32, UDF or ext2/3/4 afterwards.
+            self.config.file_system = FileSystem::Exfat;
+        }
         self.reconcile();
         self.status_message = format!("Boot selection: {}", boot.display_name());
     }
@@ -692,6 +881,17 @@ impl GuiState {
                 if self.config.iso_path.is_none() {
                     return Some("Choose a Disk or ISO image first.".to_string());
                 }
+                if let Some(err) = self.capacity_error() {
+                    return Some(err);
+                }
+            }
+            BootSelection::Ventoy => {
+                if let Err(e) = validate_ventoy_image_paths(&self.config.ventoy_images) {
+                    return Some(e.to_string());
+                }
+                if let Some(err) = self.capacity_error() {
+                    return Some(err);
+                }
             }
             BootSelection::UefiNtfs => {
                 if self.config.uefi_ntfs_img.is_none() {
@@ -751,6 +951,18 @@ impl GuiState {
                 let opts = write_options_from_config(&self.config, dev);
                 build_write_plan(&opts, self.iso_for_rules())
             }
+            BootSelection::Ventoy => {
+                let opts = VentoyOptions {
+                    device: dev,
+                    scheme: self.config.partition_scheme,
+                    filesystem: self.config.file_system,
+                    label: self.config.volume_label.clone(),
+                    secure_boot: self.config.ventoy_secure_boot,
+                    images: self.config.ventoy_images.clone(),
+                    dry_run: true,
+                };
+                build_ventoy_plan(&opts)
+            }
             _ => {
                 let opts = format_options_from_config(&self.config, dev);
                 build_format_plan(&opts)
@@ -790,6 +1002,33 @@ impl GuiState {
                 }
                 for line in wue_summary(&self.config.wue) {
                     bullets.push(format!("WUE: {line}"));
+                }
+            }
+            BootSelection::Ventoy => {
+                bullets.push(format!(
+                    "Ventoy: latest official release (Secure Boot: {})",
+                    if self.config.ventoy_secure_boot {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                ));
+                if self.config.ventoy_images.is_empty() {
+                    bullets.push("Images: none queued (Ventoy bootloader only)".to_string());
+                } else {
+                    bullets.push(format!(
+                        "Images ({}, {} total): SHA-256 verified after copy",
+                        self.config.ventoy_images.len(),
+                        format_bytes(self.ventoy_images_total_bytes())
+                    ));
+                    for path in &self.config.ventoy_images {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(String::from)
+                            .unwrap_or_else(|| path.display().to_string());
+                        bullets.push(format!("  • {name}"));
+                    }
                 }
             }
             other => {
@@ -923,6 +1162,27 @@ impl GuiState {
         let mut args = vec![rufix_bin.to_string()];
 
         let boot = self.config.boot_selection;
+        if boot == BootSelection::Ventoy {
+            args.push("ventoy".into());
+            args.extend(["--device".into(), dev.path.clone()]);
+            args.extend([
+                "--scheme".into(),
+                cli_scheme(self.config.partition_scheme).into(),
+            ]);
+            args.extend(["--fs".into(), cli_fs(self.config.file_system).into()]);
+            args.extend([
+                "--label".into(),
+                sanitize_volume_label(&self.config.volume_label, self.config.file_system),
+            ]);
+            if !self.config.ventoy_secure_boot {
+                args.push("--no-secure-boot".into());
+            }
+            for img in &self.config.ventoy_images {
+                args.extend(["--image".into(), img.display().to_string()]);
+            }
+            args.push("--yes".into());
+            return Some(args);
+        }
         if boot != BootSelection::DiskOrIsoImage {
             args.push("format".into());
             args.extend(["--device".into(), dev.path.clone()]);
@@ -1031,6 +1291,7 @@ fn cli_boot(b: BootSelection) -> &'static str {
         BootSelection::Grub2 => "grub2",
         BootSelection::Grub4Dos => "grub4-dos",
         BootSelection::UefiNtfs => "uefi-ntfs",
+        BootSelection::Ventoy => "ventoy",
     }
 }
 
@@ -1601,5 +1862,77 @@ mod tests {
         dl.finish(None);
         assert!(!dl.modal_open);
         assert_eq!(dl.request().unwrap().language.as_deref(), Some("English"));
+    }
+
+    #[test]
+    fn hotplug_detects_usb_insert_remove_and_ignores_noop() {
+        let mut state = GuiState::new();
+        assert!(!state.refresh_devices_hotplug(Vec::new()));
+
+        let stick = usb_dev("/dev/sdb", 16);
+        assert!(state.refresh_devices_hotplug(vec![stick.clone()]));
+        assert_eq!(state.config.device_path, "/dev/sdb");
+
+        // Identical list is a silent no-op.
+        let log_len = state.logs.len();
+        assert!(!state.refresh_devices_hotplug(vec![stick]));
+        assert_eq!(state.logs.len(), log_len);
+
+        // Removing the USB stick clears selection immediately.
+        assert!(state.refresh_devices_hotplug(Vec::new()));
+        assert!(state.config.device_path.is_empty());
+        assert!(state.devices.is_empty());
+    }
+
+    #[test]
+    fn oversize_image_is_blocked_on_small_usb() {
+        let mut state = GuiState::new();
+        state.refresh_devices(vec![usb_dev("/dev/sdb", 4)]);
+        let mut big_iso = windows_iso(true, false);
+        big_iso.size_bytes = 14 * GIB;
+        state.apply_iso_report(big_iso);
+
+        assert!(!state.can_start());
+        let reason = state.start_block_reason().unwrap();
+        assert!(reason.contains("too large"), "unexpected reason: {reason}");
+
+        // Switching to a 32 GiB stick unblocks it.
+        state.refresh_devices(vec![usb_dev("/dev/sdb", 32)]);
+        assert!(state.can_start());
+    }
+
+    #[test]
+    fn ventoy_mode_filters_formats_enforces_capacity_and_builds_cli() {
+        let dir = std::env::temp_dir().join(format!("rufix-gui-vtest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let iso = dir.join("ubuntu.iso");
+        let bad = dir.join("notes.txt");
+        std::fs::write(&iso, vec![0u8; 4096]).unwrap();
+        std::fs::write(&bad, b"not an iso").unwrap();
+
+        let mut state = GuiState::new();
+        state.refresh_devices(vec![usb_dev("/dev/sdb", 32)]);
+        state.show_advanced_drive = true;
+        state.set_boot_selection(BootSelection::Ventoy);
+
+        assert!(state.is_ventoy());
+        assert_eq!(state.config.file_system, FileSystem::Exfat);
+        assert_eq!(state.config.target_system, TargetSystem::BiosOrUefi);
+        assert_eq!(state.config.volume_label, "Ventoy");
+
+        state.add_ventoy_images(vec![iso.clone(), bad]);
+        assert_eq!(state.config.ventoy_images, vec![iso.clone()]);
+        assert!(state.ventoy_image_error.is_some());
+        assert!(state.can_start());
+
+        let args = state.write_command_args("rufix").unwrap();
+        assert_eq!(args[1], "ventoy");
+        assert!(args.windows(2).any(|w| w == ["--device", "/dev/sdb"]));
+        assert!(args.windows(2).any(|w| w == ["--fs", "exfat"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--image" && w[1] == iso.display().to_string()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

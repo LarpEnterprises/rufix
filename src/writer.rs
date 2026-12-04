@@ -318,7 +318,7 @@ pub fn format_options_from_config(cfg: &RufusJobConfig, device: BlockDevice) -> 
     }
 }
 
-fn mounted_devices(device: &BlockDevice) -> Vec<String> {
+pub(crate) fn mounted_devices(device: &BlockDevice) -> Vec<String> {
     device
         .partitions
         .iter()
@@ -869,7 +869,7 @@ pub fn persistence_part_number(use_uefi_ntfs: bool) -> u8 {
 // Execution
 // ---------------------------------------------------------------------------
 
-fn ensure_root() -> Result<()> {
+pub(crate) fn ensure_root() -> Result<()> {
     let uid = Command::new(find_binary("id"))
         .arg("-u")
         .output()
@@ -882,7 +882,7 @@ fn ensure_root() -> Result<()> {
     Ok(())
 }
 
-fn unmount_child_partitions(device: &BlockDevice) -> Result<()> {
+pub(crate) fn unmount_child_partitions(device: &BlockDevice) -> Result<()> {
     for part in &device.partitions {
         for mp in &part.mountpoints {
             run_checked("umount", &[mp])?;
@@ -981,7 +981,7 @@ fn resolve_udf_tool() -> Result<&'static str> {
     anyhow::bail!("UDF formatting requires `mkudffs` or `mkfs.udf` (udftools); install it and retry")
 }
 
-fn format_partition(
+pub(crate) fn format_partition(
     target: &str,
     fs: FileSystem,
     label: &str,
@@ -1024,13 +1024,18 @@ pub fn mount_fs_type(fs: FileSystem) -> &'static str {
     }
 }
 
-fn mount_partition(part_path: &str, mount_dir: &Path, fs: FileSystem) -> Result<()> {
+pub(crate) fn mount_partition(part_path: &str, mount_dir: &Path, fs: FileSystem) -> Result<()> {
     let mountpoint = mount_dir.to_string_lossy().to_string();
     match run_checked("mount", &["-t", mount_fs_type(fs), part_path, &mountpoint]) {
         Ok(()) => Ok(()),
         Err(mount_err) if fs == FileSystem::Ntfs => {
             run_checked("ntfs-3g", &[part_path, &mountpoint]).with_context(|| {
                 format!("`mount` failed ({mount_err}); ntfs-3g fallback also failed")
+            })
+        }
+        Err(mount_err) if fs == FileSystem::Exfat => {
+            run_checked("mount.exfat-fuse", &[part_path, &mountpoint]).with_context(|| {
+                format!("`mount` failed ({mount_err}); mount.exfat-fuse fallback also failed")
             })
         }
         Err(e) => Err(e),
@@ -1074,7 +1079,7 @@ fn write_unattend(mount_dir: &Path, wue: &WindowsUserExperience, arch: Architect
 /// indexer can hold a fresh file system open briefly. A target that stays
 /// mounted is an error, because the write is not finished until it's
 /// flushed and unmounted.
-fn unmount_retrying(dir: &Path) -> Result<()> {
+pub(crate) fn unmount_retrying(dir: &Path) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let out = Command::new(find_binary("umount"))
@@ -1095,7 +1100,7 @@ fn unmount_retrying(dir: &Path) -> Result<()> {
     }
 }
 
-fn mount_with_cleanup<F>(part: &str, fs: FileSystem, action: F) -> Result<()>
+pub(crate) fn mount_with_cleanup<F>(part: &str, fs: FileSystem, action: F) -> Result<()>
 where
     F: FnOnce(&Path) -> Result<()>,
 {
@@ -1395,6 +1400,20 @@ pub fn execute_write_with_progress(
         );
     }
     refuse_system_device(&opts.device.path)?;
+
+    let image_size = std::fs::metadata(&opts.iso_path)
+        .map(|m| m.len())
+        .ok()
+        .or_else(|| iso_report.map(|r| r.size_bytes));
+    if let Some(image_size) = image_size {
+        crate::rules::check_image_fits_device(
+            image_size,
+            opts.device.size_bytes,
+            opts.write_mode,
+            opts.use_uefi_ntfs,
+            opts.persistence_mb(),
+        )?;
+    }
 
     check_large_files(opts, iso_report)?;
     let bios_plan = bios_boot_plan(opts, iso_report);
@@ -1834,7 +1853,7 @@ pub fn save_drive_to_image(device_path: &str, output_path: &Path) -> Result<u64>
     Ok(written)
 }
 
-fn run_checked(program: &str, args: &[&str]) -> Result<()> {
+pub(crate) fn run_checked(program: &str, args: &[&str]) -> Result<()> {
     let exe = find_binary(program);
     let status = Command::new(&exe)
         .args(args)

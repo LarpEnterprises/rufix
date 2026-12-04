@@ -2,9 +2,12 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::process::Command;
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionInfo {
     pub name: String,
     pub path: String,
@@ -14,7 +17,7 @@ pub struct PartitionInfo {
     pub mountpoints: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockDevice {
     pub name: String,
     pub path: String,
@@ -273,6 +276,102 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Returns true when a line from `udevadm monitor --udev --subsystem-match=block`
+/// represents a relevant block device hotplug event (ignoring banners and
+/// virtual loop/zram noise).
+pub fn is_udev_block_event_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("UDEV") {
+        return false;
+    }
+    if trimmed.contains("/block/loop") || trimmed.contains("/block/zram") {
+        return false;
+    }
+    trimmed.contains(" add ") || trimmed.contains(" remove ") || trimmed.contains(" change ")
+}
+
+/// Event-driven, zero-polling Linux block-device hotplug monitor backed by
+/// `udevadm monitor --udev --subsystem-match=block`.
+///
+/// The child process blocks in kernel epoll until udev processes a block event,
+/// consuming ~0% CPU while idle. Bursts of events (e.g. disk + partitions on
+/// USB insertion) are debounced into a single notification.
+pub struct BlockDeviceMonitor {
+    child: Arc<Mutex<Option<Child>>>,
+    rx: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl BlockDeviceMonitor {
+    /// Start monitoring block-device hotplug events. Returns `Err` if `udevadm`
+    /// cannot be spawned.
+    pub fn start(debounce: Duration) -> Result<Self> {
+        let mut child = Command::new(crate::writer::find_binary("udevadm"))
+            .args(["monitor", "--udev", "--subsystem-match=block"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to spawn `udevadm monitor` for USB hotplug detection")?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .context("`udevadm monitor` did not provide stdout")?;
+        let child_handle = Arc::new(Mutex::new(Some(child)));
+
+        let (raw_tx, raw_rx) = mpsc::channel::<()>();
+        let (out_tx, out_rx) = mpsc::sync_channel::<()>(1);
+
+        std::thread::Builder::new()
+            .name("rufix-udev-reader".into())
+            .spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines() {
+                    let Ok(line) = line else { break };
+                    if is_udev_block_event_line(&line) && raw_tx.send(()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .context("failed to spawn udev reader thread")?;
+
+        std::thread::Builder::new()
+            .name("rufix-udev-debounce".into())
+            .spawn(move || {
+                while raw_rx.recv().is_ok() {
+                    // Drain any follow-up events in the same hotplug burst.
+                    while raw_rx.recv_timeout(debounce).is_ok() {}
+                    match out_tx.try_send(()) {
+                        Ok(()) | Err(mpsc::TrySendError::Full(())) => {}
+                        Err(mpsc::TrySendError::Disconnected(())) => break,
+                    }
+                }
+            })
+            .context("failed to spawn udev debounce thread")?;
+
+        Ok(Self {
+            child: child_handle,
+            rx: Arc::new(Mutex::new(out_rx)),
+        })
+    }
+
+    /// Cloneable receiver handle for blocking `recv()` on a background task.
+    pub fn receiver(&self) -> Arc<Mutex<mpsc::Receiver<()>>> {
+        Arc::clone(&self.rx)
+    }
+}
+
+impl Drop for BlockDeviceMonitor {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,5 +445,30 @@ mod tests {
 ";
         assert!(refuse_system_mounts_in(mounts, "/dev/sda").is_ok());
         assert!(refuse_system_mounts_in(mounts, "/dev/nvme0n1").is_err());
+    }
+
+    #[test]
+    fn udev_block_event_filter_matches_usb_and_skips_noise() {
+        assert!(is_udev_block_event_line(
+            "UDEV  [1234.567890] add      /devices/pci0000:00/usb1/block/sdb (block)"
+        ));
+        assert!(is_udev_block_event_line(
+            "UDEV  [1235.123456] remove   /devices/pci0000:00/usb1/block/sdb/sdb1 (block)"
+        ));
+        assert!(is_udev_block_event_line(
+            "UDEV  [1236.000000] change   /devices/pci0000:00/usb1/block/sdb (block)"
+        ));
+        assert!(!is_udev_block_event_line(
+            "monitor will print the received events for:"
+        ));
+        assert!(!is_udev_block_event_line(
+            "KERNEL[1234.567890] add      /devices/pci0000:00/usb1/block/sdb (block)"
+        ));
+        assert!(!is_udev_block_event_line(
+            "UDEV  [1234.567890] add      /devices/virtual/block/loop0 (block)"
+        ));
+        assert!(!is_udev_block_event_line(
+            "UDEV  [1234.567890] change   /devices/virtual/block/zram0 (block)"
+        ));
     }
 }

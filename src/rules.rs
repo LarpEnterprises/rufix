@@ -5,11 +5,13 @@
 //! systems and cluster sizes are legal, and clamps incompatible choices. This
 //! module reproduces that behaviour without any synthetic presets.
 
-use crate::devices::BlockDevice;
+use anyhow::{bail, Result};
+
+use crate::devices::{format_bytes, BlockDevice};
 use crate::iso::IsoReport;
 use crate::options::{
     AdvancedDriveProperties, BootSelection, ClusterSize, FileSystem, ImageOption, PartitionScheme,
-    RufusJobConfig, TargetSystem, GIB, KIB, MIB, TIB,
+    RufusJobConfig, TargetSystem, WriteMode, FAT32_MAX_FILE_SIZE, GIB, KIB, MIB, TIB,
 };
 
 const STANDARD_BOOT: &[BootSelection] = &[
@@ -17,6 +19,7 @@ const STANDARD_BOOT: &[BootSelection] = &[
     BootSelection::DiskOrIsoImage,
     BootSelection::MsDos,
     BootSelection::FreeDos,
+    BootSelection::Ventoy,
 ];
 const ADVANCED_BOOT: &[BootSelection] = &[
     BootSelection::Syslinux4,
@@ -89,6 +92,7 @@ pub fn allowed_partition_schemes(
             }
         },
         UefiNtfs => vec![PartitionScheme::Gpt, PartitionScheme::Mbr],
+        Ventoy => vec![PartitionScheme::Mbr, PartitionScheme::Gpt],
         MsDos | FreeDos | Syslinux4 | Syslinux6 | ReactOs | Grub2 | Grub4Dos => {
             vec![PartitionScheme::Mbr]
         }
@@ -109,6 +113,7 @@ pub fn allowed_target_systems(
             vec![TargetSystem::BiosOrUefiCsm]
         }
         UefiNtfs => vec![TargetSystem::UefiNonCsm],
+        Ventoy => vec![TargetSystem::BiosOrUefi],
         DiskOrIsoImage => match iso {
             None => vec![TargetSystem::BiosOrUefiCsm, TargetSystem::UefiNonCsm],
             Some(r) if r.is_dd_only => vec![TargetSystem::BiosOrUefiCsm],
@@ -171,6 +176,9 @@ pub fn allowed_filesystems(
         Grub4Dos => vec![Fat16, Fat32, Ntfs],
         Syslinux4 | Syslinux6 | ReactOs => vec![Fat16, Fat32],
         UefiNtfs => vec![Ntfs, Exfat],
+        // Ventoy creates partition 1 as exFAT by default and officially
+        // supports exFAT, NTFS, FAT32, UDF, and ext2/3/4 (not FAT16).
+        Ventoy => vec![Exfat, Ntfs, Fat32, Udf, Ext2, Ext3, Ext4],
         DiskOrIsoImage => {
             let has_4gb = iso.map(|r| r.has_4gb_file).unwrap_or(false);
             if image_option.is_windows_to_go() {
@@ -348,7 +356,7 @@ pub fn can_enable_old_bios_fixes(
 ) -> bool {
     scheme == PartitionScheme::Mbr
         && target == TargetSystem::BiosOrUefiCsm
-        && boot != BootSelection::NonBootable
+        && !matches!(boot, BootSelection::NonBootable | BootSelection::Ventoy)
         && !iso.map(|r| r.is_dd_only).unwrap_or(false)
 }
 
@@ -442,6 +450,17 @@ pub fn recommend_config_defaults(
             TargetSystem::UefiNonCsm,
             FileSystem::Ntfs,
             true,
+            *image_option,
+        ),
+        BootSelection::Ventoy => (
+            if force_gpt {
+                PartitionScheme::Gpt
+            } else {
+                PartitionScheme::Mbr
+            },
+            TargetSystem::BiosOrUefi,
+            FileSystem::Exfat,
+            false,
             *image_option,
         ),
         _ => (
@@ -586,6 +605,134 @@ pub fn reconcile_config(cfg: &mut RufusJobConfig, device: Option<&BlockDevice>, 
     if cfg.wue.force_s_mode {
         cfg.wue.bypass_online_account = false;
     }
+
+    // Ventoy manages its own volume label ("Ventoy" by default) and does not
+    // use Rufus-only advanced drive/format options.
+    if cfg.boot_selection == BootSelection::Ventoy {
+        if !cfg.user_edited_label
+            && (cfg.volume_label.is_empty()
+                || cfg.volume_label == "RUFIX"
+                || cfg.volume_label == "RUFIX_WIN")
+        {
+            cfg.volume_label = "Ventoy".to_string();
+        }
+        cfg.advanced_drive.add_old_bios_fixes = false;
+        cfg.advanced_drive.enable_uefi_media_validation = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capacity guard protocol (prevent flashing oversized images onto small USBs)
+// ---------------------------------------------------------------------------
+
+/// Alignment and partition table overhead for standard ISO writes (2 MiB).
+pub const ISO_PARTITION_OVERHEAD: u64 = 2 * MIB;
+/// Reserved partition overhead for the UEFI:NTFS helper partition (1 MiB).
+pub const UEFI_NTFS_OVERHEAD: u64 = MIB;
+/// Minimum target drive size for Ventoy (32 MiB VTOYEFI + usable data partition).
+pub const VENTOY_MIN_DISK_SIZE: u64 = 64 * MIB;
+/// Overhead reserved by Ventoy (32 MiB VTOYEFI partition + 4 MiB alignment/FS metadata).
+pub const VENTOY_OVERHEAD: u64 = 36 * MIB;
+
+/// Verify that an image of `image_size` bytes fits onto a drive of `device_size`
+/// bytes in the selected write mode (accounting for partition/UEFI:NTFS/persistence
+/// overhead in ISO mode). Refuses before any destructive disk write.
+pub fn check_image_fits_device(
+    image_size: u64,
+    device_size: u64,
+    write_mode: WriteMode,
+    use_uefi_ntfs: bool,
+    persistence_mb: u64,
+) -> Result<()> {
+    if device_size == 0 {
+        bail!("Target drive reports 0 B capacity.");
+    }
+    match write_mode {
+        WriteMode::DdImage => {
+            if image_size > device_size {
+                let excess = image_size - device_size;
+                bail!(
+                    "Image is too large for the target drive: {} exceeds {} drive capacity by {}.",
+                    format_bytes(image_size),
+                    format_bytes(device_size),
+                    format_bytes(excess),
+                );
+            }
+        }
+        WriteMode::IsoImage => {
+            let persistence_bytes = persistence_mb.saturating_mul(MIB);
+            let overhead = ISO_PARTITION_OVERHEAD
+                .saturating_add(if use_uefi_ntfs { UEFI_NTFS_OVERHEAD } else { 0 })
+                .saturating_add(persistence_bytes);
+            let usable = device_size.saturating_sub(overhead);
+            if image_size > usable {
+                let excess = image_size - usable;
+                if persistence_mb > 0 {
+                    bail!(
+                        "Image is too large for the target drive: {} exceeds usable capacity {} on {} drive (with {} MiB persistence) by {}.",
+                        format_bytes(image_size),
+                        format_bytes(usable),
+                        format_bytes(device_size),
+                        persistence_mb,
+                        format_bytes(excess),
+                    );
+                } else {
+                    bail!(
+                        "Image is too large for the target drive: {} exceeds usable capacity {} on {} drive by {}.",
+                        format_bytes(image_size),
+                        format_bytes(usable),
+                        format_bytes(device_size),
+                        format_bytes(excess),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify that Ventoy itself and all selected Ventoy image files fit onto a
+/// drive of `device_size` bytes with the selected data filesystem.
+pub fn check_ventoy_images_fit_device(
+    images: &[(String, u64)],
+    device_size: u64,
+    fs: FileSystem,
+) -> Result<()> {
+    if device_size < VENTOY_MIN_DISK_SIZE {
+        bail!(
+            "Target drive ({}) is too small for Ventoy (minimum {} required).",
+            format_bytes(device_size),
+            format_bytes(VENTOY_MIN_DISK_SIZE),
+        );
+    }
+
+    if fs == FileSystem::Fat32 {
+        for (name, size) in images {
+            if *size > FAT32_MAX_FILE_SIZE {
+                bail!(
+                    "'{name}' ({}) exceeds the 4 GiB FAT32 single-file limit — choose exFAT, NTFS, UDF, or ext2/3/4.",
+                    format_bytes(*size),
+                );
+            }
+        }
+    }
+
+    let total_images: u64 = images
+        .iter()
+        .map(|(_, size)| *size)
+        .fold(0u64, u64::saturating_add);
+    let usable = device_size.saturating_sub(VENTOY_OVERHEAD);
+    if total_images > usable {
+        let excess = total_images - usable;
+        bail!(
+            "Selected Ventoy images ({}) exceed usable drive capacity ({} usable on {} drive after 36 MiB Ventoy overhead) by {}.",
+            format_bytes(total_images),
+            format_bytes(usable),
+            format_bytes(device_size),
+            format_bytes(excess),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -594,10 +741,30 @@ mod tests {
 
     #[test]
     fn advanced_boot_toggle_controls_visibility() {
-        assert_eq!(allowed_boot_selections(false).len(), 4);
-        assert_eq!(allowed_boot_selections(true).len(), 10);
+        assert_eq!(allowed_boot_selections(false).len(), 5);
+        assert_eq!(allowed_boot_selections(true).len(), 11);
         assert!(BootSelection::UefiNtfs.is_advanced());
+        assert!(!BootSelection::Ventoy.is_advanced());
         assert!(!BootSelection::FreeDos.is_advanced());
+    }
+
+    #[test]
+    fn capacity_guard_rejects_oversized_images_and_ventoy_sets() {
+        // 14 GiB image onto 4 GiB USB must be rejected in both ISO and DD mode.
+        assert!(check_image_fits_device(14 * GIB, 4 * GIB, WriteMode::IsoImage, false, 0).is_err());
+        assert!(check_image_fits_device(14 * GIB, 4 * GIB, WriteMode::DdImage, false, 0).is_err());
+        // 3 GiB image fits onto 4 GiB USB.
+        assert!(check_image_fits_device(3 * GIB, 4 * GIB, WriteMode::IsoImage, false, 0).is_ok());
+        assert!(check_image_fits_device(4 * GIB, 4 * GIB, WriteMode::DdImage, false, 0).is_ok());
+        // Persistence reduces usable space.
+        assert!(check_image_fits_device(3 * GIB, 4 * GIB, WriteMode::IsoImage, false, 2048).is_err());
+
+        // Ventoy capacity + FAT32 4 GiB single-file limit.
+        let big = vec![("win11.iso".to_string(), 14 * GIB)];
+        assert!(check_ventoy_images_fit_device(&big, 4 * GIB, FileSystem::Exfat).is_err());
+        assert!(check_ventoy_images_fit_device(&big, 32 * GIB, FileSystem::Exfat).is_ok());
+        assert!(check_ventoy_images_fit_device(&big, 32 * GIB, FileSystem::Fat32).is_err());
+        assert!(check_ventoy_images_fit_device(&[], 32 * MIB, FileSystem::Exfat).is_err());
     }
 
     #[test]

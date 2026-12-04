@@ -195,10 +195,13 @@ impl Mounted {
             .args(["-t", mount_fs_type(fs), part, target])
             .status()
             .is_ok_and(|s| s.success());
-        // Kernels without ntfs3 (CI's): fall back to ntfs-3g, like the writer does.
+        // Kernels without ntfs3/exfat (CI's): fall back to FUSE helpers, like the writer does.
         if !mounted {
-            assert_eq!(fs, FileSystem::Ntfs, "cannot mount {part} as {fs:?}");
-            run("ntfs-3g", &[part, target]);
+            match fs {
+                FileSystem::Ntfs => run("ntfs-3g", &[part, target]),
+                FileSystem::Exfat => run("mount.exfat-fuse", &[part, target]),
+                _ => panic!("cannot mount {part} as {fs:?}"),
+            };
         }
         Self { path }
     }
@@ -1576,4 +1579,110 @@ fn ramdisk_ca2023_refuses_real_older_windows_iso() {
     assert_marker_intact(&disk, &marker);
     assert_no_leftover_image_mounts();
     assert_no_leftover_ca2023_temp();
+}
+
+// ---------------------------------------------------------------------------
+// Ventoy + Oversize Capacity Guard RAM-disk tests
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore]
+fn ramdisk_ventoy_flashes_and_verifies_random_iso() {
+    require_root!();
+    let work = RamDir::new();
+
+    // Generate a 4 MiB random .iso payload in RAM.
+    let iso_path = work.path.join("random-live.iso");
+    let mut payload = vec![0u8; 4 * MIB as usize];
+    let mut state: u64 = 0x5EED_CAFE_BABE_1234;
+    for chunk in payload.chunks_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let bytes = state.to_le_bytes();
+        for (dst, src) in chunk.iter_mut().zip(bytes.iter()) {
+            *dst = *src;
+        }
+    }
+    std::fs::write(&iso_path, &payload).unwrap();
+    let expected_sha = sha256_hex(&payload);
+
+    let disk = RamDisk::new(256 * MIB);
+    let opts = rufix::ventoy::VentoyOptions {
+        device: disk.device(),
+        scheme: PartitionScheme::Mbr,
+        filesystem: FileSystem::Exfat,
+        label: "VENTOY_TST".into(),
+        secure_boot: true,
+        images: vec![iso_path.clone()],
+        dry_run: false,
+    };
+
+    rufix::ventoy::execute_ventoy(&opts).expect("Ventoy flash & verification failed");
+
+    // Verify partition 1 (exFAT data) contains our exact random ISO.
+    let part1 = disk.part(1);
+    check_fs(&part1, FileSystem::Exfat);
+    let mounted = Mounted::new(&part1, FileSystem::Exfat, &work.path);
+    let copied = std::fs::read(mounted.path.join("random-live.iso")).unwrap();
+    assert_eq!(sha256_hex(&copied), expected_sha, "Ventoy ISO SHA-256 mismatch");
+    drop(mounted);
+
+    // Verify partition 2 (VTOYEFI) exists and is a valid FAT16 EFI partition.
+    let part2 = disk.part(2);
+    check_fs(&part2, FileSystem::Fat16);
+}
+
+#[test]
+#[ignore]
+fn ramdisk_oversize_image_refused_before_touching_disk() {
+    require_root!();
+    let work = RamDir::new();
+    let disk = RamDisk::new(128 * MIB);
+    let marker = fill_marker(&disk);
+
+    // Create a sparse 200 MiB .iso file in RAM (> 128 MiB drive).
+    let big_iso = work.path.join("huge.iso");
+    let f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&big_iso)
+        .unwrap();
+    f.set_len(200 * MIB).unwrap();
+    drop(f);
+
+    // 1. DD write must refuse before touching disk.
+    let mut write_opts = rufix::writer::write_options_from_config(
+        &rufix::options::RufusJobConfig {
+            iso_path: Some(big_iso.clone()),
+            write_mode: WriteMode::DdImage,
+            ..Default::default()
+        },
+        disk.device(),
+    );
+    write_opts.write_mode = WriteMode::DdImage;
+    let dd_err = execute_write(&write_opts, None).unwrap_err();
+    assert!(
+        format!("{dd_err:#}").contains("too large"),
+        "expected oversize error, got: {dd_err:#}"
+    );
+    assert_marker_intact(&disk, &marker);
+
+    // 2. Ventoy must also refuse before touching disk.
+    let ventoy_opts = rufix::ventoy::VentoyOptions {
+        device: disk.device(),
+        scheme: PartitionScheme::Mbr,
+        filesystem: FileSystem::Exfat,
+        label: "Ventoy".into(),
+        secure_boot: true,
+        images: vec![big_iso],
+        dry_run: false,
+    };
+    let v_err = rufix::ventoy::execute_ventoy(&ventoy_opts).unwrap_err();
+    assert!(
+        format!("{v_err:#}").contains("exceed usable drive capacity"),
+        "expected Ventoy capacity error, got: {v_err:#}"
+    );
+    assert_marker_intact(&disk, &marker);
 }
