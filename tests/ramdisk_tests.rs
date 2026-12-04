@@ -1384,7 +1384,7 @@ fn ramdisk_grub4dos_boots_on_bios_in_qemu() {
 #[ignore]
 fn ramdisk_grub2_boots_on_bios_in_qemu() {
     require_root!();
-    standalone_boot_case(Loader::Grub2, &[FileSystem::Fat16, FileSystem::Fat32, FileSystem::Ntfs, FileSystem::Ext4]);
+    standalone_boot_case(Loader::Grub2, &[FileSystem::Fat16, FileSystem::Fat32, FileSystem::Ext4]);
 }
 
 #[test]

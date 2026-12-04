@@ -163,7 +163,9 @@ pub fn allowed_filesystems(
             }
             v
         }
-        Grub2 => vec![Fat16, Fat32, Ntfs, Ext2, Ext3, Ext4],
+        // Rufus also offers NTFS for GRUB 2, but the bundled GRUB 2.14 can't
+        // autoload its commands from NTFS (see `standalone_boot`).
+        Grub2 => vec![Fat16, Fat32, Ext2, Ext3, Ext4],
         // Rufus also offers NTFS for Syslinux 6, but Syslinux 6.03/6.04
         // can't read its own files from current mkntfs volumes.
         Grub4Dos => vec![Fat16, Fat32, Ntfs],

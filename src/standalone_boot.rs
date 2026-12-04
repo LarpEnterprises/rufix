@@ -81,7 +81,10 @@ impl Loader {
             // found"), so it is offered on FAT only.
             Self::FreeDos | Self::Syslinux4 | Self::Syslinux6 | Self::ReactOs => matches!(fs, Fat16 | Fat32),
             Self::Grub4Dos => matches!(fs, Fat16 | Fat32 | Ntfs),
-            Self::Grub2 => matches!(fs, Fat16 | Fat32 | Ntfs | Ext2 | Ext3 | Ext4),
+            // GRUB 2.14 (the AppImage's) boots from NTFS but can't autoload
+            // its commands there, so it stops at a prompt that can't even
+            // `echo`. Not offered on NTFS until that's fixed.
+            Self::Grub2 => matches!(fs, Fat16 | Fat32 | Ext2 | Ext3 | Ext4),
         }
     }
 
