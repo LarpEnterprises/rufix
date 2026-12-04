@@ -842,6 +842,12 @@ fn main() -> Result<()> {
                 confirm_silent_wipe,
                 ..Default::default()
             };
+            if let Some(loader) = rufix::standalone_boot::Loader::for_selection(cfg.boot_selection) {
+                anyhow::bail!(
+                    "{} boot doesn't write an image; use `rufix format --boot ...` instead",
+                    loader.name()
+                );
+            }
             reconcile_config(&mut cfg, Some(&dev), Some(&report));
             rufix::bios_boot::check_boot_selection_supported(cfg.boot_selection)?;
 

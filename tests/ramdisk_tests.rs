@@ -1310,8 +1310,7 @@ fn add_marker_config(root: &Path, loader: Loader, marker: &str) {
     }
 }
 
-/// Every ISO-less boot selection, on every file system it offers (on a
-/// 1 GiB drive): the format succeeds, the drive has the loader's boot code
+/// An ISO-less boot selection on the given file systems (1 GiB drive): the format succeeds, the drive has the loader's boot code
 /// and files, and it boots that loader on SeaBIOS in QEMU (each loader
 /// prints a marker on COM1 from a test config written onto the drive).
 fn standalone_boot_case(loader: Loader, filesystems: &[FileSystem]) {
@@ -1369,14 +1368,14 @@ fn ramdisk_reactos_freeldr_boots_on_bios_in_qemu() {
 #[ignore]
 fn ramdisk_grub4dos_boots_on_bios_in_qemu() {
     require_root!();
-    standalone_boot_case(Loader::Grub4Dos, &[FileSystem::Fat32, FileSystem::Ntfs]);
+    standalone_boot_case(Loader::Grub4Dos, &[FileSystem::Fat16, FileSystem::Fat32, FileSystem::Ntfs]);
 }
 
 #[test]
 #[ignore]
 fn ramdisk_grub2_boots_on_bios_in_qemu() {
     require_root!();
-    standalone_boot_case(Loader::Grub2, &[FileSystem::Fat32, FileSystem::Ntfs, FileSystem::Ext4]);
+    standalone_boot_case(Loader::Grub2, &[FileSystem::Fat16, FileSystem::Fat32, FileSystem::Ntfs, FileSystem::Ext4]);
 }
 
 #[test]
