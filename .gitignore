@@ -11,3 +11,6 @@
 *.swo
 .vscode/
 .idea/
+
+# Local convenience wrapper around scripts/install.sh
+/install
