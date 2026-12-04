@@ -10,7 +10,7 @@
 
 Rufix reproduces the exact **Rufus 4.17** drive, format, write-mode, checksum, bad-blocks, and Windows User Experience controls directly on Linux using an independent MIT-licensed Rust codebase (`rufix` CLI/core + `rufix-gui` GPUI desktop app) — with **zero synthetic presets**. Pick your ISO and USB drive, inspect dynamic partition/filesystem rules, configure any of the 12 explicit WUE checkboxes if installing Windows, review the generated execution plan, and write safely.
 
-> **Current status (`v0.2.0-dev.4`):** Rufus 4.17 parity option & cascade engine, single-pass MD5/SHA-1/SHA-256/SHA-512 hashing, hardware-tested multi-filesystem Linux writer & verifier (with automatic `install.wim` splitting for FAT32, a built-in UEFI:NTFS partition, and BIOS boot code for MBR Windows sticks), 12-option WUE `autounattend.xml` / `unattend.xml` generator, [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
+> **Current status (`v0.2.0-dev.5`):** Rufus 4.17 parity option & cascade engine, single-pass MD5/SHA-1/SHA-256/SHA-512 hashing, hardware-tested multi-filesystem Linux writer & verifier (with automatic `install.wim` splitting for FAT32, a built-in UEFI:NTFS partition, and BIOS boot code for MBR Windows sticks), 12-option WUE `autounattend.xml` / `unattend.xml` generator, [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
 
 ### Install (Linux x86_64)
 
@@ -90,7 +90,7 @@ curl -fsSL "$INSTALL_URL" | bash -s -- --no-desktop
 curl -fsSL "$INSTALL_URL" | bash -s -- --uninstall
 ```
 
-> **Note:** this path requires a published GitHub Release. Until the first `v*` tag exists, use `./scripts/install.sh` from a checkout (Option 2).
+> **Note:** when no GitHub Release (`v*` tag) has been published yet, the installer automatically falls back to downloading and building the `main` source archive (requiring the Rust toolchain and build dependencies listed in Option 3). Once a release is published, `curl ... | bash` uses the prebuilt AppImage with no build tools required.
 
 Prefer not to pipe a script into bash? Download it first and inspect it:
 
@@ -120,11 +120,11 @@ PREFIX=/custom ./scripts/install.sh   # install binaries into /custom/bin
 ./scripts/install.sh --help           # show all options
 ```
 
-Running the same script through a pipe (`curl ... | bash`) switches to the prebuilt AppImage path automatically; force it with `--mode appimage`.
+Running the same script through a pipe (`curl ... | bash`) selects the prebuilt AppImage path when a release exists, or falls back to building from the `main` source archive; force either with `--mode appimage` or `--mode source`.
 
-### Option 3: AppImage manual download
+### Option 3: Prebuilt packages (AppImage, tarball, `.deb`, `.rpm`)
 
-Automated x86_64 AppImage builds are produced by [GitHub Actions](.github/workflows/appimage.yml) on pushes to `main` (workflow artifacts) and published to GitHub Releases on `v*` tags.
+Automated x86_64 builds (`Rufix-<version>-x86_64.AppImage`, `rufix-<version>-linux-x86_64.tar.gz`, `rufix_<version>_amd64.deb`, and `rufix-<version>-1.x86_64.rpm`, plus `.sha256` checksums) are produced by [GitHub Actions](.github/workflows/appimage.yml) on pushes to `dev` and `main` (workflow artifacts) and published to GitHub Releases on `main` `v*` tags.
 
 ```bash
 chmod +x Rufix-*.AppImage

@@ -5,11 +5,13 @@ set -eu
 #
 # Written in POSIX sh so the same file runs under sh, dash, bash and zsh.
 # Two modes, selected automatically:
-#   source   - the script sits in a repository checkout (scripts/install.sh):
-#              build the workspace with cargo and install the binaries.
+#   source   - the script sits in a repository checkout (scripts/install.sh), or
+#              no published GitHub Release exists yet (downloads the GitHub
+#              source tarball): build the workspace with cargo and install.
 #   appimage - the script is piped into a shell (curl ... | bash) or no
-#              checkout is around: download the prebuilt release AppImage,
-#              verify its checksum, extract it and install stable wrappers.
+#              checkout is around and a release is published (or --version is
+#              given): download the prebuilt release AppImage, verify its
+#              checksum, extract it and install stable wrappers.
 #
 # The script never writes outside the install prefix (default: ~/.local) and
 # refuses to run as root.
@@ -39,6 +41,8 @@ fi
 
 REPO_SLUG="${RUFIX_REPO:-LarpEnterprises/rufix}"
 RELEASE_BASE_URL="${RUFIX_RELEASE_BASE_URL:-https://github.com/$REPO_SLUG/releases}"
+SOURCE_REF="${RUFIX_SOURCE_REF:-main}"
+SOURCE_TARBALL_URL="${RUFIX_SOURCE_TARBALL_URL:-https://github.com/$REPO_SLUG/archive/refs/heads/$SOURCE_REF.tar.gz}"
 
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
@@ -50,6 +54,8 @@ LEGACY_ICON_FILE="$ICON_ROOT_DIR/scalable/apps/rufix.svg"
 
 MODE="${RUFIX_INSTALL_MODE:-auto}"
 VERSION="${RUFIX_VERSION:-}"
+RESOLVED_VERSION=""
+SOURCE_FALLBACK=0
 SKIP_DEPS=0
 INSTALL_DESKTOP=1
 SKIP_CHECKSUM=0
@@ -67,8 +73,9 @@ Usage: ./scripts/install.sh [OPTIONS]
        curl -fsSL <installer-url> | zsh -s -- [OPTIONS]
 
 Install Rufix for the current user. When run from a repository checkout the
-workspace is built from source; when piped into a shell the prebuilt release
-AppImage is downloaded, verified and extracted instead.
+workspace is built from source. When piped into a shell, the prebuilt release
+AppImage is downloaded, verified and extracted if a release is published;
+otherwise the GitHub main source archive is downloaded and built with cargo.
 
 The script only needs a POSIX sh and runs under sh, dash, bash and zsh.
 
@@ -92,13 +99,16 @@ Options:
   -h, --help          Show this help and exit
 
 Environment:
-  PREFIX                 Install prefix (default: ~/.local)
-  XDG_DATA_HOME          Data directory for desktop entry and icon
-  RUFIX_VERSION          Release to install (same as --version)
-  RUFIX_INSTALL_MODE     auto, appimage or source (same as --mode)
-  RUFIX_REPO             GitHub repository slug (default: LarpEnterprises/rufix)
-  RUFIX_RELEASE_BASE_URL Base URL of the release downloads
-                         (default: https://github.com/<repo>/releases)
+  PREFIX                    Install prefix (default: ~/.local)
+  XDG_DATA_HOME             Data directory for desktop entry and icon
+  RUFIX_VERSION             Release to install (same as --version)
+  RUFIX_INSTALL_MODE        auto, appimage or source (same as --mode)
+  RUFIX_REPO                GitHub repository slug (default: LarpEnterprises/rufix)
+  RUFIX_RELEASE_BASE_URL    Base URL of the release downloads
+                            (default: https://github.com/<repo>/releases)
+  RUFIX_SOURCE_REF          Branch to build when installing from GitHub source
+                            (default: main)
+  RUFIX_SOURCE_TARBALL_URL  Override URL of the source .tar.gz archive
 
 Examples:
   curl -fsSL https://raw.githubusercontent.com/LarpEnterprises/rufix/main/scripts/install.sh | bash
@@ -180,8 +190,20 @@ add_installed() {
 
 cmd_hint() {
     case "$1" in
-        cargo) printf '%s\n' 'rustup / rust (cargo)' ;;
-        rustc) printf '%s\n' 'rustup / rust (rustc)' ;;
+        cargo)
+            if command -v cargo >/dev/null 2>&1 && command -v rustup >/dev/null 2>&1; then
+                printf '%s\n' "rustup default stable (rustup is installed with no default toolchain)"
+            else
+                printf '%s\n' 'rustup / rust (cargo)'
+            fi
+            ;;
+        rustc)
+            if command -v rustc >/dev/null 2>&1 && command -v rustup >/dev/null 2>&1; then
+                printf '%s\n' "rustup default stable (rustup is installed with no default toolchain)"
+            else
+                printf '%s\n' 'rustup / rust (rustc)'
+            fi
+            ;;
         pkg-config) printf '%s\n' 'pkg-config' ;;
         7z) printf '%s\n' 'p7zip-full (Fedora: p7zip)' ;;
         lsblk) printf '%s\n' 'util-linux' ;;
@@ -237,18 +259,19 @@ detect_mode() {
         auto)
             if [ -n "$REPO_ROOT" ]; then
                 MODE=source
-            else
+            elif [ -n "$VERSION" ]; then
                 MODE=appimage
+            else
+                RESOLVED_VERSION=$(resolve_latest_version || true)
+                if [ -n "$RESOLVED_VERSION" ]; then
+                    MODE=appimage
+                else
+                    SOURCE_FALLBACK=1
+                    MODE=source
+                fi
             fi
             ;;
-        source)
-            if [ -z "$REPO_ROOT" ]; then
-                printf "error: mode 'source' requires running the script from a repository checkout.\n" >&2
-                printf 'Pipe mode can only install the prebuilt AppImage.\n' >&2
-                exit 1
-            fi
-            ;;
-        appimage) ;;
+        source|appimage) ;;
         *)
             printf 'error: unknown mode: %s (expected auto, appimage or source)\n' "$MODE" >&2
             exit 2
@@ -295,7 +318,11 @@ check_build_deps() {
     local missing_build="" missing_pkgs="" cmd module
 
     for cmd in cargo rustc pkg-config; do
-        command -v "$cmd" >/dev/null 2>&1 || missing_build=$(append_line "$missing_build" "$cmd")
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            missing_build=$(append_line "$missing_build" "$cmd")
+        elif [ "$cmd" = "cargo" ] || [ "$cmd" = "rustc" ]; then
+            "$cmd" --version >/dev/null 2>&1 || missing_build=$(append_line "$missing_build" "$cmd")
+        fi
     done
 
     if command -v pkg-config >/dev/null 2>&1; then
@@ -459,14 +486,68 @@ install_desktop_entry() {
 
 # --- Source mode ------------------------------------------------------------
 
+fetch_source_tarball() {
+    local tarball unpack_dir candidate found=""
+
+    if ! command -v curl >/dev/null 2>&1; then
+        printf 'error: curl is required to download the source archive.\n' >&2
+        exit 1
+    fi
+    if ! command -v tar >/dev/null 2>&1; then
+        printf 'error: tar is required to extract the source archive.\n' >&2
+        exit 1
+    fi
+
+    WORKDIR=$(mktemp -d)
+    tarball="$WORKDIR/source.tar.gz"
+    unpack_dir="$WORKDIR/src"
+    mkdir -p "$unpack_dir"
+
+    printf 'Downloading source archive from %s ...\n' "$SOURCE_TARBALL_URL"
+    if ! download_asset "$SOURCE_TARBALL_URL" "$tarball"; then
+        printf 'error: failed to download source archive from %s\n' "$SOURCE_TARBALL_URL" >&2
+        exit 1
+    fi
+
+    if ! tar -xzf "$tarball" -C "$unpack_dir"; then
+        printf 'error: failed to extract source archive %s\n' "$tarball" >&2
+        exit 1
+    fi
+
+    for candidate in "$unpack_dir" "$unpack_dir"/*; do
+        if [ -f "$candidate/Cargo.toml" ] && [ -f "$candidate/src/main.rs" ]; then
+            found="$candidate"
+            break
+        fi
+    done
+
+    if [ -z "$found" ]; then
+        printf 'error: extracted archive from %s does not look like a Rufix source tree.\n' "$SOURCE_TARBALL_URL" >&2
+        exit 1
+    fi
+
+    REPO_ROOT="$found"
+}
+
 install_from_source() {
     local version bin
 
-    printf 'Mode: source (building from %s)\n' "$REPO_ROOT"
+    if [ -n "$REPO_ROOT" ]; then
+        printf 'Mode: source (building from %s)\n' "$REPO_ROOT"
+    elif [ "$SOURCE_FALLBACK" -eq 1 ]; then
+        printf 'Mode: source (no published release found; building from %s)\n' "$SOURCE_REF"
+    else
+        printf 'Mode: source (building from %s)\n' "$SOURCE_REF"
+    fi
+
     if [ "$SKIP_DEPS" -eq 1 ]; then
         printf 'Dependencies: checks skipped (--skip-deps).\n'
     else
         check_build_deps || exit 1
+    fi
+
+    if [ -z "$REPO_ROOT" ]; then
+        fetch_source_tarball
     fi
 
     printf 'Building release binaries in %s ...\n' "$REPO_ROOT"
@@ -552,6 +633,8 @@ install_from_appimage() {
 
     if [ -n "$VERSION" ]; then
         version=$(normalize_version "$VERSION")
+    elif [ -n "$RESOLVED_VERSION" ]; then
+        version="$RESOLVED_VERSION"
     else
         version=$(resolve_latest_version || true)
         if [ -z "$version" ]; then
@@ -563,8 +646,7 @@ reached. Pass a version explicitly, for example:
 
     curl -fsSL <installer-url> | bash -s -- --version 0.2.0
 
-If you are working from a repository checkout, run './scripts/install.sh' to build from
-source instead.
+Or omit --mode appimage (or pass --mode source) to build from the main branch.
 EOF
             exit 1
         fi
@@ -734,7 +816,7 @@ detect_mode
 case "$MODE" in
     source)
         if [ -n "$VERSION" ]; then
-            printf 'note: --version is ignored in source mode; the checkout version is used.\n' >&2
+            printf 'note: --version is ignored in source mode; the source tree version is used.\n' >&2
         fi
         install_from_source
         ;;
