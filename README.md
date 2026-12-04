@@ -264,6 +264,17 @@ Requires `appimagetool` (in `PATH` or via `APPIMAGETOOL=/path/to/appimagetool`):
 
 Outputs `dist/Rufix-<version>-x86_64.AppImage` and `.sha256`.
 
+### Regenerate the Logo and App Icons
+
+`packaging/logo/rufix-logo.png` and the hicolor icons in `packaging/appimage/icons/` are rendered by the small CPU ray tracer in `crates/rufix-logo`; no Blender or Python is needed:
+
+```bash
+cargo run --release -p rufix-logo -- \
+    --out packaging/logo/rufix-logo.png --icons packaging/appimage/icons
+```
+
+`--samples`, `--length`, `--fill` and `--exposure` tune the render. The defaults reproduce the committed assets; a full run takes about half a minute.
+
 ### UEFI:NTFS Boot Partition
 
 UEFI firmware usually reads only FAT, so an NTFS or exFAT stick gets a 1 MiB FAT partition at its end holding the [UEFI:NTFS](https://github.com/pbatard/uefi-ntfs) loader and NTFS/exFAT UEFI drivers. Rufix builds that partition itself (pure-Rust FAT12 writer, `src/fat12.rs`) from pinned upstream releases, checking every file's SHA-256 each time it is used:
