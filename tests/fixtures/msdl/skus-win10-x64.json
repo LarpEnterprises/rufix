@@ -1,0 +1,21 @@
+{
+  "ValidationContainer": {
+    "Errors": []
+  },
+  "Skus": [
+    {
+      "Id": "16067",
+      "Language": "English",
+      "LocalizedProductDisplayName": "Windows 10  English",
+      "LocalizedLanguage": "English (United States)",
+      "ProductDisplayName": "Windows 10 22H2_v1"
+    },
+    {
+      "Id": "16078",
+      "Language": "Japanese",
+      "LocalizedProductDisplayName": "Windows 10  Japanese",
+      "LocalizedLanguage": "Japanese",
+      "ProductDisplayName": "Windows 10 22H2_v1"
+    }
+  ]
+}

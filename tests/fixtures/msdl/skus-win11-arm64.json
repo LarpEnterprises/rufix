@@ -1,0 +1,21 @@
+{
+  "ValidationContainer": {
+    "Errors": []
+  },
+  "Skus": [
+    {
+      "Id": "27162",
+      "Language": "English",
+      "LocalizedProductDisplayName": "Windows 11 ARM 64 26H2 26300.9457 English",
+      "LocalizedLanguage": "English (United States)",
+      "ProductDisplayName": "Windows 11 ARM 64 26H2 26300.9457"
+    },
+    {
+      "Id": "27167",
+      "Language": "German",
+      "LocalizedProductDisplayName": "Windows 11 ARM 64 26H2 26300.9457 German",
+      "LocalizedLanguage": "German",
+      "ProductDisplayName": "Windows 11 ARM 64 26H2 26300.9457"
+    }
+  ]
+}

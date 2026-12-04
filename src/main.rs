@@ -417,6 +417,11 @@ enum Commands {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Download an official ISO from Microsoft and check it against the bundled checksums
+    Download {
+        #[command(subcommand)]
+        what: DownloadWhat,
+    },
     /// Fetch or build the UEFI:NTFS boot partition used for NTFS/exFAT UEFI boot
     UefiNtfs {
         #[command(subcommand)]
@@ -441,6 +446,31 @@ enum UefiNtfsAction {
         /// Use the payload in this directory instead of searching for one
         #[arg(long)]
         payload_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DownloadWhat {
+    /// Windows 11 / Windows 10 ISO (Microsoft's software-download pages)
+    Windows {
+        /// Windows release: 11 or 10
+        #[arg(long, default_value = "11")]
+        release: String,
+        /// Language, e.g. "English", "English International", "German" (default: English)
+        #[arg(long)]
+        lang: Option<String>,
+        /// Architecture: x64 or arm64
+        #[arg(long, default_value = "x64")]
+        arch: String,
+        /// List the available languages instead of downloading
+        #[arg(long)]
+        list: bool,
+        /// Download directory (default: current directory)
+        #[arg(long, default_value = ".")]
+        out: PathBuf,
+        /// Download this link (copied from Microsoft's page) instead of asking the API
+        #[arg(long)]
+        url: Option<String>,
     },
 }
 
@@ -588,6 +618,7 @@ fn main() -> Result<()> {
                 println!("  SHA-1:            {}", c.sha1);
                 println!("  SHA-256:          {}", c.sha256);
                 println!("  SHA-512:          {}", c.sha512);
+                println!("  Official ISO:     {}", rufix::isodb::describe(&c.sha256));
             }
         }
 
@@ -602,6 +633,7 @@ fn main() -> Result<()> {
                 println!("SHA-1:    {}", sums.sha1);
                 println!("SHA-256:  {}", sums.sha256);
                 println!("SHA-512:  {}", sums.sha512);
+                println!("Official: {}", rufix::isodb::describe(&sums.sha256));
             }
         }
 
@@ -813,7 +845,50 @@ fn main() -> Result<()> {
         }
 
         Commands::UefiNtfs { action } => run_uefi_ntfs(action)?,
+
+        Commands::Download { what } => run_download(what)?,
     }
 
+    Ok(())
+}
+
+fn run_download(what: DownloadWhat) -> Result<()> {
+    use rufix::download::{self, Arch, DownloadRequest, Release};
+    use rufix::writer::WriteProgress;
+    let DownloadWhat::Windows { release, lang, arch, list, out, url } = what;
+    let release = Release::parse(&release)?;
+    let arch = Arch::parse(&arch)?;
+    if list {
+        let skus = download::list_skus(release, arch, &download::new_session_id()?)?;
+        println!("Windows {} {} languages ({}):", release.number(), arch.as_str(), download::page_url(release, arch));
+        for sku in &skus {
+            println!("  {:<26} {:<26} {}", sku.language, sku.localized_language, sku.product_display_name);
+        }
+        return Ok(());
+    }
+    let request = DownloadRequest { release, arch, language: lang, out_dir: out, url };
+    let mut last_len = 0;
+    let verified = download::download_windows(&request, None, &mut |event| match event {
+        WriteProgress::Phase(msg) => {
+            if last_len > 0 {
+                eprintln!();
+                last_len = 0;
+            }
+            eprintln!("{msg}");
+        }
+        WriteProgress::Progress { detail, .. } => {
+            eprint!("\r  {detail:<8}");
+            last_len = detail.len();
+        }
+    })?;
+    if last_len > 0 {
+        eprintln!();
+    }
+    println!("Saved:    {}", verified.path.display());
+    println!("SHA-256:  {}", verified.sha256);
+    match &verified.official {
+        Some(entry) => println!("Verified: matches official {}", entry.label()),
+        None => println!("Verified: not in database (newer than the bundled table, or not an official ISO); compare the SHA-256 with Microsoft's page"),
+    }
     Ok(())
 }
