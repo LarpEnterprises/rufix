@@ -4,11 +4,13 @@ on:
   push:
     branches:
       - main
+      - dev
     tags:
       - "v*"
   pull_request:
     branches:
       - main
+      - dev
   workflow_dispatch:
   # The Release workflow calls this to build and publish a tag it just pushed.
   workflow_call:
@@ -74,9 +76,9 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          # Only main saves caches; PRs and tags restore main's. Keeps PR copies
-          # from evicting main's cache (GitHub allows 10 GB per repo).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Only main/dev save caches; PRs and tags restore them. Keeps PR copies
+          # from evicting branch caches (GitHub allows 10 GB per repo).
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
 
       - name: Run workspace test suite
         run: cargo test --workspace
@@ -116,7 +118,9 @@ jobs:
             wimtools \
             dosfstools \
             desktop-file-utils \
+            dpkg-dev \
             file \
+            rpm \
             squashfs-tools \
             bison \
             flex \
@@ -128,9 +132,9 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          # Only main saves caches; PRs and tags restore main's. Keeps PR copies
-          # from evicting main's cache (GitHub allows 10 GB per repo).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Only main/dev save caches; PRs and tags restore them. Keeps PR copies
+          # from evicting branch caches (GitHub allows 10 GB per repo).
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
 
       - name: Check the tag matches Cargo.toml
         if: env.RELEASE_TAG != ''
@@ -151,17 +155,28 @@ jobs:
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x /tmp/appimagetool
 
-      - name: Package AppImage
+      - name: Stage release bundle
         run: |
-          APPIMAGETOOL=/tmp/appimagetool ./packaging/appimage/build-appimage.sh "${RELEASE_TAG#v}"
+          mkdir -p /tmp/rufix-stage
+          ./packaging/stage-bundle.sh /tmp/rufix-stage "${RELEASE_TAG#v}"
 
-      - name: Smoke-test AppImage
+      - name: Package AppImage, tarball, .deb and .rpm
+        run: |
+          export RUFIX_STAGE_DIR=/tmp/rufix-stage
+          APPIMAGETOOL=/tmp/appimagetool ./packaging/appimage/build-appimage.sh "${RELEASE_TAG#v}"
+          ./packaging/tarball/build-tarball.sh "${RELEASE_TAG#v}"
+          ./packaging/deb/build-deb.sh "${RELEASE_TAG#v}"
+          ./packaging/rpm/build-rpm.sh "${RELEASE_TAG#v}"
+
+      - name: Smoke-test packages (AppImage, tarball, .deb, .rpm)
         run: |
           APPIMAGE="$(ls -1 dist/*.AppImage | head -n 1)"
           APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE" --cli --version
           APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE" --cli hash README.md | grep -q "SHA-256:"
           APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE" --cli wue --bypass-tpm-secureboot-ram --bypass-online-account --disable-data-collection | grep -q "<unattend"
-          (cd dist && sha256sum -c *.sha256)
+          for sha_file in dist/*.sha256; do
+            (cd dist && sha256sum -c "$(basename "$sha_file")")
+          done
           # Bundled ms-sys (BIOS boot records) runs, and its GPL source ships with it.
           (cd /tmp && "$OLDPWD/$APPIMAGE" --appimage-extract >/dev/null)
           /tmp/squashfs-root/usr/bin/ms-sys --version
@@ -178,6 +193,36 @@ jobs:
           test -f /tmp/squashfs-root/usr/share/rufix/third-party/syslinux/syslinux-6.03.tar.xz
           test -f /tmp/squashfs-root/usr/share/rufix/third-party/grub/grub-2.14.tar.xz
           ldd /tmp/squashfs-root/usr/bin/syslinux /tmp/squashfs-root/usr/bin/syslinux4 /tmp/squashfs-root/usr/bin/grub-install
+
+          # Tarball smoke test
+          TARBALL="$(ls -1 dist/*.tar.gz | head -n 1)"
+          mkdir -p /tmp/tarball-smoke
+          tar -xzf "$TARBALL" -C /tmp/tarball-smoke
+          TAR_ROOT="$(ls -1d /tmp/tarball-smoke/rufix-* | head -n 1)"
+          "$TAR_ROOT/bin/rufix" --version
+          "$TAR_ROOT/bin/rufix" hash README.md | grep -q "SHA-256:"
+          "$TAR_ROOT/bin/ms-sys" --version
+          "$TAR_ROOT/bin/syslinux" --version
+          "$TAR_ROOT/bin/syslinux4" --version
+          "$TAR_ROOT/bin/grub-install" --version
+          test -f "$TAR_ROOT/share/rufix/syslinux/ldlinux.c32"
+          test -f "$TAR_ROOT/share/rufix/grub/i386-pc/normal.mod"
+          rm -rf /tmp/tarball-smoke
+
+          # .deb smoke test (metadata, apt install with dependency resolution, clean removal)
+          DEB_PKG="$(ls -1 dist/*.deb | head -n 1)"
+          dpkg-deb -I "$DEB_PKG"
+          dpkg-deb -c "$DEB_PKG" | grep -q "./usr/bin/rufix"
+          sudo apt-get install -y --no-install-recommends "./$DEB_PKG"
+          /usr/bin/rufix --version
+          /usr/lib/rufix/bin/ms-sys --version
+          sudo apt-get purge -y rufix
+
+          # .rpm smoke test (metadata, file list, requirements)
+          RPM_PKG="$(ls -1 dist/*.rpm | head -n 1)"
+          rpm -qip "$RPM_PKG"
+          rpm -qlp "$RPM_PKG" | grep -q "/usr/bin/rufix"
+          rpm -qpR "$RPM_PKG"
 
       - name: Boot-test the bundled Syslinux and GRUB (RAM disk + QEMU)
         run: |
@@ -213,26 +258,29 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Upload AppImage artifact
+      - name: Upload release package artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: rufix-linux-x86_64-appimage
+          name: rufix-linux-x86_64-packages
           path: |
             dist/*.AppImage
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
             dist/*.sha256
           retention-days: 30
 
   release:
     name: Publish GitHub Release
     runs-on: ubuntu-22.04
-    # Tests and the AppImage build run in parallel; a release needs both to pass.
+    # Tests and the package build run in parallel; a release needs both to pass.
     needs: [test, build-appimage]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
     steps:
-      - name: Download AppImage artifact
+      - name: Download release package artifacts
         uses: actions/download-artifact@v4
         with:
-          name: rufix-linux-x86_64-appimage
+          name: rufix-linux-x86_64-packages
           path: dist
 
       - name: Publish GitHub Release assets
@@ -241,5 +289,8 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           files: |
             dist/*.AppImage
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
             dist/*.sha256
           generate_release_notes: true

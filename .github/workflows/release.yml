@@ -1,8 +1,9 @@
 name: Release
 
-# Run from the Actions tab: enter a version like 0.2.0. This sets that version
-# in Cargo.toml, Cargo.lock and the README, commits it to main, tags it vX.Y.Z,
-# then tests, builds and publishes the AppImage to a GitHub Release.
+# Run from the Actions tab on main: enter a version like 0.2.0. This sets that
+# version in Cargo.toml, Cargo.lock and the README, commits it to main, tags it
+# vX.Y.Z, then tests, builds and publishes the AppImage, tarball, .deb and .rpm
+# (plus .sha256 checksums) to a GitHub Release.
 #
 # The build runs here (via appimage.yml) because a tag pushed with the default
 # GITHUB_TOKEN does not start other workflows.
