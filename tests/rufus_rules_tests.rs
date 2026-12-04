@@ -254,7 +254,7 @@ fn filesystem_matrix_covers_all_eight_types() {
             &ADV_DEFAULT,
             &ImageOption::default()
         ),
-        vec![Fat16, Fat32, Ntfs, Ext2, Ext3, Ext4]
+        vec![Fat16, Fat32, Ext2, Ext3, Ext4]
     );
     assert_eq!(
         allowed_filesystems(

@@ -99,7 +99,7 @@ XML placement on target USB:
   - `Ntfs` allowed unless Grub2 lacks NTFS support.
   - `Fat16` (`< 4 GiB`) and `Fat32` (`>= 32 MiB`, `< 2 TiB`) allowed when `!has_4gb_file` and compatible with boot mode (on UEFI Windows without `4 GiB` file, `Fat32` is allowed and default; when `has_4gb_file`, `Ntfs` is forced default + `UEFI:NTFS`).
   - `Exfat` allowed when `BootSelection::UefiNtfs` or non-bootable (and allowed if user forces dual/UEFI:NTFS).
-- `Grub2`: `Fat16`, `Fat32`, `Ntfs`, `Ext2`, `Ext3`, `Ext4`.
+- `Grub2`: `Fat16`, `Fat32`, `Ext2`, `Ext3`, `Ext4`. (Rufus also offers `Ntfs`; Rufix doesn't, because the bundled GRUB 2.14 starts from NTFS but can't autoload its commands there and stops at a prompt.)
 - `Grub4Dos`: `Fat16`, `Fat32`, `Ntfs`.
 - `Syslinux4`, `Syslinux6`, `ReactOs`: `Fat16`, `Fat32`. (Rufus also offers `Ntfs` for `Syslinux6`; Rufix doesn't, because Syslinux 6.03/6.04 boots from NTFS but its NTFS reader can't find its own files on volumes made by current `mkntfs` — "No MFT record found".)
 - `UefiNtfs`: `Ntfs`, `Exfat`.
