@@ -1,0 +1,16 @@
+[package]
+name = "rufix-logo"
+version.workspace = true
+edition.workspace = true
+description = "Renders the Rufix logo and app icons from a small CPU ray tracer"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "rufix-logo"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+png = "0.18"
