@@ -10,7 +10,7 @@
 
 Rufix reproduces the exact **Rufus 4.17** drive, format, write-mode, checksum, bad-blocks, and Windows User Experience controls directly on Linux using an independent MIT-licensed Rust codebase (`rufix` CLI/core + `rufix-gui` GPUI desktop app) — with **zero synthetic presets**. Pick your ISO and USB drive, inspect dynamic partition/filesystem rules, configure any of the 12 explicit WUE checkboxes if installing Windows, review the generated execution plan, and write safely.
 
-> **Current status (`v0.2.0-dev.5`):** Rufus 4.17 parity option & cascade engine, single-pass MD5/SHA-1/SHA-256/SHA-512 hashing, hardware-tested multi-filesystem Linux writer & verifier (with automatic `install.wim` splitting for FAT32, a built-in UEFI:NTFS partition, and BIOS boot code for MBR Windows sticks), 12-option WUE `autounattend.xml` / `unattend.xml` generator, [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
+> **Current status (`v0.2.0`):** Rufus 4.17 parity option & cascade engine, single-pass MD5/SHA-1/SHA-256/SHA-512 hashing, hardware-tested multi-filesystem Linux writer & verifier (with automatic `install.wim` splitting for FAT32, a built-in UEFI:NTFS partition, and BIOS boot code for MBR Windows sticks), 12-option WUE `autounattend.xml` / `unattend.xml` generator, [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
 
 ### Install (Linux x86_64)
 
