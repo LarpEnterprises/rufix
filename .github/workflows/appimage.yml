@@ -199,8 +199,19 @@ jobs:
           # fetched (hash-checked) as the runner user; the tests find them under sudo.
           sudo apt-get install -y --no-install-recommends ntfs-3g
           APPIMAGE_EXTRACT_AND_RUN=1 "$(ls dist/*.AppImage)" --cli boot-files fetch
-          sudo /tmp/squashfs-root/usr/bin/ramdisk_tests --ignored --test-threads=1 --nocapture \
+          mkdir -p /tmp/rufix-failed-boots
+          sudo RUFIX_TEST_KEEP_FAILED=/tmp/rufix-failed-boots /tmp/squashfs-root/usr/bin/ramdisk_tests \
+            --ignored --test-threads=1 --nocapture \
             freedos reactos grub4dos grub2_boots syslinux6 syslinux4 standalone
+
+      - name: Upload drive images that failed to boot
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-boot-images
+          path: /tmp/rufix-failed-boots/
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload AppImage artifact
         uses: actions/upload-artifact@v4
