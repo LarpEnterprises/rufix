@@ -17,9 +17,7 @@
 //!   so exFAT + UEFI:NTFS needs Secure Boot disabled)
 
 use anyhow::{bail, Context, Result};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::fat12::build_fat12_image;
 
@@ -37,20 +35,12 @@ pub const LOADER_VERSION: &str = "v2.8";
 pub const NTFS_DRIVER_VERSION: &str = "1.9";
 pub const EXFAT_DRIVER_VERSION: &str = "v1.13";
 
-/// One pinned upstream file.
-#[derive(Debug, Clone, Copy)]
-pub struct PayloadFile {
-    /// File name of the release asset (also its name in the cache).
-    pub asset: &'static str,
-    pub url: &'static str,
-    pub sha256: &'static str,
-    /// Where the UEFI:NTFS loader expects it inside the FAT image.
-    pub image_path: &'static str,
-}
+pub use crate::payload::PayloadFile;
+use crate::payload::PayloadSet;
 
 macro_rules! payload {
     ($asset:literal, $base:literal, $sha:literal, $dest:literal) => {
-        PayloadFile { asset: $asset, url: concat!($base, $asset), sha256: $sha, image_path: $dest }
+        PayloadFile { asset: $asset, url: concat!($base, $asset), sha256: $sha, image_path: $dest, archive: None }
     };
 }
 
@@ -88,114 +78,43 @@ pub fn payload_id() -> String {
     format!("uefi-ntfs-{LOADER_VERSION}_ntfs-3g-{NTFS_DRIVER_VERSION}_efifs-{EXFAT_DRIVER_VERSION}")
 }
 
-fn sha256_hex(data: &[u8]) -> String {
-    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+/// The pinned payload as a [`PayloadSet`] (searched, cached and fetched
+/// like the other pinned boot files).
+pub fn payload_set() -> PayloadSet {
+    PayloadSet {
+        id: payload_id(),
+        description: payload_description(),
+        env_dir: "RUFIX_UEFI_NTFS_DIR",
+        share_dir: "uefi-ntfs",
+        files: PAYLOAD,
+    }
 }
 
 /// Read every payload file from `dir`, checking each against its pinned hash.
 pub fn load_payload(dir: &Path) -> Result<Vec<(&'static str, Vec<u8>)>> {
-    PAYLOAD
-        .iter()
-        .map(|f| {
-            let path = dir.join(f.asset);
-            let data = std::fs::read(&path).with_context(|| format!("missing {}", path.display()))?;
-            let got = sha256_hex(&data);
-            if got != f.sha256 {
-                bail!("{} has SHA-256 {got}, expected {}", path.display(), f.sha256);
-            }
-            Ok((f.image_path, data))
-        })
-        .collect()
-}
-
-fn payload_is_complete(dir: &Path) -> bool {
-    load_payload(dir).is_ok()
+    payload_set().load(dir)
 }
 
 /// Cache directory for the current user (`$XDG_CACHE_HOME` or `~/.cache`).
 pub fn user_cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("rufix").join(payload_id()))
-}
-
-/// When running under `pkexec` or `sudo`, the cache of the user who ran it:
-/// both reset `HOME`, so a payload that user fetched would otherwise be missed.
-fn invoking_user_cache_dir() -> Option<PathBuf> {
-    let uid = std::env::var("PKEXEC_UID").or_else(|_| std::env::var("SUDO_UID")).ok()?;
-    let uid: u32 = uid.trim().parse().ok()?;
-    let out = Command::new("getent").args(["passwd", &uid.to_string()]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let line = String::from_utf8(out.stdout).ok()?;
-    let home = line.trim().split(':').nth(5).filter(|h| !h.is_empty())?;
-    Some(PathBuf::from(home).join(".cache").join("rufix").join(payload_id()))
-}
-
-/// Running as root on behalf of another user (`sudo`/`pkexec`).
-fn elevated_for_another_user() -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let root = std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0);
-    root && (std::env::var_os("SUDO_UID").is_some() || std::env::var_os("PKEXEC_UID").is_some())
+    payload_set().user_cache_dir()
 }
 
 /// Places a payload is looked for, in order. Every one is hash-checked, so
 /// reading a user-owned cache while running as root is safe.
 pub fn payload_search_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(dir) = std::env::var_os("RUFIX_UEFI_NTFS_DIR").filter(|v| !v.is_empty()) {
-        dirs.push(PathBuf::from(dir));
-    }
-    // Packaged next to the binary: <prefix>/bin/rufix → <prefix>/share/rufix/uefi-ntfs.
-    if let Some(prefix) = std::env::current_exe().ok().and_then(|exe| exe.parent()?.parent().map(Path::to_path_buf)) {
-        dirs.push(prefix.join("share/rufix/uefi-ntfs"));
-    }
-    dirs.push(PathBuf::from("/usr/share/rufix/uefi-ntfs"));
-    dirs.extend(user_cache_dir());
-    dirs.extend(invoking_user_cache_dir());
-    dirs
+    payload_set().search_dirs()
 }
 
 /// The first search directory holding a complete, hash-correct payload.
 pub fn find_payload() -> Option<PathBuf> {
-    payload_search_dirs().into_iter().find(|d| payload_is_complete(d))
+    payload_set().find()
 }
 
 /// Download the pinned payload into `dir` with `curl`, keeping files that
-/// are already there and correct. Every file is hash-checked before it is
-/// moved into place, so a failed or tampered download leaves nothing behind.
+/// are already there and correct.
 pub fn fetch_payload(dir: &Path, log: &mut dyn FnMut(&str)) -> Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
-    for f in PAYLOAD {
-        let dest = dir.join(f.asset);
-        if std::fs::read(&dest).is_ok_and(|d| sha256_hex(&d) == f.sha256) {
-            continue;
-        }
-        log(&format!("Downloading {}", f.url));
-        let partial = dir.join(format!("{}.part", f.asset));
-        let status = Command::new("curl")
-            .args(["--fail", "--silent", "--show-error", "--location", "--proto", "=https"])
-            .args(["--retry", "3", "--max-time", "120", "--output"])
-            .arg(&partial)
-            .arg(f.url)
-            .status()
-            .context("failed to run curl (is it installed?)")?;
-        if !status.success() {
-            let _ = std::fs::remove_file(&partial);
-            bail!("download failed: {}", f.url);
-        }
-        let data = std::fs::read(&partial)?;
-        let got = sha256_hex(&data);
-        if got != f.sha256 {
-            let _ = std::fs::remove_file(&partial);
-            bail!("{} has SHA-256 {got}, expected {}", f.url, f.sha256);
-        }
-        std::fs::rename(&partial, &dest)?;
-    }
-    Ok(())
+    payload_set().fetch(dir, log)
 }
 
 /// Build the UEFI:NTFS partition image from arbitrary files. Exposed so tests
@@ -273,18 +192,7 @@ pub fn prepare_image(supplied: Option<&Path>, log: &mut dyn FnMut(&str)) -> Resu
             return Ok(PreparedImage { path: p.clone(), temp: false });
         }
         ImageSource::Payload(dir) => dir.clone(),
-        ImageSource::Download => {
-            // Root with the invoking user's HOME kept (`sudo -E`) would leave
-            // root-owned files in that user's cache; use a throwaway dir then.
-            let dir = if elevated_for_another_user() {
-                work.join("payload")
-            } else {
-                user_cache_dir().context("no cache directory (HOME is not set)")?
-            };
-            log(&format!("Fetching {} into {}", payload_description(), dir.display()));
-            fetch_payload(&dir, log)?;
-            dir
-        }
+        ImageSource::Download => payload_set().ensure(&work, log)?,
     };
     let image = build_image(&payload_dir)?;
     std::fs::create_dir_all(&work)?;

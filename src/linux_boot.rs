@@ -260,8 +260,9 @@ pub fn write_mbr_code(disk: &str, code: &[u8]) -> Result<()> {
 /// Install GRUB for BIOS to `disk`, with its files under `root/boot/grub`
 /// (`root` is the mounted partition). If the ISO keeps its BIOS config
 /// somewhere else (Fedora: `boot/grub2/grub.cfg`), a one-line
-/// `boot/grub/grub.cfg` hands over to it.
-pub fn install_grub(disk: &str, root: &Path, config: &str) -> Result<()> {
+/// `boot/grub/grub.cfg` hands over to it. With no `config`, GRUB starts at
+/// its prompt (the standalone GRUB boot selection).
+pub fn install_grub(disk: &str, root: &Path, config: Option<&str>) -> Result<()> {
     let grub_install = grub_install().context("`grub-install` was not found")?;
     let platform = grub_bios_platform_dir().context("GRUB's BIOS files (i386-pc) were not found")?;
     let boot = root.join("boot");
@@ -272,6 +273,7 @@ pub fn install_grub(disk: &str, root: &Path, config: &str) -> Result<()> {
         &["--target=i386-pc", &dir_arg, &boot_arg, "--locales=", "--themes=", "--fonts=", "--force", disk],
     )?;
     let default_cfg = boot.join("grub/grub.cfg");
+    let Some(config) = config else { return Ok(()) };
     if !default_cfg.exists() {
         std::fs::write(&default_cfg, grub_stub_config(config))
             .with_context(|| format!("cannot write {}", default_cfg.display()))?;

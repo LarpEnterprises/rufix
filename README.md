@@ -38,7 +38,7 @@ See [docs/rufus-parity-spec.md](docs/rufus-parity-spec.md) for the complete cont
 | **Integrity Verification** | Read-only filesystem checks (`fsck.fat -n`, `ntfsfix -n`, `fsck.exfat -n`, `e2fsck -fn`, `udfinfo`), raw prefix SHA-256 check, write/sync/re-read payload test, and structural validation of generated XML across `windowsPE`, `specialize`, `oobeSystem`, and `offlineServicing`. |
 | **Interactive Terminal Wizard** | `rufix wizard` walks through target-drive selection (with USB hard-drive toggle), local image discovery, boot/image/write-mode options, partition scheme, target system, file system, cluster size, label, advanced drive/format properties, all 12 WUE flags, a destructive confirmation, and a live progress bar during partitioning, formatting, DD writing and ISO extraction. |
 
-> **Note:** ISO-mode writes on MBR get BIOS boot code: Windows ISOs a Windows MBR and boot record, Linux ISOs Syslinux or GRUB to match the ISO (see *Legacy BIOS Boot* below). The legacy boot *selections* (`FreeDOS`, `Syslinux`, `ReactOS`, `Grub 2`, `Grub4DOS`) are modeled in the option/cascade engine but refused at write time until their payloads land in `v0.3.x`; `MS-DOS` is refused permanently (Rufus takes it from Microsoft's own files).
+> **Note:** ISO-mode writes on MBR get BIOS boot code: Windows ISOs a Windows MBR and boot record, Linux ISOs Syslinux or GRUB to match the ISO (see *Legacy BIOS Boot* below). The boot *selections* that need no image (`FreeDOS`, `Syslinux 4.x`/`6.x`, `ReactOS`, `Grub 2`, `Grub4DOS`) make a freshly formatted drive boot that loader (see *Boot Selections Without an Image* below); `MS-DOS` is refused permanently (Rufus takes it from Microsoft's own files).
 
 ---
 
@@ -195,6 +195,11 @@ cargo run -- wue \
 cargo run -- format --device /dev/sdX --scheme gpt --fs fat32 --label RUFIX --dry-run
 sudo ./target/debug/rufix format --device /dev/sdX --scheme gpt --fs ntfs --label RUFIX_WIN --verify
 
+# 5b. Make a drive boot FreeDOS / Syslinux / GRUB / Grub4DOS / ReactOS without an image
+#     (--boot free-dos | syslinux4 | syslinux6 | grub2 | grub4-dos | react-os; MBR only)
+cargo run -- boot-files status
+sudo ./target/debug/rufix format --device /dev/sdX --boot free-dos --scheme mbr --fs fat32 --label FREEDOS
+
 # 6. Preview or write an ISO/raw image to USB (write-mode: iso | dd)
 cargo run -- write \
   --iso /path/to/Win11.iso \
@@ -307,6 +312,21 @@ Live ISOs find their files again by volume label (`root=live:CDLABEL=…`, `arch
 
 With the default `BIOS or UEFI` target, a missing `syslinux` or GRUB only means no BIOS boot (the plan says so and the drive boots on UEFI); a `BIOS (or UEFI-CSM)` target stops the write before the drive is touched. Syslinux and GRUB are installed on FAT only; the same `ERROR:`/UEFI-only rules as exFAT above apply to other file systems. ISOs that rely on symbolic links (Proxmox VE) can't be copied to FAT at all: write those in DD mode, as their makers say. The AppImage carries both, built from pinned, hash-checked upstream releases: Syslinux 6.03 (`packaging/appimage/build-syslinux.sh`: the installer is compiled from source, the BIOS boot files are the release's own) and GRUB 2.14 for BIOS (`packaging/appimage/build-grub.sh`). CI boots both from the extracted AppImage on a RAM disk in QEMU. Other installs use the system's `syslinux`, and GRUB with BIOS support (`grub` on Arch, `grub-pc-bin` on Debian/Ubuntu, `grub2-pc-modules` on Fedora).
 
+#### Boot Selections Without an Image
+
+Like Rufus, `rufix format --boot …` (or the *Boot selection* list in the GUI and wizard) makes a freshly formatted MBR drive boot a loader with no image: you get a DOS prompt or a boot loader waiting for your own files and configuration.
+
+| Boot selection | File systems | MBR | Partition boot record | Files Rufix puts on the drive |
+|---|---|---|---|---|
+| FreeDOS | FAT16, FAT32 | `ms-sys --mbr` | `ms-sys` FreeDOS boot record | `KERNEL.SYS` (kernel 2046), `COMMAND.COM` (FreeCOM 0.86), an empty `AUTOEXEC.BAT` |
+| ReactOS | FAT16, FAT32 | `ms-sys` ReactOS MBR | `ms-sys` ReactOS boot record | `FREELDR.SYS` (0.4.15) and a starter `freeldr.ini` |
+| Grub4DOS | FAT16, FAT32, NTFS | Grub4DOS `grldr.mbr` (16 sectors) | — | `grldr` (0.4.6a) and a starter `menu.lst` |
+| Grub 2 | FAT16, FAT32, NTFS, ext2/3/4 | `grub-install --target=i386-pc` | — | `/boot/grub` (starts at the GRUB prompt) |
+| Syslinux 6.x | FAT16, FAT32 | Syslinux `mbr.bin` | `syslinux --install` | `ldlinux.sys`, `ldlinux.c32` (starts at `boot:`) |
+| Syslinux 4.x | FAT16, FAT32 | Syslinux `mbr.bin` | `syslinux4 --install` | `ldlinux.sys` (starts at `boot:`) |
+
+The FreeDOS, ReactOS and Grub4DOS files are GPL and built by their upstream projects; Rufix doesn't ship them but downloads pinned GitHub releases and checks the SHA-256 of each file every time it is used (`rufix boot-files status` lists them and what each selection still needs; `rufix boot-files fetch` downloads them ahead of time into `~/.cache/rufix/`, or they are fetched before the drive is touched). The ReactOS file comes out of the 0.4.15 boot CD, a ~117 MB download of which only the 400 KiB `freeldr.sys` is kept. `RUFIX_FREEDOS_DIR`, `RUFIX_GRUB4DOS_DIR`, `RUFIX_REACTOS_DIR` or `<prefix>/share/rufix/<id>` can supply them instead (same hash check). Syslinux 4.07's installer is built from source into the AppImage as `syslinux4` (`packaging/appimage/build-syslinux4.sh`); elsewhere, install one under that name. A missing tool stops the format before the drive is touched. Unlike Rufus, Syslinux 6.x is FAT-only: Syslinux 6.03/6.04 boots from NTFS, but its NTFS reader can't find its own files on volumes made by current `mkntfs`. On NTFS, Rufix also writes the partition's real start sector and a standard geometry into the boot sector, which `mkntfs` leaves at 0 on some devices (Grub4DOS can't read the drive without them). The RAM-disk suite boots each selection in QEMU (SeaBIOS) on FAT16 and FAT32, plus NTFS for Grub4DOS and NTFS and ext4 for GRUB 2 (GRUB 2 on ext2/ext3 is offered but not boot-tested).
+
 ### RAM-Disk "Virtual USB" Test Suite (Root — Opt-In, No Hardware)
 
 `tests/ramdisk_tests.rs` runs real partition/format/write/verify jobs against a loop device backed by a sparse file in RAM (`/dev/shm`, tmpfs). It covers everything a USB stick would except USB detection and flash-media quirks, without wearing out real hardware. Prefer it over the hardware suite for day-to-day testing.
@@ -350,7 +370,7 @@ Rufix follows SemVer (`0.MINOR.PATCH[-dev.N]`) defined in [AGENTS.md](AGENTS.md)
 - **`v0.2` — Rufus 4.17 Parity Engine, GPUI App & AppImage CI** 🚧 *(in progress on `main`)*
   - Rufus 4.17 option model & dynamic cascade rules (`src/options.rs`, `src/rules.rs`, **zero presets**), single-pass 4-hash calculator (`src/hash.rs`), `badblocks` integration, Linux persistence partition formatting, `save-image`, 12-option WUE XML engine (`src/wue.rs`), interactive terminal wizard (`src/wizard.rs`) with live write/extraction progress, clean dark-neutral GPUI desktop app (`crates/rufix-gui`) with WUE / Checksums `#` / ISOHybrid / Confirm modals, portable x86_64 AppImage CI.
 - **`v0.3` — Bundled Bootloaders, WIM Splitting & ISO Downloader**
-  - ✅ UEFI:NTFS partition builder (pinned, hash-checked upstream payload), ✅ automatic `install.wim` splitting for FAT32 (`wimlib`), ✅ Fido-style Windows ISO downloader + official checksum database checks, ✅ BIOS boot code for MBR Windows sticks, ✅ Syslinux / GRUB BIOS boot for Linux ISOs in ISO mode, FreeDOS and the standalone Syslinux / GRUB boot selections, ✅ CA 2023 `boot.wim` patching.
+  - ✅ UEFI:NTFS partition builder (pinned, hash-checked upstream payload), ✅ automatic `install.wim` splitting for FAT32 (`wimlib`), ✅ Fido-style Windows ISO downloader + official checksum database checks, ✅ BIOS boot code for MBR Windows sticks, ✅ Syslinux / GRUB BIOS boot for Linux ISOs in ISO mode, ✅ FreeDOS, Syslinux 4/6, GRUB 2, Grub4DOS and ReactOS boot selections, ✅ CA 2023 `boot.wim` patching.
 - **`v0.4` — Extended Unattend Customization & Config Import/Export**
   - Portable `.rufix.json` config import/export in GUI, extra unattended customization panels, Wi-Fi profiles, custom script hooks, raw XML escape hatch, and hardware-test polish.
 - **`v1.0` — Stable Release**

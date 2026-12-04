@@ -100,8 +100,8 @@ XML placement on target USB:
   - `Fat16` (`< 4 GiB`) and `Fat32` (`>= 32 MiB`, `< 2 TiB`) allowed when `!has_4gb_file` and compatible with boot mode (on UEFI Windows without `4 GiB` file, `Fat32` is allowed and default; when `has_4gb_file`, `Ntfs` is forced default + `UEFI:NTFS`).
   - `Exfat` allowed when `BootSelection::UefiNtfs` or non-bootable (and allowed if user forces dual/UEFI:NTFS).
 - `Grub2`: `Fat16`, `Fat32`, `Ntfs`, `Ext2`, `Ext3`, `Ext4`.
-- `Syslinux6`, `Grub4Dos`: `Fat16`, `Fat32`, `Ntfs`.
-- `Syslinux4`, `ReactOs`: `Fat16`, `Fat32`.
+- `Grub4Dos`: `Fat16`, `Fat32`, `Ntfs`.
+- `Syslinux4`, `Syslinux6`, `ReactOs`: `Fat16`, `Fat32`. (Rufus also offers `Ntfs` for `Syslinux6`; Rufix doesn't, because Syslinux 6.03/6.04 boots from NTFS but its NTFS reader can't find its own files on volumes made by current `mkntfs` — "No MFT record found".)
 - `UefiNtfs`: `Ntfs`, `Exfat`.
 
 ### 5.3 Cluster Size Tables (Rufus `SetFileSystemAndClusterSize`)
@@ -137,4 +137,5 @@ XML placement on target USB:
 - **Extended Label (`create_extended_label_and_icon`)**: writes `[autorun]\r\nlabel=<raw_label>\r\n` to `autorun.inf` on the mounted target partition when the sanitized label differs or option is enabled.
 - **Bad Blocks (`check_bad_blocks`)**: invokes `badblocks -w -s -v` (or native multi-pass pattern write+verify with `0x55`, `0xAA`, `0xFF`, `0x00` matching Rufus's 1/2/4 pass modes) on the unmounted physical device prior to partitioning.
 - **Persistence Partition**: for Linux ISOs when `ImageOption::Persistence { size_mb } > 0`, adds a trailing `ext4` partition labeled `casper-rw` (Ubuntu) or `persistence` (Debian/generic, with `persistence.conf` containing `/ union`).
+- **Boot selections without an image** (`src/standalone_boot.rs`): after formatting partition 1, `FreeDos`/`ReactOs` write an `ms-sys` MBR and FreeDOS/ReactOS FAT boot record (hidden sectors and drive number patched) plus pinned `KERNEL.SYS`+`COMMAND.COM` / `FREELDR.SYS`; `Grub4Dos` writes the 16-sector `grldr.mbr` plus `grldr`; `Grub2` runs `grub-install --target=i386-pc`; `Syslinux6`/`Syslinux4` run `syslinux`/`syslinux4 --install` plus Syslinux's `mbr.bin`. Upstream files are downloaded from pinned releases and SHA-256-checked on every use; `MsDos` stays refused.
 - **Windows-Only Subsystems on Linux**: `MsDos` / `WindowsToGo` validate cleanly in the option model & plan; when an operation requires Windows-only tools (`dism`/`bcdboot`/MS-DOS files), Rufix reports an explicit, actionable diagnostic rather than silently doing the wrong thing.

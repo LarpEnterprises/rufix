@@ -55,6 +55,7 @@ pub fn run_wizard(dry_run: bool, assume_yes: bool) -> Result<()> {
         &[
             "Flash a distro / Windows image to the drive".to_string(),
             "Format the drive only (no image)".to_string(),
+            "Make the drive boot FreeDOS, Syslinux, GRUB, Grub4DOS or ReactOS (no image)".to_string(),
         ],
         0,
     )?;
@@ -63,6 +64,21 @@ pub fn run_wizard(dry_run: bool, assume_yes: bool) -> Result<()> {
         cfg.boot_selection = BootSelection::NonBootable;
         reconcile_config(&mut cfg, Some(&device), None);
         println!("Format-only mode selected.");
+        None
+    } else if action == 2 {
+        let loaders = crate::standalone_boot::Loader::ALL;
+        let names: Vec<String> = loaders.iter().map(|l| l.name().to_string()).collect();
+        let pick = choose_index("Boot selection:", &names, 0)?;
+        cfg.boot_selection = match loaders[pick] {
+            crate::standalone_boot::Loader::FreeDos => BootSelection::FreeDos,
+            crate::standalone_boot::Loader::Syslinux4 => BootSelection::Syslinux4,
+            crate::standalone_boot::Loader::Syslinux6 => BootSelection::Syslinux6,
+            crate::standalone_boot::Loader::Grub2 => BootSelection::Grub2,
+            crate::standalone_boot::Loader::Grub4Dos => BootSelection::Grub4Dos,
+            crate::standalone_boot::Loader::ReactOs => BootSelection::ReactOs,
+        };
+        reconcile_config(&mut cfg, Some(&device), None);
+        println!("{} selected.", cfg.boot_selection.display_name());
         None
     } else {
         let (path, report) = select_image()?;
