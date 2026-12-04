@@ -87,12 +87,13 @@ fn boot_selection_visibility_and_labels_match_rufus() {
         ]
     );
     let advanced = allowed_boot_selections(true);
-    assert_eq!(advanced.len(), 10);
+    assert_eq!(advanced.len(), 11);
     for boot in &advanced {
         assert_eq!(boot.is_advanced(), !standard.contains(boot));
         assert!(!boot.display_name().is_empty());
     }
     assert_eq!(BootSelection::UefiNtfs.display_name(), "UEFI:NTFS");
+    assert_eq!(BootSelection::Ventoy.display_name(), "Ventoy");
     assert_eq!(
         BootSelection::DiskOrIsoImage.display_name(),
         "Disk or ISO image (Please select)"
