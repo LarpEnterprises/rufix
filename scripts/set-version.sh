@@ -24,12 +24,63 @@ awk -v v="$version" '
 ' Cargo.toml > Cargo.toml.new || { rm -f Cargo.toml.new; echo "error: no version in [workspace.package] of Cargo.toml" >&2; exit 1; }
 mv Cargo.toml.new Cargo.toml
 
-# Cargo.lock: the version line right after each workspace crate's name.
-awk -v v="$version" '
-  /^name = "(rufix|rufix-gui)"$/ { print; getline; if ($0 ~ /^version = /) { $0 = "version = \"" v "\""; n++ } }
-  { print }
-  END { if (n != 2) exit 1 }
-' Cargo.lock > Cargo.lock.new || { rm -f Cargo.lock.new; echo "error: expected rufix and rufix-gui in Cargo.lock" >&2; exit 1; }
+# Cargo.lock: the version line right after every workspace crate's name.
+# The crate list comes from [workspace] members and their manifests, so a new
+# workspace crate needs no change here.
+member_paths=$(awk '
+  /^members = \[/ { inside = 1 }
+  inside {
+    line = $0
+    while (match(line, /"[^"]*"/)) {
+      print substr(line, RSTART + 1, RLENGTH - 2)
+      line = substr(line, RSTART + RLENGTH)
+    }
+    if ($0 ~ /\]/) inside = 0
+  }
+' Cargo.toml)
+[ -n "$member_paths" ] || { echo "error: no [workspace] members in Cargo.toml" >&2; exit 1; }
+
+member_names=""
+member_count=0
+for member in $member_paths; do
+  manifest="$member/Cargo.toml"
+  [ "$member" = "." ] && manifest="Cargo.toml"
+  name=$(awk -F'"' '/^\[package\]/ { seen = 1 } seen && /^name[[:space:]]*=/ { print $2; exit }' "$manifest")
+  [ -n "$name" ] || { echo "error: no package name in $manifest" >&2; exit 1; }
+  member_names="$member_names $name"
+  member_count=$((member_count + 1))
+done
+member_names=${member_names# }
+
+awk -v v="$version" -v names="$member_names" -v expected="$member_count" '
+  BEGIN {
+    split(names, list, " ")
+    for (i = 1; i <= expected; i++) wanted[list[i]] = 1
+  }
+  {
+    update = 0
+    if ($0 ~ /^name = "/) {
+      name = $0
+      sub(/^name = "/, "", name)
+      sub(/"$/, "", name)
+      if (name in wanted) { update = 1; delete wanted[name] }
+    }
+    if (update) {
+      print
+      if ((getline) > 0) {
+        if ($0 ~ /^version = /) { n++; print "version = \"" v "\"" } else { print }
+      }
+      next
+    }
+    print
+  }
+  END {
+    if (n != expected) {
+      printf "error: updated %d of %d workspace crates in Cargo.lock\n", n, expected > "/dev/stderr"
+      exit 1
+    }
+  }
+' Cargo.lock > Cargo.lock.new || { rm -f Cargo.lock.new; echo "error: could not update every workspace crate in Cargo.lock" >&2; exit 1; }
 mv Cargo.lock.new Cargo.lock
 
 # README: the "Current status (`vX.Y.Z`)" line.

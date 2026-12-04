@@ -246,10 +246,12 @@ pages, joined to the public SKU list for the build number and language names. Wh
 Microsoft publishes a new release:
 
 ```bash
-python3 scripts/update-iso-checksums.py > data/windows-iso-sha256.json
+cargo run -p rufix-iso-checksums > data/windows-iso-sha256.json
 git diff data/windows-iso-sha256.json   # review, then commit with `feat:` or `fix:`
 cargo test -p rufix isodb
 ```
+
+The updater fetches the pages with `curl`.
 
 The Windows 10 page no longer publishes hashes, so Windows 10 downloads report
 `not in database` (compare manually if you have a trusted value).
@@ -263,6 +265,17 @@ Requires `appimagetool` (in `PATH` or via `APPIMAGETOOL=/path/to/appimagetool`):
 ```
 
 Outputs `dist/Rufix-<version>-x86_64.AppImage` and `.sha256`.
+
+### Regenerate the Logo and App Icons
+
+`packaging/logo/rufix-logo.png` and the hicolor icons in `packaging/appimage/icons/` are rendered by the small CPU ray tracer in `crates/rufix-logo`; no Blender or Python is needed:
+
+```bash
+cargo run --release -p rufix-logo -- \
+    --out packaging/logo/rufix-logo.png --icons packaging/appimage/icons
+```
+
+`--samples`, `--length`, `--fill` and `--exposure` tune the render. The defaults reproduce the committed assets; a full run takes about half a minute.
 
 ### UEFI:NTFS Boot Partition
 

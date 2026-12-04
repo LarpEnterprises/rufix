@@ -4487,6 +4487,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rufix-iso-checksums"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rufix-logo"
+version = "0.3.0"
+dependencies = [
+ "clap",
+ "png 0.18.1",
+]
+
+[[package]]
 name = "rust-embed"
 version = "8.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
