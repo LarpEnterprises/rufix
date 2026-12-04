@@ -5,6 +5,7 @@
 
 pub mod badblocks;
 pub mod bios_boot;
+pub mod ca2023;
 pub mod devices;
 pub mod fat12;
 pub mod hash;
