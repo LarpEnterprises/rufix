@@ -55,7 +55,6 @@ impl BootSelection {
                 | Self::Grub2
                 | Self::Grub4Dos
                 | Self::UefiNtfs
-                | Self::Ventoy
         )
     }
 

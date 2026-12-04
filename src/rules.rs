@@ -19,6 +19,7 @@ const STANDARD_BOOT: &[BootSelection] = &[
     BootSelection::DiskOrIsoImage,
     BootSelection::MsDos,
     BootSelection::FreeDos,
+    BootSelection::Ventoy,
 ];
 const ADVANCED_BOOT: &[BootSelection] = &[
     BootSelection::Syslinux4,
@@ -27,7 +28,6 @@ const ADVANCED_BOOT: &[BootSelection] = &[
     BootSelection::Grub2,
     BootSelection::Grub4Dos,
     BootSelection::UefiNtfs,
-    BootSelection::Ventoy,
 ];
 
 fn powers(from: u32, to: u32) -> Vec<u32> {
@@ -741,10 +741,10 @@ mod tests {
 
     #[test]
     fn advanced_boot_toggle_controls_visibility() {
-        assert_eq!(allowed_boot_selections(false).len(), 4);
+        assert_eq!(allowed_boot_selections(false).len(), 5);
         assert_eq!(allowed_boot_selections(true).len(), 11);
         assert!(BootSelection::UefiNtfs.is_advanced());
-        assert!(BootSelection::Ventoy.is_advanced());
+        assert!(!BootSelection::Ventoy.is_advanced());
         assert!(!BootSelection::FreeDos.is_advanced());
     }
 

@@ -84,6 +84,7 @@ fn boot_selection_visibility_and_labels_match_rufus() {
             BootSelection::DiskOrIsoImage,
             BootSelection::MsDos,
             BootSelection::FreeDos,
+            BootSelection::Ventoy,
         ]
     );
     let advanced = allowed_boot_selections(true);
