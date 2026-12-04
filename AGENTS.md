@@ -35,7 +35,10 @@ Only releases are tagged. `-dev.N` versions are never tagged.
 1. Increment `-dev.N` (e.g. `0.1.0-dev.1` → `0.1.0-dev.2`) when landing notable increments on `main` before a milestone release.
 2. Bump `MINOR` (`0.1.x` → `0.2.0-dev.1`) when starting the next roadmap milestone.
 3. Bump `PATCH` (`0.2.0` → `0.2.1`) for bug fixes after a tagged release.
-4. To release, strip `-dev.N` from `[workspace.package].version` on `main` (e.g. `0.2.0-dev.3` → `0.2.0`), then push an annotated tag `vX.Y.Z` to trigger the GitHub Release AppImage artifact upload.
+4. To release, run the **Release** workflow from the Actions tab on `main` with the version (e.g. `0.2.0`). It runs `scripts/set-version.sh` (Cargo.toml, Cargo.lock, README status line), commits `chore: release vX.Y.Z` to `main`, pushes the annotated tag `vX.Y.Z`, then tests, builds and publishes the AppImage and its `.sha256` to a GitHub Release.
+   If the build fails after the tag is pushed: for a flaky failure, use *Re-run failed jobs* on the same run. If it needs a code fix, delete the tag (`git push origin :refs/tags/vX.Y.Z`), land the fix on `main`, and run Release again with the same version; it sees the version is already set and tags the fixed `main`.
+   Pushing a tag by hand still works, but the build fails unless the tag matches `[workspace.package].version`; run `scripts/set-version.sh X.Y.Z` and commit first.
+5. After a release, start the next cycle with `scripts/set-version.sh 0.2.1-dev.1` (or the next milestone's `-dev.1`).
 
 ### Conventional Commits
 
