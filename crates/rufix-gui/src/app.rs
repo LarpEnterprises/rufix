@@ -1980,6 +1980,13 @@ impl RufixApp {
             }),
         ));
 
+        if self.state.ventoy_has_windows_iso() {
+            section = section.child(components::muted_line(format!(
+                "Ventoy: applies to {}. At boot, Ventoy offers these options or \"Boot without auto installation template\".",
+                self.state.ventoy_windows_names().join(", ")
+            )));
+        }
+
         if self.state.wue_modal_open {
             return section.child(components::muted_line(
                 "Windows User Experience options are open in the editor dialog.",
@@ -2027,6 +2034,7 @@ impl RufixApp {
 
     fn render_wue_controls(&self, prefix: &str, window: &Window, cx: &mut Context<Self>) -> Div {
         let wue = &self.state.config.wue;
+        let ventoy = self.state.is_ventoy();
         let expert = self.state.config.advanced_drive.expert_mode;
         let mut body = div().w_full().flex().flex_col().gap(px(theme::SPACE_2));
 
@@ -2176,9 +2184,13 @@ impl RufixApp {
         body = body.child(flag_row(
             SharedString::new(format!("{prefix}-silent")),
             "SILENTLY erase disk and install Windows",
-            Some("Unattended GPT wipe of Disk 0 during Windows Setup"),
+            Some(if ventoy {
+                "Not available in Ventoy mode (it would rename the drive's VTOYEFI partition)"
+            } else {
+                "Unattended GPT wipe of Disk 0 during Windows Setup"
+            }),
             wue.silent_install,
-            true,
+            !ventoy || wue.silent_install,
             cx.listener(|view: &mut Self, _, _, cx| {
                 let next = !view.state.config.wue.silent_install;
                 view.state.set_silent_install(next);
@@ -2268,9 +2280,11 @@ impl RufixApp {
             .child(flag_row(
                 SharedString::new(format!("{prefix}-ms2023")),
                 "Use 'Windows CA 2023' signed bootloaders (needs compatible PC)",
-                None,
+                ventoy.then_some(
+                    "Not available in Ventoy mode (Ventoy boots the ISO unmodified)",
+                ),
                 wue.use_ms2023_bootloaders,
-                true,
+                !ventoy || wue.use_ms2023_bootloaders,
                 cx.listener(|view: &mut Self, _, _, cx| {
                     let next = !view.state.config.wue.use_ms2023_bootloaders;
                     view.state.set_use_ms2023_bootloaders(next);
@@ -3117,7 +3131,7 @@ impl Render for RufixApp {
             .child(components::group_box(self.render_image(cx)))
             .child(components::group_box(self.render_target(cx)))
             .child(components::group_box(self.render_options(window, cx)));
-        if self.state.is_windows_iso() && self.state.show_wue_button() {
+        if self.state.wue_applies() && self.state.show_wue_button() {
             body = body.child(components::group_box(self.render_windows_setup(window, cx)));
         }
         body = body.child(components::group_box(self.render_details(cx)));

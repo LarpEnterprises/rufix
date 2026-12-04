@@ -22,15 +22,15 @@ use rufix::rules::{
     check_image_fits_device, check_ventoy_images_fit_device, reconcile_config,
 };
 use rufix::ventoy::{
-    build_ventoy_plan, is_supported_image, supported_extensions_display,
-    validate_ventoy_image_paths, VentoyOptions,
+    build_ventoy_plan, detect_windows_images, is_supported_image,
+    supported_extensions_display, validate_ventoy_image_paths, VentoyOptions,
 };
 use rufix::writer::{
     build_format_plan, build_write_plan, format_options_from_config, sanitize_volume_label,
     write_options_from_config, WriteStep,
 };
 use rufix::wue::{
-    generate_unattend_xml, needs_winpe_pass, validate_and_sanitize_username, wue_summary,
+    generate_unattend_xml, generate_ventoy_unattend_xml, ventoy_unsupported_options, needs_winpe_pass, validate_and_sanitize_username, wue_summary,
 };
 
 pub const SILENT_ACK_LABELS: [&str; 3] = [
@@ -72,6 +72,8 @@ pub struct GuiState {
     pub logs: Vec<String>,
     pub download: DownloadUi,
     pub ventoy_image_error: Option<String>,
+    /// Queued Ventoy images detected as Windows ISOs (inspected when added).
+    pub ventoy_windows_images: Vec<PathBuf>,
 }
 
 impl Default for GuiState {
@@ -109,6 +111,7 @@ impl GuiState {
             logs: vec![format!("Rufix v{} ready.", env!("CARGO_PKG_VERSION"))],
             download: DownloadUi::default(),
             ventoy_image_error: None,
+            ventoy_windows_images: Vec::new(),
         }
     }
 
@@ -346,6 +349,10 @@ impl GuiState {
                 rejected.push(format!("{file_name} (duplicate filename)"));
                 continue;
             }
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if !detect_windows_images(&[(path.clone(), file_name.to_string(), size)]).is_empty() {
+                self.ventoy_windows_images.push(path.clone());
+            }
             self.config.ventoy_images.push(path);
             added += 1;
         }
@@ -375,7 +382,8 @@ impl GuiState {
 
     pub fn remove_ventoy_image(&mut self, index: usize) {
         if index < self.config.ventoy_images.len() {
-            self.config.ventoy_images.remove(index);
+            let removed = self.config.ventoy_images.remove(index);
+            self.ventoy_windows_images.retain(|p| p != &removed);
             self.ventoy_image_error = None;
             self.reconcile();
         }
@@ -383,8 +391,34 @@ impl GuiState {
 
     pub fn clear_ventoy_images(&mut self) {
         self.config.ventoy_images.clear();
+        self.ventoy_windows_images.clear();
         self.ventoy_image_error = None;
         self.reconcile();
+    }
+
+    /// True in Ventoy mode when at least one queued image is a Windows ISO.
+    pub fn ventoy_has_windows_iso(&self) -> bool {
+        self.is_ventoy() && !self.ventoy_windows_images.is_empty()
+    }
+
+    /// File names of the queued Windows ISOs the Ventoy answer file applies to.
+    pub fn ventoy_windows_names(&self) -> Vec<String> {
+        self.ventoy_windows_images
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
+            .collect()
+    }
+
+    /// True when the Windows setup options will be written: a Windows ISO in
+    /// ISO mode, or a queued Windows ISO in Ventoy mode.
+    pub fn wue_applies(&self) -> bool {
+        self.is_windows_iso() || self.ventoy_has_windows_iso()
+    }
+
+    /// The WUE options passed to a Ventoy job, if any apply.
+    fn ventoy_wue(&self) -> Option<rufix::options::WindowsUserExperience> {
+        (self.ventoy_has_windows_iso() && self.config.wue.any_active())
+            .then(|| self.config.wue.clone())
     }
 
     pub fn set_ventoy_secure_boot(&mut self, enabled: bool) {
@@ -831,7 +865,9 @@ impl GuiState {
     }
 
     pub fn unattend_filename(&self) -> &'static str {
-        if needs_winpe_pass(&self.config.wue) {
+        if self.is_ventoy() {
+            "ventoy/script/rufix-<arch>.xml"
+        } else if needs_winpe_pass(&self.config.wue) {
             "autounattend.xml"
         } else {
             "unattend.xml"
@@ -842,7 +878,12 @@ impl GuiState {
         if !self.config.wue.any_active() {
             return "<!-- No Windows User Experience options are enabled. -->".to_string();
         }
-        match generate_unattend_xml(&self.config.wue, self.xml_arch) {
+        let generated = if self.is_ventoy() {
+            generate_ventoy_unattend_xml(&self.config.wue, self.xml_arch)
+        } else {
+            generate_unattend_xml(&self.config.wue, self.xml_arch)
+        };
+        match generated {
             Ok(Some(xml)) => xml,
             Ok(None) => "<!-- No Windows User Experience options are enabled. -->".to_string(),
             Err(err) => format!("<!-- Error generating XML: {err} -->"),
@@ -862,7 +903,7 @@ impl GuiState {
     }
 
     pub fn show_wue_button(&self) -> bool {
-        self.is_windows_iso() || self.config.wue.any_active()
+        self.wue_applies() || self.config.wue.any_active()
     }
 
     pub fn start_block_reason(&self) -> Option<String> {
@@ -889,6 +930,15 @@ impl GuiState {
                 if let Err(e) = validate_ventoy_image_paths(&self.config.ventoy_images) {
                     return Some(e.to_string());
                 }
+                if self.ventoy_wue().is_some() {
+                    let unsupported = ventoy_unsupported_options(&self.config.wue);
+                    if !unsupported.is_empty() {
+                        return Some(format!(
+                            "Not available in Ventoy mode: {}. Turn it off under Windows setup.",
+                            unsupported.join(", ")
+                        ));
+                    }
+                }
                 if let Some(err) = self.capacity_error() {
                     return Some(err);
                 }
@@ -911,6 +961,11 @@ impl GuiState {
                     }
                 }
             }
+        }
+        // Only check the Windows setup options when they will be written:
+        // leftover settings must not block a job that ignores them.
+        if !self.wue_applies() {
+            return None;
         }
         if let Some(err) = self.username_error() {
             return Some(format!("WUE local account error: {err}"));
@@ -959,6 +1014,7 @@ impl GuiState {
                     label: self.config.volume_label.clone(),
                     secure_boot: self.config.ventoy_secure_boot,
                     images: self.config.ventoy_images.clone(),
+                    wue: self.ventoy_wue(),
                     dry_run: true,
                 };
                 build_ventoy_plan(&opts)
@@ -1028,6 +1084,16 @@ impl GuiState {
                             .map(String::from)
                             .unwrap_or_else(|| path.display().to_string());
                         bullets.push(format!("  • {name}"));
+                    }
+                }
+                if self.ventoy_wue().is_some() {
+                    bullets.push(format!(
+                        "Windows setup applies to: {} (boot menu default after {} s; \"Boot without auto installation template\" stays available)",
+                        self.ventoy_windows_names().join(", "),
+                        rufix::ventoy::AUTO_INSTALL_TIMEOUT_SECS
+                    ));
+                    for line in wue_summary(&self.config.wue) {
+                        bullets.push(format!("WUE: {line}"));
                     }
                 }
             }
@@ -1179,6 +1245,9 @@ impl GuiState {
             }
             for img in &self.config.ventoy_images {
                 args.extend(["--image".into(), img.display().to_string()]);
+            }
+            if self.ventoy_wue().is_some() {
+                append_wue_args(&self.config, &mut args);
             }
             args.push("--yes".into());
             return Some(args);
@@ -1933,6 +2002,67 @@ mod tests {
             .windows(2)
             .any(|w| w[0] == "--image" && w[1] == iso.display().to_string()));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ventoy_state_with_iso(tag: &str, windows: bool) -> (GuiState, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rufix-gui-vwue-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let iso = dir.join("Win11.iso");
+        std::fs::write(&iso, vec![0u8; 4096]).unwrap();
+        let mut state = GuiState::new();
+        state.refresh_devices(vec![usb_dev("/dev/sdb", 32)]);
+        state.set_boot_selection(BootSelection::Ventoy);
+        state.add_ventoy_images(vec![iso.clone()]);
+        if windows {
+            // The fixture is not a real ISO; mark it as detected Windows.
+            state.ventoy_windows_images = vec![iso.clone()];
+        }
+        (state, dir)
+    }
+
+    #[test]
+    fn ventoy_passes_windows_setup_options_only_with_a_windows_iso() {
+        let (mut state, dir) = ventoy_state_with_iso("on", true);
+        assert!(state.wue_applies());
+        state.set_create_local_account(true);
+        state.set_local_username("user");
+        state.set_bypass_online_account(true);
+        assert!(state.can_start(), "{:?}", state.start_block_reason());
+        let args = state.write_command_args("rufix").unwrap();
+        assert!(args.windows(2).any(|w| w == ["--username", "user"]));
+        assert!(args.iter().any(|a| a == "--bypass-online-account"));
+        assert!(state
+            .plan_steps()
+            .iter()
+            .any(|s| s.title == "Write Windows answer file"));
+        assert!(state.review_bullets().iter().any(|b| b.contains("applies to: Win11.iso")));
+        assert!(state.preview_unattend_xml().contains("<settings pass=\"windowsPE\">"));
+
+        // Removing the Windows ISO drops the options from the job.
+        state.remove_ventoy_image(0);
+        assert!(!state.wue_applies());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ventoy_blocks_unsupported_options_but_ignores_stale_ones() {
+        let (mut state, dir) = ventoy_state_with_iso("block", true);
+        state.set_use_ms2023_bootloaders(true);
+        let reason = state.start_block_reason().unwrap();
+        assert!(reason.contains("Not available in Ventoy mode"), "{reason}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Without a Windows ISO the options are not written, so leftover
+        // settings (even an unacknowledged silent install) must not block.
+        let (mut state, dir) = ventoy_state_with_iso("stale", false);
+        state.set_silent_install(true);
+        state.set_create_local_account(true);
+        state.set_local_username("Administrator");
+        assert!(!state.wue_applies());
+        assert!(state.can_start(), "{:?}", state.start_block_reason());
+        let args = state.write_command_args("rufix").unwrap();
+        assert!(!args.iter().any(|a| a == "--create-local-account" || a == "--silent-install"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

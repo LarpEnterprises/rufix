@@ -440,6 +440,11 @@ enum Commands {
         /// Bootable image (.iso, .wim, .img, .vhd, .vhdx, .efi) to copy & verify (repeatable)
         #[arg(long = "image")]
         images: Vec<PathBuf>,
+        /// Windows setup options, applied to every Windows ISO among the images
+        /// through Ventoy's auto_install plugin (silent install and CA 2023
+        /// bootloaders are not available in Ventoy mode)
+        #[command(flatten)]
+        wue: WueArgs,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -972,10 +977,17 @@ fn main() -> Result<()> {
             label,
             no_secure_boot,
             images,
+            wue,
             dry_run,
             yes,
         } => {
             let dev = find_device(&device)?;
+            let wue = wue.into_wue();
+            if wue.any_active() {
+                for line in wue_summary(&wue) {
+                    println!("Windows setup: {line}");
+                }
+            }
             let opts = rufix::ventoy::VentoyOptions {
                 device: dev.clone(),
                 scheme: scheme.into(),
@@ -983,6 +995,7 @@ fn main() -> Result<()> {
                 label,
                 secure_boot: !no_secure_boot,
                 images,
+                wue: wue.any_active().then_some(wue),
                 dry_run,
             };
             confirm_destructive(&dev, yes, dry_run)?;
