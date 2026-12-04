@@ -12,8 +12,8 @@ Rufix follows **Semantic Versioning 2.0.0** (`MAJOR.MINOR.PATCH[-PRERELEASE]`):
 
 | Channel / Branch | Version Format | Example | When Used |
 |---|---|---|---|
-| In progress (`wip/…` branch + PR) | inherits from base (`dev` / `main`) | – | Work that isn't merged yet |
-| Working, unreleased (`dev` / `main`) | `0.MINOR.PATCH-dev.N` | `0.2.0-dev.4` | Merged, working code that hasn't been released yet |
+| In progress (`wip/…` branch + PR) | inherits from `main` | – | Work that isn't merged yet |
+| Working, unreleased (`main`) | `0.MINOR.PATCH-dev.N` | `0.2.0-dev.4` | Merged, working code that hasn't been released yet |
 | Release (`main` + tag `vX.Y.Z`) | `MAJOR.MINOR.PATCH` | `0.2.0`, `1.0.0` | Fully working; built & published to GitHub Releases by GitHub Actions |
 
 Only releases are tagged, and only from `main`. `-dev.N` versions are never tagged.
@@ -42,7 +42,7 @@ Only releases are tagged, and only from `main`. `-dev.N` versions are never tagg
 1. Increment `-dev.N` (e.g. `0.1.0-dev.1` → `0.1.0-dev.2`) when landing notable increments on `main` before a milestone release.
 2. Bump `MINOR` (`0.1.x` → `0.2.0-dev.1`) when starting the next roadmap milestone.
 3. Bump `PATCH` (`0.2.0` → `0.2.1`) for bug fixes after a tagged release.
-4. To release, merge `dev` into `main` (ensuring CI passes) and run the **Release** workflow (`.github/workflows/release.yml`) from the Actions tab on `main` with the version (e.g. `0.2.0`). It runs `scripts/set-version.sh` (`Cargo.toml`, `Cargo.lock`, README status line), commits `chore: release vX.Y.Z` to `main`, pushes the annotated tag `vX.Y.Z`, then tests, builds and publishes the AppImage, tarball, `.deb`, `.rpm`, and their `.sha256` checksums to a GitHub Release.
+4. To release, make sure CI is green on `main`, then run the **Release** workflow (`.github/workflows/release.yml`) from the Actions tab on `main` with the version (e.g. `0.2.0`). It runs `scripts/set-version.sh` (`Cargo.toml`, `Cargo.lock`, README status line), commits `chore: release vX.Y.Z` to `main`, pushes the annotated tag `vX.Y.Z`, then tests, builds and publishes the AppImage, tarball, `.deb`, `.rpm`, and their `.sha256` checksums to a GitHub Release.
    If the build fails after the tag is pushed: for a flaky failure, use *Re-run failed jobs* on the same run. If it needs a code fix, delete the tag (`git push origin :refs/tags/vX.Y.Z`), land the fix on `main`, and run Release again with the same version; it sees the version is already set and tags the fixed `main`.
    Pushing a tag by hand still works, but the build fails unless the tag matches `[workspace.package].version`; run `scripts/set-version.sh X.Y.Z` and commit on `main` first.
 5. After a release, start the next cycle with `scripts/set-version.sh 0.2.1-dev.1` (or the next milestone's `-dev.1`).
@@ -62,9 +62,8 @@ Use concise Conventional Commit headers so release notes and changelogs remain c
 
 ## 2. Branch & Release Workflow
 
-- **`dev`**: Active integration/development branch. Feature and fix work merges into `dev` first. Every push or PR to `dev` runs `cargo test --workspace` and builds all release packages (`AppImage`, `.tar.gz`, `.deb`, `.rpm`) in GitHub Actions (`.github/workflows/appimage.yml`).
-- **`main`**: Stable release branch. Changes promote from `dev` into `main` via PR once CI passes. Releases (`v*` tags and GitHub Releases) are **only** created from `main` following the versioning rules in Section 1.
-- **Work branches (`wip/<github-user>/<short-topic>`)**: Short-lived branches off `dev` (or `main` for urgent fixes). GitHub deletes them automatically once their PR is merged.
+- **`main`**: The only long-lived branch. Features and fixes land through a PR; every push or PR to `main` runs `cargo test --workspace` and builds all release packages (`AppImage`, `.tar.gz`, `.deb`, `.rpm`) in GitHub Actions (`.github/workflows/appimage.yml`). Releases (`v*` tags and GitHub Releases) are **only** created from `main` following the versioning rules in Section 1.
+- **Work branches (`wip/<github-user>/<short-topic>`)**: Short-lived branches off `main`. GitHub deletes them automatically once their PR is merged.
 - **Tags (`v*`)**: Cut **only** from `main` after verifying CI passes and `[workspace.package].version` matches the tag without the `v` prefix (e.g. tag `v0.2.0` ↔ `version = "0.2.0"`).
 
 ---
@@ -82,13 +81,13 @@ Work that only exists on your machine is invisible. Others can't tell it's taken
 2. If there's an issue for it, assign yourself (`gh issue edit <N> --add-assignee @me`). If there isn't, the draft PR below is your claim.
 
 **When you start (before writing much code):**
-1. Branch off `dev` as `wip/<github-user>/<short-topic>`, e.g. `wip/piske/wim-split`.
-2. Push it and open a **draft PR** against `dev` (or `main` when promoting/hotfixing). An empty commit is fine:
+1. Branch off `main` as `wip/<github-user>/<short-topic>`, e.g. `wip/piske/wim-split`.
+2. Push it and open a **draft PR** against `main`. An empty commit is fine:
    ```bash
-   git switch -c wip/<github-user>/<short-topic> origin/dev
+   git switch -c wip/<github-user>/<short-topic> origin/main
    git commit --allow-empty -m "feat: start <short-topic>"
    git push -u origin HEAD
-   gh pr create --draft --base dev --fill
+   gh pr create --draft --base main --fill
    ```
 3. Use a Conventional Commit title, and put `Closes #N` in the description if there's an issue. In a sentence or two, say what you're doing and what's out of scope, so others know where the edges are.
 
@@ -116,7 +115,7 @@ Work that only exists on your machine is invisible. Others can't tell it's taken
 
 ## 5. Pre-Push & CI Verification Checklist
 
-Before pushing to `dev`/`main` or marking a PR ready for review (`wip/` branches with draft PRs are exempt):
+Before pushing to `main` or marking a PR ready for review (`wip/` branches with draft PRs are exempt):
 1. `cargo test --workspace` passes with zero errors.
 2. Any modified shell scripts (`scripts/*.sh`, `packaging/**/*.sh`) pass `bash -n`.
 3. `packaging/appimage/rufix.desktop` passes `desktop-file-validate` (if available).
