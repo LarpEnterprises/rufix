@@ -430,11 +430,11 @@ pub fn install(
                     .context("cannot copy ldlinux.c32")
                     .map(|_| ())
             })?;
-            retry_busy(|| linux_boot::install_syslinux(disk, part, ""))
+            retry_busy(part, || linux_boot::install_syslinux(disk, part, ""))
         }
         Loader::Syslinux4 => {
             let installer = syslinux4().context("the Syslinux 4 installer was not found")?;
-            retry_busy(|| run(&installer, &["--install", part]))?;
+            retry_busy(part, || run(&installer, &["--install", part]))?;
             let mbr = linux_boot::syslinux_mbr().context("Syslinux's mbr.bin was not found")?;
             linux_boot::write_mbr_code(disk, &std::fs::read(&mbr).with_context(|| format!("cannot read {}", mbr.display()))?)
         }
@@ -456,19 +456,54 @@ pub fn write_grub4dos_mbr(disk: &str, grldr_mbr: &[u8]) -> Result<()> {
     dev.sync_all().with_context(|| format!("cannot flush {disk}"))
 }
 
-/// The Syslinux installers mount the partition themselves and fail if it is
-/// briefly busy afterwards (a desktop's disk monitor probing the new file
-/// system); try again a few times before giving up.
-fn retry_busy(mut f: impl FnMut() -> Result<()>) -> Result<()> {
+/// The Syslinux installers mount the partition themselves, and fail when
+/// their own unmount finds it busy (a desktop's disk monitor looking at the
+/// new file system), leaving that mount behind. Wait for udev first; on a
+/// "busy" failure, cleanly unmount what the installer left and try again.
+fn retry_busy(part: &str, mut f: impl FnMut() -> Result<()>) -> Result<()> {
+    let settle = || {
+        let _ = Command::new(find_binary("udevadm")).args(["settle", "--timeout=10"]).status();
+    };
+    settle();
     let mut attempt = 0;
     loop {
         match f() {
             Err(e) if attempt < 4 && e.to_string().contains("busy") => {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_secs(1));
+                unmount_leftovers(part)?;
+                settle();
             }
             other => return other,
         }
+    }
+}
+
+/// Unmount every mount of `part` (retrying for up to 10 s while busy), so a
+/// file system an installer left mounted is closed cleanly, dirty bit cleared.
+fn unmount_leftovers(part: &str) -> Result<()> {
+    let real = std::fs::canonicalize(part).unwrap_or_else(|_| PathBuf::from(part));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        let targets: Vec<String> = mounts
+            .lines()
+            .filter_map(|l| {
+                let mut f = l.split_whitespace();
+                let (src, dst) = (f.next()?, f.next()?);
+                (Path::new(src) == real || src == part).then(|| dst.replace("\\040", " "))
+            })
+            .collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
+        for t in &targets {
+            let _ = Command::new(find_binary("umount")).arg(t).output();
+        }
+        if std::time::Instant::now() > deadline {
+            bail!("{part} is still mounted at {} after a failed Syslinux install", targets.join(", "));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
 }
 
