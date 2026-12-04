@@ -1416,3 +1416,164 @@ fn ramdisk_standalone_boot_refuses_before_touching_disk() {
     assert!(format_drive_only(&gpt).unwrap_err().to_string().contains("MBR"));
     assert_eq!(&read_prefix(&disk.dev, 9), b"UNTOUCHED");
 }
+
+// ---------------------------------------------------------------------------
+// Windows CA 2023 boot loaders
+// ---------------------------------------------------------------------------
+
+const CA2023_BOOTMGFW: &[u8] = b"CA2023 BOOTMGFW_EX MARKER";
+const CA2023_BOOTMGR: &[u8] = b"CA2023 BOOTMGR_EX MARKER";
+const CA2023_FONT: &[u8] = b"CA2023 SEGOE BOOT FONT";
+
+/// UDF fake Windows ISO built with genisoimage: CA 2011 loaders on the
+/// media, a `sources/boot.wim` whose Setup image holds `EFI_EX` + `FONTS_EX`,
+/// and an install.wim that records `build`.
+fn make_ca2023_iso(dir: &Path, build: u32) -> PathBuf {
+    let stage = dir.join("stage");
+    let setup = dir.join("setup-tree");
+    let os = dir.join("os-tree");
+    for d in [
+        stage.join("efi/boot"),
+        stage.join("efi/microsoft/boot/fonts"),
+        stage.join("sources"),
+        setup.join("Windows/Boot/EFI_EX"),
+        setup.join("Windows/Boot/FONTS_EX"),
+        os.join("Windows"),
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(stage.join("efi/boot/bootx64.efi"), b"CA2011 BOOTX64").unwrap();
+    std::fs::write(stage.join("bootmgr.efi"), b"CA2011 BOOTMGR.EFI").unwrap();
+    std::fs::write(stage.join("bootmgr"), b"MOCK BOOTMGR").unwrap();
+    std::fs::write(stage.join("efi/microsoft/boot/fonts/segoe_slboot.ttf"), b"CA2011 FONT").unwrap();
+    std::fs::write(setup.join("Windows/Boot/EFI_EX/bootmgfw_EX.efi"), CA2023_BOOTMGFW).unwrap();
+    std::fs::write(setup.join("Windows/Boot/EFI_EX/bootmgr_EX.efi"), CA2023_BOOTMGR).unwrap();
+    std::fs::write(setup.join("Windows/Boot/FONTS_EX/segoe_slboot_EX.ttf"), CA2023_FONT).unwrap();
+    std::fs::write(os.join("Windows/explorer.exe"), noise(256 * 1024, 3)).unwrap();
+
+    let boot = stage.join("sources/boot.wim");
+    let boot = boot.to_str().unwrap();
+    run("wimlib-imagex", &["capture", setup.to_str().unwrap(), boot, "Microsoft Windows Setup (amd64)", "--boot"]);
+    let install = stage.join("sources/install.wim");
+    let install = install.to_str().unwrap();
+    run("wimlib-imagex", &["capture", os.to_str().unwrap(), install, "Windows 11 Pro"]);
+    let prop = format!("WINDOWS/VERSION/BUILD={build}");
+    run("wimlib-imagex", &["info", install, "1", "--image-property", &prop]);
+
+    let iso = dir.join("mock-win11.iso");
+    run(
+        "genisoimage",
+        &["-quiet", "-udf", "-R", "-J", "-V", "MOCK_WIN11", "-o", iso.to_str().unwrap(), stage.to_str().unwrap()],
+    );
+    iso
+}
+
+fn ca2023_opts(iso: &Path, device: BlockDevice, fs: FileSystem) -> WriteOptions {
+    let mut opts = write_opts(iso, device, fs);
+    opts.wue = Some(rufix::options::WindowsUserExperience {
+        use_ms2023_bootloaders: true,
+        ..Default::default()
+    });
+    opts
+}
+
+fn assert_no_leftover_ca2023_temp() {
+    let left: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&format!("rufix-ca2023-{}-", std::process::id())))
+        .collect();
+    assert!(left.is_empty(), "CA 2023 temp files left behind: {left:?}");
+}
+
+fn fill_marker(disk: &RamDisk) -> Vec<u8> {
+    let marker = noise(4 * MIB as usize, 2023);
+    let mut dev = OpenOptions::new().write(true).open(&disk.dev).unwrap();
+    dev.write_all(&marker).unwrap();
+    dev.sync_all().unwrap();
+    marker
+}
+
+fn assert_marker_intact(disk: &RamDisk, marker: &[u8]) {
+    let mut readback = vec![0u8; marker.len()];
+    std::fs::File::open(&disk.dev).unwrap().read_exact(&mut readback).unwrap();
+    assert!(readback == marker, "the disk was modified before the write was refused");
+}
+
+#[test]
+#[ignore]
+fn ramdisk_ca2023_write_swaps_in_efi_ex_loaders() {
+    require_root!();
+    let work = RamDir::new();
+    let iso = make_ca2023_iso(&work.path, 26200);
+    let iso_hash = sha256_hex(&std::fs::read(&iso).unwrap());
+    let report = inspect_iso(&iso, false).unwrap();
+    assert!(report.is_windows_iso);
+
+    for fs in [FileSystem::Fat32, FileSystem::Ntfs] {
+        let disk = RamDisk::new(GIB);
+        execute_write(&ca2023_opts(&iso, disk.device(), fs), Some(&report))
+            .unwrap_or_else(|e| panic!("{fs:?} write failed: {e:#}"));
+        assert_no_leftover_image_mounts();
+        assert_no_leftover_ca2023_temp();
+
+        let part = disk.part(1);
+        check_fs(&part, fs);
+        let usb = Mounted::new(&part, fs, &work.path);
+        assert_eq!(std::fs::read(usb.path.join("efi/boot/bootx64.efi")).unwrap(), CA2023_BOOTMGFW, "{fs:?}");
+        assert_eq!(std::fs::read(usb.path.join("bootmgr.efi")).unwrap(), CA2023_BOOTMGR, "{fs:?}");
+        assert_eq!(
+            std::fs::read(usb.path.join("efi/microsoft/boot/fonts/segoe_slboot.ttf")).unwrap(),
+            CA2023_FONT,
+            "{fs:?}"
+        );
+        assert_eq!(std::fs::read(usb.path.join("bootmgr")).unwrap(), b"MOCK BOOTMGR");
+        assert_eq!(std::fs::read_dir(usb.path.join("efi/boot")).unwrap().count(), 1, "{fs:?}");
+    }
+    assert_eq!(sha256_hex(&std::fs::read(&iso).unwrap()), iso_hash, "the source ISO changed");
+}
+
+#[test]
+#[ignore]
+fn ramdisk_ca2023_refuses_build_26100_before_touching_disk() {
+    require_root!();
+    let work = RamDir::new();
+    let iso = make_ca2023_iso(&work.path, 26100);
+    let report = inspect_iso(&iso, false).unwrap();
+    let disk = RamDisk::new(256 * MIB);
+    let marker = fill_marker(&disk);
+
+    let err = execute_write(&ca2023_opts(&iso, disk.device(), FileSystem::Fat32), Some(&report)).unwrap_err();
+    let err = format!("{err:#}");
+    assert!(err.contains("build 26100") && err.contains("26200"), "{err}");
+    assert_marker_intact(&disk, &marker);
+    assert_no_leftover_image_mounts();
+    assert_no_leftover_ca2023_temp();
+}
+
+/// Opt-in: a real pre-25H2 Windows ISO (`RUFIX_TEST_ISO`, e.g. Windows 10
+/// 22H2, build 19041/19045, no EFI_EX) must be refused before any write.
+#[test]
+#[ignore]
+fn ramdisk_ca2023_refuses_real_older_windows_iso() {
+    require_root!();
+    let Some(iso) = std::env::var_os("RUFIX_TEST_ISO").map(PathBuf::from) else {
+        eprintln!("skipping: set RUFIX_TEST_ISO=/path/to/Windows.iso to run it");
+        return;
+    };
+    let report = inspect_iso(&iso, false).expect("inspect_iso failed");
+    let disk = RamDisk::new(256 * MIB);
+    let marker = fill_marker(&disk);
+    match execute_write(&ca2023_opts(&iso, disk.device(), FileSystem::Ntfs), Some(&report)) {
+        Ok(()) => panic!("{} was accepted; is it really older than build 26200?", iso.display()),
+        Err(e) => {
+            let err = format!("{e:#}");
+            eprintln!("refused as expected: {err}");
+            assert!(err.contains("26200") || err.contains("bootmgfw_EX"), "{err}");
+        }
+    }
+    assert_marker_intact(&disk, &marker);
+    assert_no_leftover_image_mounts();
+    assert_no_leftover_ca2023_temp();
+}

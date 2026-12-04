@@ -4,6 +4,10 @@
 //! `rufix::rules`, `rufix::wue`, and `rufix::writer`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use rufix::download::{Arch as DlArch, DownloadRequest, Release, Sku};
 
 use rufix::devices::{format_bytes, BlockDevice};
 use rufix::hash::ImageChecksums;
@@ -62,6 +66,7 @@ pub struct GuiState {
     pub is_running: bool,
     pub status_message: String,
     pub logs: Vec<String>,
+    pub download: DownloadUi,
 }
 
 impl Default for GuiState {
@@ -97,6 +102,7 @@ impl GuiState {
             is_running: false,
             status_message: "Select an ISO or drive to begin.".to_string(),
             logs: vec![format!("Rufix v{} ready.", env!("CARGO_PKG_VERSION"))],
+            download: DownloadUi::default(),
         }
     }
 
@@ -1185,6 +1191,135 @@ fn append_wue_args(cfg: &RufusJobConfig, args: &mut Vec<String>) {
     }
 }
 
+/// State of the "Download Windows ISO" modal.
+#[derive(Debug, Clone)]
+pub struct DownloadUi {
+    pub modal_open: bool,
+    pub release: Release,
+    pub arch: DlArch,
+    /// Languages for the current release/arch, once fetched.
+    pub languages: Vec<Sku>,
+    pub languages_loading: bool,
+    /// Bumped on every release/arch change so stale language lists are dropped.
+    pub languages_generation: u64,
+    /// Selected `Sku::language`.
+    pub language: Option<String>,
+    pub out_dir: PathBuf,
+    pub running: bool,
+    pub fraction: f32,
+    pub detail: String,
+    pub error: Option<String>,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Default for DownloadUi {
+    fn default() -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let downloads = home.join("Downloads");
+        Self {
+            modal_open: false,
+            release: Release::Win11,
+            arch: DlArch::X64,
+            languages: Vec::new(),
+            languages_loading: false,
+            languages_generation: 0,
+            language: None,
+            out_dir: if downloads.is_dir() { downloads } else { home },
+            running: false,
+            fraction: 0.0,
+            detail: String::new(),
+            error: None,
+            cancel: None,
+        }
+    }
+}
+
+impl DownloadUi {
+    /// Windows 10 has no Arm64 ISO, so picking 10 forces x64.
+    pub fn set_release(&mut self, release: Release) {
+        if self.release != release {
+            self.release = release;
+            if release == Release::Win10 {
+                self.arch = DlArch::X64;
+            }
+            self.reset_languages();
+        }
+    }
+
+    pub fn set_arch(&mut self, arch: DlArch) {
+        if self.arch != arch && !(self.release == Release::Win10 && arch == DlArch::Arm64) {
+            self.arch = arch;
+            self.reset_languages();
+        }
+    }
+
+    fn reset_languages(&mut self) {
+        self.languages.clear();
+        self.languages_loading = false;
+        self.languages_generation += 1;
+        self.error = None;
+    }
+
+    /// Store a fetched language list, keeping the selection when it still
+    /// exists and otherwise preferring US English.
+    pub fn set_languages(&mut self, skus: Vec<Sku>) {
+        self.languages_loading = false;
+        let keep = self
+            .language
+            .as_ref()
+            .is_some_and(|l| skus.iter().any(|s| &s.language == l));
+        if !keep {
+            self.language = skus
+                .iter()
+                .find(|s| s.language == "English")
+                .or_else(|| skus.first())
+                .map(|s| s.language.clone());
+        }
+        self.languages = skus;
+    }
+
+    pub fn can_start(&self) -> bool {
+        !self.running && !self.languages_loading && self.language.is_some() && !self.languages.is_empty()
+    }
+
+    pub fn request(&self) -> Option<DownloadRequest> {
+        Some(DownloadRequest {
+            release: self.release,
+            arch: self.arch,
+            language: Some(self.language.clone()?),
+            out_dir: self.out_dir.clone(),
+            url: None,
+        })
+    }
+
+    pub fn start(&mut self) -> Arc<AtomicBool> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.running = true;
+        self.fraction = 0.0;
+        self.detail = "Starting…".to_string();
+        self.error = None;
+        self.cancel = Some(cancel.clone());
+        cancel
+    }
+
+    pub fn request_cancel(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.detail = "Cancelling…".to_string();
+        }
+    }
+
+    pub fn finish(&mut self, error: Option<String>) {
+        self.running = false;
+        self.cancel = None;
+        self.error = error;
+        if self.error.is_none() {
+            self.fraction = 1.0;
+            self.modal_open = false;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1419,5 +1554,52 @@ mod tests {
                 "/tmp/backup.img"
             ]
         );
+    }
+
+    fn sku(language: &str) -> Sku {
+        Sku {
+            id: format!("id-{language}"),
+            language: language.into(),
+            localized_language: language.into(),
+            product_display_name: "Windows 11 Client - Build 26300.9457".into(),
+        }
+    }
+
+    #[test]
+    fn download_ui_prefers_english_and_resets_on_release_change() {
+        let mut dl = DownloadUi::default();
+        assert!(!dl.can_start());
+        dl.set_languages(vec![sku("Arabic"), sku("English"), sku("German")]);
+        assert_eq!(dl.language.as_deref(), Some("English"));
+        assert!(dl.can_start());
+        dl.language = Some("German".into());
+        dl.set_arch(DlArch::Arm64);
+        assert!(dl.languages.is_empty());
+        dl.set_languages(vec![sku("German"), sku("English")]);
+        assert_eq!(dl.language.as_deref(), Some("German"));
+
+        let generation = dl.languages_generation;
+        dl.set_release(Release::Win10);
+        assert_eq!(dl.arch, DlArch::X64, "Windows 10 has no Arm64 ISO");
+        assert!(dl.languages_generation > generation);
+        dl.set_arch(DlArch::Arm64);
+        assert_eq!(dl.arch, DlArch::X64);
+    }
+
+    #[test]
+    fn download_ui_start_cancel_finish() {
+        let mut dl = DownloadUi::default();
+        dl.set_languages(vec![sku("English")]);
+        dl.modal_open = true;
+        let flag = dl.start();
+        assert!(dl.running && !dl.can_start());
+        dl.request_cancel();
+        assert!(flag.load(Ordering::Relaxed));
+        dl.finish(Some("download cancelled".into()));
+        assert!(!dl.running && dl.modal_open && dl.error.is_some());
+        dl.start();
+        dl.finish(None);
+        assert!(!dl.modal_open);
+        assert_eq!(dl.request().unwrap().language.as_deref(), Some("English"));
     }
 }

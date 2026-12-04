@@ -1,0 +1,9 @@
+{
+  "Errors": [
+    {
+      "Key": "ErrorSettings.UnsupportedProduct",
+      "Value": "No Skus in the SKU response.",
+      "Type": 9
+    }
+  ]
+}

@@ -10,7 +10,15 @@
 
 Rufix reproduces the exact **Rufus 4.17** drive, format, write-mode, checksum, bad-blocks, and Windows User Experience controls directly on Linux using an independent MIT-licensed Rust codebase (`rufix` CLI/core + `rufix-gui` GPUI desktop app) — with **zero synthetic presets**. Pick your ISO and USB drive, inspect dynamic partition/filesystem rules, configure any of the 12 explicit WUE checkboxes if installing Windows, review the generated execution plan, and write safely.
 
-> **Current status (`v0.2.0-dev.4` on `main`):** Rufus 4.17 parity option & cascade engine, single-pass MD5/SHA-1/SHA-256/SHA-512 hashing, hardware-tested multi-filesystem Linux writer & verifier (with automatic `install.wim` splitting for FAT32, a built-in UEFI:NTFS partition, and BIOS boot code for MBR Windows sticks), 12-option WUE `autounattend.xml` / `unattend.xml` generator, [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
+> **Current status (`v0.2.0-dev.4`):** Rufus 4.17 parity option & cascade engine, single-pass MD5/SHA-1/SHA-256/SHA-512 hashing, hardware-tested multi-filesystem Linux writer & verifier (with automatic `install.wim` splitting for FAT32, a built-in UEFI:NTFS partition, and BIOS boot code for MBR Windows sticks), 12-option WUE `autounattend.xml` / `unattend.xml` generator, [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
+
+### Install (Linux x86_64)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LarpEnterprises/rufix/main/scripts/install.sh | bash
+```
+
+Installs the latest release AppImage for the current user into `~/.local/bin` — no `sudo`, no Rust toolchain, no build dependencies. Works with `zsh` too (`| zsh`), and accepts `--version`, `--no-desktop` and `--uninstall`. See [Getting Started](#getting-started) for all options.
 
 ---
 
@@ -23,13 +31,14 @@ See [docs/rufus-parity-spec.md](docs/rufus-parity-spec.md) for the complete cont
 | **Drive Properties** | Removable USB discovery (`lsblk --json -b`), *List USB Hard Drives* toggle, sector-size tracking, automatic system-mount refusal (`/`, `/boot`, `/home`, etc.), *Save Drive to Image* (raw `.img` backup with `fsync`), *Boot selection* (`Non bootable`, `Disk or ISO image`, `MS-DOS`, `FreeDOS`, and advanced `Syslinux 4.x`/`6.x`, `ReactOS`, `Grub 2`, `Grub4DOS`, `UEFI:NTFS`), contextual *Image option* (`Standard Windows installation`, `Windows To Go`, Linux `Persistence` in MB), *Partition scheme* (`MBR`, `GPT`, `Super Floppy Disk`), *Target system* (`BIOS (or UEFI-CSM)`, `UEFI (non CSM)`, `BIOS or UEFI`). |
 | **Advanced Drive Properties** | *List USB Hard Drives*, *Add fixes for old BIOSes*, *Enable UEFI media validation*, *Allow dual UEFI/BIOS (Alt-E)*, *Expert mode* (unlocks S-Mode in WUE), UEFI:NTFS boot partition built automatically (optional `uefi-ntfs.img` override), extra drivers folder (`$WinPEDriver$`). |
 | **Format Options** | *File system* (`FAT16`, `FAT32` / `Large FAT32` >32 GiB, `NTFS`, `UDF`, `exFAT`, `ext2`, `ext3`, `ext4`), Rufus-exact *Cluster size* tables masked by device sector size, FS-aware *Volume label* sanitization, *Quick format*, *Create extended label and icon files* (`autorun.inf`), *Check device for bad blocks* (`badblocks -w -s -v`: 1 pass, 2 passes, 4 passes SLC/MLC/TLC). |
-| **Image Inspection & Checksums (`#`)** | Detects UEFI/BIOS bootability, `ISOHybrid`, raw DD-only `.img`/`.vhd`/`.raw`, Windows install WIM/ESD files `>4 GiB`, Linux `casper`/Debian persistence layouts, architecture (`amd64`/`arm64`/`x86`); computes **MD5**, **SHA-1**, **SHA-256**, and **SHA-512** in a single streaming pass (`src/hash.rs`). |
+| **Image Inspection & Checksums (`#`)** | Detects UEFI/BIOS bootability, `ISOHybrid`, raw DD-only `.img`/`.vhd`/`.raw`, Windows install WIM/ESD files `>4 GiB`, Linux `casper`/Debian persistence layouts, architecture (`amd64`/`arm64`/`x86`); computes **MD5**, **SHA-1**, **SHA-256**, and **SHA-512** in a single streaming pass (`src/hash.rs`), and says whether the SHA-256 matches an official Microsoft ISO from the bundled checksum database (`src/isodb.rs`). |
+| **Windows ISO Download** | Fido-style downloader (`src/download.rs`, `rufix download windows`, GUI *Download…*) for Windows 11 x64/Arm64 and Windows 10 22H2 straight from Microsoft, resumable via `curl`, verified against the bundled official SHA-256 table. |
 | **ISOHybrid Dialog** | Offers *Write in ISO Image mode (Recommended)* vs *Write in DD Image mode* before writing hybrid images (auto-selects DD mode for raw images). |
-| **Windows User Experience (12 Flags)** | 1. Bypass 4 GB+ RAM / Secure Boot / TPM 2.0 (`LabConfig`)<br>2. Bypass Microsoft online account requirement (`BypassNRO`)<br>3. Create local account (sanitized + reserved-name checked)<br>4. Duplicate host timezone / locale / keyboard (plus explicit overrides)<br>5. Disable data collection / skip privacy questions (`ProtectYourPC=3`)<br>6. Disable BitLocker automatic device encryption<br>7. Silent unattended Disk 0 wipe & Edition Index install (guarded by 3 mandatory ack checkboxes in GUI / `--confirm-silent-wipe` in CLI)<br>8. Quality-of-Life enhancements (Copilot, OneDrive, Fast Startup, Teams/Outlook cleanup, classic context menu, etc.)<br>9. Record CA 2023 signed bootloader selection<br>10. Apply `SkuSiPolicy.p7b` (KB5042562)<br>11. Offline internal drives for Windows To Go (`SanPolicy=4`)<br>12. Restrict Windows to S-Mode (Expert mode; mutually exclusive with BypassNRO) |
+| **Windows User Experience (12 Flags)** | 1. Bypass 4 GB+ RAM / Secure Boot / TPM 2.0 (`LabConfig`)<br>2. Bypass Microsoft online account requirement (`BypassNRO`)<br>3. Create local account (sanitized + reserved-name checked)<br>4. Duplicate host timezone / locale / keyboard (plus explicit overrides)<br>5. Disable data collection / skip privacy questions (`ProtectYourPC=3`)<br>6. Disable BitLocker automatic device encryption<br>7. Silent unattended Disk 0 wipe & Edition Index install (guarded by 3 mandatory ack checkboxes in GUI / `--confirm-silent-wipe` in CLI)<br>8. Quality-of-Life enhancements (Copilot, OneDrive, Fast Startup, Teams/Outlook cleanup, classic context menu, etc.)<br>9. Use Windows CA 2023 signed bootloaders (swapped in from `boot.wim`'s `EFI_EX` on build 26200+ media)<br>10. Apply `SkuSiPolicy.p7b` (KB5042562)<br>11. Offline internal drives for Windows To Go (`SanPolicy=4`)<br>12. Restrict Windows to S-Mode (Expert mode; mutually exclusive with BypassNRO) |
 | **Integrity Verification** | Read-only filesystem checks (`fsck.fat -n`, `ntfsfix -n`, `fsck.exfat -n`, `e2fsck -fn`, `udfinfo`), raw prefix SHA-256 check, write/sync/re-read payload test, and structural validation of generated XML across `windowsPE`, `specialize`, `oobeSystem`, and `offlineServicing`. |
 | **Interactive Terminal Wizard** | `rufix wizard` walks through target-drive selection (with USB hard-drive toggle), local image discovery, boot/image/write-mode options, partition scheme, target system, file system, cluster size, label, advanced drive/format properties, all 12 WUE flags, a destructive confirmation, and a live progress bar during partitioning, formatting, DD writing and ISO extraction. |
 
-> **Note:** ISO-mode writes on MBR get BIOS boot code: Windows ISOs a Windows MBR and boot record, Linux ISOs Syslinux or GRUB to match the ISO (see *Legacy BIOS Boot* below). The boot *selections* that need no image (`FreeDOS`, `Syslinux 4.x`/`6.x`, `ReactOS`, `Grub 2`, `Grub4DOS`) make a freshly formatted drive boot that loader (see *Boot Selections Without an Image* below); `MS-DOS` is refused permanently (Rufus takes it from Microsoft's own files). Offline `boot.wim`/CA 2023 bootloader extraction is also scheduled for `v0.3.x`.
+> **Note:** ISO-mode writes on MBR get BIOS boot code: Windows ISOs a Windows MBR and boot record, Linux ISOs Syslinux or GRUB to match the ISO (see *Legacy BIOS Boot* below). The boot *selections* that need no image (`FreeDOS`, `Syslinux 4.x`/`6.x`, `ReactOS`, `Grub 2`, `Grub4DOS`) make a freshly formatted drive boot that loader (see *Boot Selections Without an Image* below); `MS-DOS` is refused permanently (Rufus takes it from Microsoft's own files).
 
 ---
 
@@ -54,7 +63,66 @@ See [docs/rufus-parity-spec.md](docs/rufus-parity-spec.md) for the complete cont
 
 ## Getting Started
 
-### Option 1: AppImage (Linux x86_64)
+### Option 1: One-line install (Linux x86_64, no build tools)
+
+Install the latest release AppImage for the current user — no `sudo`, no Rust toolchain, no build dependencies:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LarpEnterprises/rufix/main/scripts/install.sh | bash
+```
+
+The installer is a single POSIX `sh` script, so it runs under `sh`, `dash`, `bash` and `zsh`. It downloads the AppImage from GitHub Releases, verifies its SHA-256 checksum, extracts it to `${PREFIX:-$HOME/.local}/lib/rufix` (so no `libfuse2` is needed), and creates the stable wrappers `rufix` and `rufix-gui` in `${PREFIX:-$HOME/.local}/bin` plus the desktop entry and icon.
+
+```bash
+INSTALL_URL=https://raw.githubusercontent.com/LarpEnterprises/rufix/main/scripts/install.sh
+
+# Latest release (bash, zsh, sh and dash all work)
+curl -fsSL "$INSTALL_URL" | bash
+curl -fsSL "$INSTALL_URL" | zsh
+
+# Pin a specific release
+curl -fsSL "$INSTALL_URL" | bash -s -- --version 0.2.0
+
+# Install without the desktop entry and icon
+curl -fsSL "$INSTALL_URL" | bash -s -- --no-desktop
+
+# Remove a previous user-local installation
+curl -fsSL "$INSTALL_URL" | bash -s -- --uninstall
+```
+
+> **Note:** this path requires a published GitHub Release. Until the first `v*` tag exists, use `./scripts/install.sh` from a checkout (Option 2).
+
+Prefer not to pipe a script into bash? Download it first and inspect it:
+
+```bash
+curl -fsSL -o rufix-install.sh https://raw.githubusercontent.com/LarpEnterprises/rufix/main/scripts/install.sh
+less rufix-install.sh
+bash rufix-install.sh
+```
+
+### Option 2: Install from a checkout (build from source)
+
+Build and install Rufix for the current user from a repository clone, without `sudo` and without writing outside your home directory:
+
+```bash
+git clone https://github.com/LarpEnterprises/rufix.git
+cd rufix
+./scripts/install.sh
+```
+
+The script verifies build and runtime dependencies (Rust toolchain, `pkg-config` modules, USB/filesystem tools), builds the workspace in release mode, installs `rufix` and `rufix-gui` to `${PREFIX:-$HOME/.local}/bin`, and adds the desktop entry and icon under `${XDG_DATA_HOME:-$HOME/.local/share}`.
+
+```bash
+PREFIX=/custom ./scripts/install.sh   # install binaries into /custom/bin
+./scripts/install.sh --skip-deps      # skip the dependency checks
+./scripts/install.sh --no-desktop     # skip the .desktop entry and icon
+./scripts/install.sh --uninstall      # remove the user-local installation
+./scripts/install.sh --help           # show all options
+```
+
+Running the same script through a pipe (`curl ... | bash`) switches to the prebuilt AppImage path automatically; force it with `--mode appimage`.
+
+### Option 3: AppImage manual download
 
 Automated x86_64 AppImage builds are produced by [GitHub Actions](.github/workflows/appimage.yml) on pushes to `main` (workflow artifacts) and published to GitHub Releases on `v*` tags.
 
@@ -69,23 +137,6 @@ chmod +x Rufix-*.AppImage
 ./Rufix-*.AppImage --cli inspect /path/to/Win11.iso --hash
 ```
 
-### Option 2: Install (user-local)
-
-Build and install Rufix for the current user, without `sudo` and without writing outside your home directory:
-
-```bash
-./install
-```
-
-The script verifies build and runtime dependencies (Rust toolchain, `pkg-config` modules, USB/filesystem tools), builds the workspace in release mode, installs `rufix` and `rufix-gui` to `${PREFIX:-$HOME/.local}/bin`, and adds the desktop entry and icon under `${XDG_DATA_HOME:-$HOME/.local/share}`.
-
-```bash
-PREFIX=/custom ./install   # install binaries into /custom/bin
-./install --skip-deps      # skip the dependency checks
-./install --no-desktop     # skip the .desktop entry and icon
-./install --help           # show all options
-```
-
 ### Option 3: Build from Source
 
 Workspace layout:
@@ -94,7 +145,7 @@ Workspace layout:
 
 Prerequisites:
 - Rust toolchain (`cargo`)
-- Runtime/test tools: `lsblk`, `sfdisk`, `wipefs`, `partprobe`, `udevadm`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, `mkfs.ext4`, `fsck.fat`, `ntfsfix`, `fsck.exfat`, `e2fsck`, `badblocks`, `7z`, `mkisofs` (or `genisoimage`), `wimlib-imagex` (`wimtools`, to split >4 GiB `install.wim` for FAT32), `curl` (to fetch the UEFI:NTFS payload), `ms-sys` (BIOS boot code for MBR Windows sticks; bundled in the AppImage, otherwise from [ms-sys.sourceforge.net](https://ms-sys.sourceforge.net/): packaged in the AUR, Gentoo and NixOS but not Debian/Ubuntu/Fedora, so build it from source there; `/usr/local/bin` is searched even under `pkexec`), `syslinux` and GRUB with BIOS support (`grub-install` plus its `i386-pc` files) for BIOS boot of Linux ISOs (both bundled in the AppImage)
+- Runtime/test tools: `lsblk`, `sfdisk`, `wipefs`, `partprobe`, `udevadm`, `mkfs.fat`, `mkfs.ntfs`, `mkfs.exfat`, `mkfs.ext4`, `fsck.fat`, `ntfsfix`, `fsck.exfat`, `e2fsck`, `badblocks`, `7z`, `mkisofs` (or `genisoimage`), `wimlib-imagex` (`wimtools`, to split >4 GiB `install.wim` for FAT32 and to take the CA 2023 boot loaders from `boot.wim`), `curl` (to fetch the UEFI:NTFS payload), `ms-sys` (BIOS boot code for MBR Windows sticks; bundled in the AppImage, otherwise from [ms-sys.sourceforge.net](https://ms-sys.sourceforge.net/): packaged in the AUR, Gentoo and NixOS but not Debian/Ubuntu/Fedora, so build it from source there; `/usr/local/bin` is searched even under `pkexec`), `syslinux` and GRUB with BIOS support (`grub-install` plus its `i386-pc` files) for BIOS boot of Linux ISOs (both bundled in the AppImage)
 - Optional, for the boot tests: `qemu-system-x86_64` (SeaBIOS is built in) and OVMF (`edk2-ovmf` / `ovmf`) for UEFI
 - Native libs for `gpui`: `libxkbcommon`, `libxcb`, `libwayland`, `vulkan`, `fontconfig`, `freetype`, `openssl`, `zstd`, `alsa`, `glib`
 
@@ -126,6 +177,11 @@ cargo run -- inspect /path/to/Win11.iso --hash
 
 # 3. Compute all four cryptographic hashes in one streaming pass
 cargo run -- hash /path/to/Win11.iso
+
+# 3b. Download an official Windows ISO (runs as your normal user; resumes; verifies SHA-256)
+cargo run -- download windows --list                       # languages for Windows 11 x64
+cargo run -- download windows --lang "English International" --arch x64 --out ~/Downloads
+cargo run -- download windows --url '<link copied from Microsoft's page>' --out ~/Downloads
 
 # 4. Generate autounattend.xml from explicit WUE flags (no presets)
 cargo run -- wue \
@@ -162,6 +218,41 @@ sudo ./target/debug/rufix verify --part /dev/sdX1 --fs fat32
 # 8. Save a USB drive to a raw .img backup with fsync
 sudo ./target/debug/rufix save-image --device /dev/sdX --output usb-backup.img
 ```
+
+### Windows ISO Download & Checksum Database
+
+`rufix download windows [--release 11|10] [--lang ...] [--arch x64|arm64] [--list] [--out DIR]`
+(and the GUI's *Download…* button next to *Choose ISO / IMG…*) gets the language list and
+download links from Microsoft's public software-download service, then downloads with
+`curl -L --fail -C -` into `<name>.part`. If you interrupt it, run the same command again to resume. The
+finished file is hashed and checked against `data/windows-iso-sha256.json`. If the
+release, language, arch and build match a bundled entry and the hash differs, the file
+is renamed to `<name>.bad` and the command fails. The downloader refuses to run as root.
+
+Microsoft screens the download-link request and often refuses automated clients
+(`Sentinel` rejection, message code 715-123130), depending on network, IP or VPN use.
+Rufix does not try to get around that screening. When the request is refused, it says
+so. You can then download from the page in your browser. Either copy the link into
+`rufix download windows --url <link>` (resume + verification), or select the ISO and use
+`rufix inspect --hash` or the GUI's `#` button, which report
+`matches official …` / `not in database`.
+
+#### Updating the checksum database
+
+The table is Microsoft's own *Verify your download* list from the
+[Windows 11](https://www.microsoft.com/en-us/software-download/windows11) and
+[Windows 11 Arm64](https://www.microsoft.com/en-us/software-download/windows11arm64)
+pages, joined to the public SKU list for the build number and language names. When
+Microsoft publishes a new release:
+
+```bash
+python3 scripts/update-iso-checksums.py > data/windows-iso-sha256.json
+git diff data/windows-iso-sha256.json   # review, then commit with `feat:` or `fix:`
+cargo test -p rufix isodb
+```
+
+The Windows 10 page no longer publishes hashes, so Windows 10 downloads report
+`not in database` (compare manually if you have a trusted value).
 
 ### Build an AppImage Locally
 
@@ -279,7 +370,7 @@ Rufix follows SemVer (`0.MINOR.PATCH[-dev.N]`) defined in [AGENTS.md](AGENTS.md)
 - **`v0.2` — Rufus 4.17 Parity Engine, GPUI App & AppImage CI** 🚧 *(in progress on `main`)*
   - Rufus 4.17 option model & dynamic cascade rules (`src/options.rs`, `src/rules.rs`, **zero presets**), single-pass 4-hash calculator (`src/hash.rs`), `badblocks` integration, Linux persistence partition formatting, `save-image`, 12-option WUE XML engine (`src/wue.rs`), interactive terminal wizard (`src/wizard.rs`) with live write/extraction progress, clean dark-neutral GPUI desktop app (`crates/rufix-gui`) with WUE / Checksums `#` / ISOHybrid / Confirm modals, portable x86_64 AppImage CI.
 - **`v0.3` — Bundled Bootloaders, WIM Splitting & ISO Downloader**
-  - ✅ UEFI:NTFS partition builder (pinned, hash-checked upstream payload), ✅ automatic `install.wim` splitting for FAT32 (`wimlib`), Fido-style Windows ISO downloader + checksum database checks, ✅ BIOS boot code for MBR Windows sticks, ✅ Syslinux / GRUB BIOS boot for Linux ISOs in ISO mode, ✅ FreeDOS, Syslinux 4/6, GRUB 2, Grub4DOS and ReactOS boot selections, CA 2023 `boot.wim` patching.
+  - ✅ UEFI:NTFS partition builder (pinned, hash-checked upstream payload), ✅ automatic `install.wim` splitting for FAT32 (`wimlib`), ✅ Fido-style Windows ISO downloader + official checksum database checks, ✅ BIOS boot code for MBR Windows sticks, ✅ Syslinux / GRUB BIOS boot for Linux ISOs in ISO mode, ✅ FreeDOS, Syslinux 4/6, GRUB 2, Grub4DOS and ReactOS boot selections, ✅ CA 2023 `boot.wim` patching.
 - **`v0.4` — Extended Unattend Customization & Config Import/Export**
   - Portable `.rufix.json` config import/export in GUI, extra unattended customization panels, Wi-Fi profiles, custom script hooks, raw XML escape hatch, and hardware-test polish.
 - **`v1.0` — Stable Release**

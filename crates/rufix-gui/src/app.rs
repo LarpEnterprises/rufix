@@ -16,6 +16,7 @@ use gpui::{
     SharedString, Timer, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use rufix::devices::{format_bytes, list_devices, BlockDevice};
+use rufix::download::{self as dl, Arch as DlArch, Release};
 use rufix::hash::compute_all_checksums;
 use rufix::iso::{inspect_iso, IsoReport};
 use rufix::options::{
@@ -176,6 +177,14 @@ impl RufixApp {
                 }
             };
 
+            this.update(cx, |view, cx| view.load_image(path, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Inspect `path` in the background and make it the selected image.
+    fn load_image(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
             let inspection = cx
                 .background_spawn(async move {
                     let result = inspect_iso(&path, false);
@@ -245,6 +254,152 @@ impl RufixApp {
             .ok();
         })
         .detach();
+    }
+
+    // -----------------------------------------------------------------
+    // Windows ISO download
+    // -----------------------------------------------------------------
+
+    fn open_download(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.download.modal_open = true;
+        window.focus(&self.modal_focus);
+        self.fetch_download_languages(cx);
+        cx.notify();
+    }
+
+    /// Fetch the language list for the selected release/arch, unless it is
+    /// already loaded or loading.
+    fn fetch_download_languages(&mut self, cx: &mut Context<Self>) {
+        let ui = &mut self.state.download;
+        if self.demo_mode || ui.running || ui.languages_loading || !ui.languages.is_empty() {
+            return;
+        }
+        ui.languages_loading = true;
+        ui.error = None;
+        let (release, arch, generation) = (ui.release, ui.arch, ui.languages_generation);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { dl::list_skus(release, arch, &dl::new_session_id()?) })
+                .await;
+            this.update(cx, |view, cx| {
+                let ui = &mut view.state.download;
+                if ui.languages_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(skus) => ui.set_languages(skus),
+                    Err(error) => {
+                        ui.languages_loading = false;
+                        ui.error = Some(format!("{error:#}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_download_release(&mut self, release: Release, cx: &mut Context<Self>) {
+        self.state.download.set_release(release);
+        self.fetch_download_languages(cx);
+        cx.notify();
+    }
+
+    fn set_download_arch(&mut self, arch: DlArch, cx: &mut Context<Self>) {
+        self.state.download.set_arch(arch);
+        self.fetch_download_languages(cx);
+        cx.notify();
+    }
+
+    /// Run the download on a worker thread (curl blocks) and poll its events,
+    /// like the privileged writer. The finished ISO becomes the selected image.
+    fn start_download(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(request) = self.state.download.request() else {
+            return;
+        };
+        if !self.state.download.can_start() {
+            return;
+        }
+        let cancel = self.state.download.start();
+        self.state.push_log(format!(
+            "Downloading Windows {} {} ({}) to {}",
+            request.release.number(),
+            request.arch.as_str(),
+            request.language.as_deref().unwrap_or("English"),
+            request.out_dir.display()
+        ));
+        enum DlEvent {
+            Phase(String),
+            Progress(f64, String),
+            Done(anyhow::Result<dl::Verified>),
+        }
+        let (sender, receiver) = mpsc::channel::<DlEvent>();
+        std::thread::spawn(move || {
+            let progress_sender = sender.clone();
+            let result = dl::download_windows(&request, Some(&cancel), &mut |event| {
+                let _ = progress_sender.send(match event {
+                    rufix::writer::WriteProgress::Phase(msg) => DlEvent::Phase(msg),
+                    rufix::writer::WriteProgress::Progress { fraction, detail } => DlEvent::Progress(fraction, detail),
+                });
+            });
+            let _ = sender.send(DlEvent::Done(result));
+        });
+
+        cx.spawn(async move |this, cx| loop {
+            Timer::after(Duration::from_millis(200)).await;
+            let mut events = Vec::new();
+            while let Ok(event) = receiver.try_recv() {
+                events.push(event);
+            }
+            let mut finished = false;
+            let updated = this.update(cx, |view, cx| {
+                for event in events {
+                    match event {
+                        DlEvent::Phase(msg) => {
+                            view.state.download.detail = msg.clone();
+                            view.state.push_log(msg);
+                        }
+                        DlEvent::Progress(fraction, detail) => {
+                            view.state.download.fraction = fraction as f32;
+                            view.state.download.detail = detail.clone();
+                            view.state.status_message = format!("Downloading ISO… {detail}");
+                        }
+                        DlEvent::Done(Ok(verified)) => {
+                            finished = true;
+                            let verdict = match &verified.official {
+                                Some(entry) => format!("matches official {}", entry.label()),
+                                None => "not in database".to_string(),
+                            };
+                            view.state.push_log(format!("SHA-256 {} ({verdict})", verified.sha256));
+                            view.state.status_message = format!("Downloaded {}", verified.path.display());
+                            view.state.download.finish(None);
+                            if view.state.is_running {
+                                view.state.push_log(format!(
+                                    "Downloaded {}; select it when the current write finishes.",
+                                    verified.path.display()
+                                ));
+                            } else {
+                                view.load_image(verified.path, cx);
+                            }
+                        }
+                        DlEvent::Done(Err(error)) => {
+                            finished = true;
+                            let message = format!("{error:#}");
+                            view.state.push_log(format!("Download failed: {message}"));
+                            view.state.status_message = "ISO download failed — see log.".to_string();
+                            view.state.download.finish(Some(message));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+            if updated.is_err() || finished {
+                break;
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
     fn choose_uefi_ntfs_img(
@@ -659,6 +814,7 @@ impl RufixApp {
             self.state.cancel_wue_modal();
         }
         self.state.checksums_modal_open = false;
+        self.state.download.modal_open = false;
         if self.state.isohybrid_modal_open {
             self.state.cancel_isohybrid_modal();
         }
@@ -878,6 +1034,13 @@ impl RufixApp {
                     ButtonKind::Secondary,
                     !self.state.is_running,
                     cx.listener(Self::choose_iso),
+                ))
+                .child(components::button(
+                    "download-open",
+                    "Download…",
+                    ButtonKind::Secondary,
+                    !self.state.is_running,
+                    cx.listener(Self::open_download),
                 ))
                 .child(components::button(
                     "checksums-open",
@@ -2254,6 +2417,7 @@ impl RufixApp {
                 ("SHA-1", sums.sha1.clone()),
                 ("SHA-256", sums.sha256.clone()),
                 ("SHA-512", sums.sha512.clone()),
+                ("Official ISO", rufix::isodb::describe(&sums.sha256)),
             ] {
                 body = body.child(
                     div()
@@ -2295,6 +2459,144 @@ impl RufixApp {
             false,
             "Image Checksums",
             "Single-pass MD5 / SHA-1 / SHA-256 / SHA-512 verification",
+            body,
+            footer,
+            &self.modal_focus,
+            cx.listener(Self::dismiss_modals),
+            cx.listener(Self::dismiss_modals_on_key),
+        )
+    }
+
+    fn render_download_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ui = &self.state.download;
+        let locked = ui.running;
+        let mut body = div().w_full().flex().flex_col().gap(px(theme::SPACE_2));
+
+        let mut releases = div().flex().flex_wrap().gap(px(theme::SPACE_1));
+        for (id, label, release) in [("dl-rel-11", "Windows 11", Release::Win11), ("dl-rel-10", "Windows 10 22H2", Release::Win10)] {
+            releases = releases.child(components::segmented(
+                id,
+                label,
+                ui.release == release,
+                cx.listener(move |view: &mut Self, _, _, cx| {
+                    if !view.state.download.running {
+                        view.set_download_release(release, cx);
+                    }
+                }),
+            ));
+        }
+        body = body.child(field("Release", releases));
+
+        let mut arches = div().flex().flex_wrap().gap(px(theme::SPACE_1));
+        for (id, label, arch) in [("dl-arch-x64", "x64", DlArch::X64), ("dl-arch-arm64", "Arm64", DlArch::Arm64)] {
+            if ui.release == Release::Win10 && arch == DlArch::Arm64 {
+                continue;
+            }
+            arches = arches.child(components::segmented(
+                id,
+                label,
+                ui.arch == arch,
+                cx.listener(move |view: &mut Self, _, _, cx| {
+                    if !view.state.download.running {
+                        view.set_download_arch(arch, cx);
+                    }
+                }),
+            ));
+        }
+        body = body.child(field("Architecture", arches));
+
+        if ui.languages_loading {
+            body = body.child(components::muted_line("Asking Microsoft for the language list…"));
+        } else if !ui.languages.is_empty() {
+            let mut langs = div().flex().flex_wrap().gap(px(theme::SPACE_1));
+            for sku in &ui.languages {
+                let language = sku.language.clone();
+                langs = langs.child(components::segmented(
+                    SharedString::new(format!("dl-lang-{}", sku.id)),
+                    sku.localized_language.clone(),
+                    ui.language.as_deref() == Some(sku.language.as_str()),
+                    cx.listener(move |view: &mut Self, _, _, cx| {
+                        if !view.state.download.running {
+                            view.state.download.language = Some(language.clone());
+                            cx.notify();
+                        }
+                    }),
+                ));
+            }
+            body = body.child(field(
+                "Language",
+                div().id("dl-langs").max_h(px(180.0)).overflow_y_scroll().child(langs),
+            ));
+        }
+        body = body.child(components::kv_row("Save to", ui.out_dir.display().to_string(), true));
+
+        if ui.running || ui.fraction > 0.0 {
+            body = body.child(
+                div()
+                    .w_full()
+                    .h(px(10.0))
+                    .bg(theme::white())
+                    .border_1()
+                    .border_color(theme::rule())
+                    .child(div().h_full().w(gpui::relative(ui.fraction.clamp(0.0, 1.0))).bg(theme::selected_bg())),
+            );
+            body = body.child(components::muted_line(ui.detail.clone()));
+        }
+        if let Some(error) = &ui.error {
+            body = body.child(components::error_line(error.clone()));
+        }
+        body = body.child(components::muted_line(
+            "Downloads come straight from Microsoft and are checked against the official SHA-256 table bundled with Rufix. Microsoft sometimes refuses automated requests; then download from its page in a browser and select the file.",
+        ));
+
+        let mut footer = div().flex().justify_end().gap(px(theme::SPACE_2));
+        if locked {
+            footer = footer.child(components::button(
+                "dl-cancel",
+                "Cancel download",
+                ButtonKind::Secondary,
+                true,
+                cx.listener(|view: &mut Self, _, _, cx| {
+                    view.state.download.request_cancel();
+                    cx.notify();
+                }),
+            ));
+        } else if ui.error.is_some() && ui.languages.is_empty() {
+            footer = footer.child(components::button(
+                "dl-retry",
+                "Retry",
+                ButtonKind::Secondary,
+                true,
+                cx.listener(|view: &mut Self, _, _, cx| {
+                    view.fetch_download_languages(cx);
+                    cx.notify();
+                }),
+            ));
+        }
+        footer = footer
+            .child(components::button(
+                "dl-close",
+                if locked { "Hide" } else { "Close" },
+                ButtonKind::Ghost,
+                true,
+                cx.listener(|view: &mut Self, _, _, cx| {
+                    view.state.download.modal_open = false;
+                    cx.notify();
+                }),
+            ))
+            .child(components::button(
+                "dl-start",
+                "Download",
+                ButtonKind::Primary,
+                ui.can_start(),
+                cx.listener(Self::start_download),
+            ));
+
+        modal_shell(
+            640.0,
+            false,
+            "Download Windows ISO",
+            "Official ISOs from Microsoft, verified against bundled SHA-256 values",
             body,
             footer,
             &self.modal_focus,
@@ -2498,6 +2800,9 @@ impl Render for RufixApp {
         }
         if self.state.checksums_modal_open {
             root = root.child(self.render_checksums_modal(cx));
+        }
+        if self.state.download.modal_open {
+            root = root.child(self.render_download_modal(cx));
         }
         if self.state.isohybrid_modal_open {
             root = root.child(self.render_isohybrid_modal(cx));

@@ -1,0 +1,13 @@
+{
+  "ProductDownloadOptions": [
+    {
+      "Name": "Windows 11 English 64-bit",
+      "ProductDisplayName": "Windows 11",
+      "Uri": "https://software.download.prss.microsoft.com/dbazure/Win11_26H2_English_x64.iso?t=00000000-0000-0000-0000-000000000000&P1=1796400000&P2=601&P3=2&P4=AAAA%3d%3d",
+      "Language": "English",
+      "LocalizedLanguage": "English (United States)",
+      "DownloadType": 1
+    }
+  ],
+  "DownloadExpirationDatetime": "2026-12-04T15:14:00Z"
+}

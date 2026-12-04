@@ -152,6 +152,11 @@ fn is_executable_file(path: &Path) -> bool {
     path.is_file()
 }
 
+/// Whether `path` is an executable file (for tool availability checks).
+pub(crate) fn is_executable(path: &Path) -> bool {
+    is_executable_file(path)
+}
+
 fn device_for_partition(part_path: &str) -> Option<String> {
     let path = Path::new(part_path);
     let name = path.file_name()?.to_str()?;
@@ -609,6 +614,7 @@ pub fn build_write_plan(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> 
             ),
         });
     }
+    steps.extend(crate::ca2023::plan_steps(opts, iso_report));
     if opts.advanced_format.create_extended_label_and_icon {
         steps.push(WriteStep {
             title: "Write extended label".into(),
@@ -1394,12 +1400,32 @@ pub fn execute_write_with_progress(
     let bios_plan = bios_boot_plan(opts, iso_report);
     crate::bios_boot::preflight(bios_plan)?;
     let (linux_loader, linux_skip) = resolve_linux_loader(bios_plan, &opts.iso_path)?;
+    // CA 2023 checks loop-mount the image, so a dry run without root only
+    // gets the checks that need no image access.
+    let ca2023_deferred = opts.dry_run && crate::ca2023::requested(opts) && ensure_root().is_err();
+    let ca2023 = if ca2023_deferred {
+        crate::ca2023::check_cheap(opts, iso_report)?;
+        None
+    } else {
+        if !opts.dry_run && crate::ca2023::requested(opts) {
+            ensure_root()?;
+        }
+        crate::ca2023::preflight(opts, iso_report)?
+    };
 
     let plan = build_write_plan(opts, iso_report);
     if opts.dry_run {
         println!("[DRY RUN] Planned operations (no disk writes performed):");
         for (i, step) in plan.iter().enumerate() {
             println!("  {}. {} — {}", i + 1, step.title, step.detail);
+        }
+        if let Some(files) = &ca2023 {
+            println!(
+                "  CA 2023 check passed: install image build {}, boot loaders from sources/boot.wim image {}",
+                files.install_build, files.boot_index
+            );
+        } else if ca2023_deferred {
+            println!("  CA 2023 image checks need root (loop mount); they run before the drive is wiped.");
         }
         return Ok(());
     }
@@ -1530,6 +1556,10 @@ pub fn execute_write_with_progress(
                     progress,
                 )
             })?;
+        }
+        if let Some(files) = &ca2023 {
+            progress(WriteProgress::Phase("Swapping in Windows CA 2023 boot loaders".into()));
+            crate::ca2023::apply(files, mount_dir)?;
         }
         if let Some(wue) = &opts.wue {
             progress(WriteProgress::Phase("Writing unattended answer file".into()));
@@ -1683,7 +1713,7 @@ pub fn split_wim_with_progress(
 
 /// Loop-mount a disk image read-only for the duration of `action`. UDF is
 /// tried first: Windows ISOs only carry their real file tree in UDF.
-fn with_image_mounted<F>(image: &Path, action: F) -> Result<()>
+pub(crate) fn with_image_mounted<F>(image: &Path, action: F) -> Result<()>
 where
     F: FnOnce(&Path) -> Result<()>,
 {
