@@ -10,9 +10,16 @@ on:
     branches:
       - main
   workflow_dispatch:
+  # The Release workflow calls this to build and publish a tag it just pushed.
+  workflow_call:
+    inputs:
+      release_tag:
+        description: "Tag to check out, build and publish as a release (vX.Y.Z)"
+        required: true
+        type: string
 
 concurrency:
-  group: rufix-appimage-${{ github.ref }}
+  group: rufix-appimage-${{ inputs.release_tag || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -22,6 +29,8 @@ env:
   CARGO_TERM_COLOR: always
   # CI never uses debug info; skipping it makes test builds faster and caches smaller.
   CARGO_PROFILE_DEV_DEBUG: 0
+  # Set when building a release: from the Release workflow, or a pushed v* tag.
+  RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
 
 jobs:
   test:
@@ -30,6 +39,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # Empty outside a release call, which keeps checkout's default.
+          ref: ${{ inputs.release_tag }}
 
       - name: Install system dependencies
         run: |
@@ -75,6 +87,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # Empty outside a release call, which keeps checkout's default.
+          ref: ${{ inputs.release_tag }}
 
       - name: Install build & AppImage dependencies
         run: |
@@ -117,6 +132,16 @@ jobs:
           # from evicting main's cache (GitHub allows 10 GB per repo).
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Check the tag matches Cargo.toml
+        if: env.RELEASE_TAG != ''
+        run: |
+          cargo_version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "rufix") | .version')
+          if [[ "v$cargo_version" != "$RELEASE_TAG" ]]; then
+            echo "::error::Tag $RELEASE_TAG does not match Cargo.toml version $cargo_version. Use the Release workflow, or run scripts/set-version.sh before tagging."
+            exit 1
+          fi
+
       - name: Build release binaries
         run: cargo build --release --workspace
 
@@ -128,11 +153,7 @@ jobs:
 
       - name: Package AppImage
         run: |
-          TAG_VERSION=""
-          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            TAG_VERSION="${GITHUB_REF_NAME#v}"
-          fi
-          APPIMAGETOOL=/tmp/appimagetool ./packaging/appimage/build-appimage.sh "$TAG_VERSION"
+          APPIMAGETOOL=/tmp/appimagetool ./packaging/appimage/build-appimage.sh "${RELEASE_TAG#v}"
 
       - name: Smoke-test AppImage
         run: |
@@ -195,7 +216,7 @@ jobs:
     runs-on: ubuntu-22.04
     # Tests and the AppImage build run in parallel; a release needs both to pass.
     needs: [test, build-appimage]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
     steps:
       - name: Download AppImage artifact
         uses: actions/download-artifact@v4
@@ -206,6 +227,7 @@ jobs:
       - name: Publish GitHub Release assets
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           files: |
             dist/*.AppImage
             dist/*.sha256
