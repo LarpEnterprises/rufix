@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/rufix-gui", "crates/rufix-logo"]
+members = [".", "crates/rufix-gui", "crates/rufix-iso-checksums", "crates/rufix-logo"]
 resolver = "2"
 
 [workspace.package]

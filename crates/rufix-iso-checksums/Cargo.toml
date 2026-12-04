@@ -1,0 +1,16 @@
+[package]
+name = "rufix-iso-checksums"
+version.workspace = true
+edition.workspace = true
+description = "Regenerate data/windows-iso-sha256.json from Microsoft's published tables"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "rufix-iso-checksums"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
