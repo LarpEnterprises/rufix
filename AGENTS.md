@@ -21,7 +21,7 @@ Only releases are tagged, and only from `main`. `-dev.N` versions are never tagg
 ### Single Source of Truth
 
 - **`[workspace.package].version` in `Cargo.toml`** is the **single authoritative version** for the entire repository.
-- Both workspace crates (`rufix` in `Cargo.toml` and `rufix-gui` in `crates/rufix-gui/Cargo.toml`) inherit `version.workspace = true`.
+- All workspace crates (`rufix` in `Cargo.toml`, plus `rufix-gui`, `rufix-iso-checksums` and `rufix-logo` under `crates/`) inherit `version.workspace = true`.
 - `packaging/lib/common.sh` (`packaging/stage-bundle.sh`, `packaging/appimage/build-appimage.sh`, `packaging/tarball/build-tarball.sh`, `packaging/deb/build-deb.sh`, `packaging/rpm/build-rpm.sh`) reads `[workspace.package].version` dynamically from `Cargo.toml` (unless explicitly overridden by a CLI argument/tag), producing:
   - `Rufix-<version>-x86_64.AppImage`
   - `rufix-<version>-linux-x86_64.tar.gz`
