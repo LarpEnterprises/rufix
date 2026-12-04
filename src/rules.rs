@@ -164,8 +164,10 @@ pub fn allowed_filesystems(
             v
         }
         Grub2 => vec![Fat16, Fat32, Ntfs, Ext2, Ext3, Ext4],
-        Syslinux6 | Grub4Dos => vec![Fat16, Fat32, Ntfs],
-        Syslinux4 | ReactOs => vec![Fat16, Fat32],
+        // Rufus also offers NTFS for Syslinux 6, but Syslinux 6.03/6.04
+        // can't read its own files from current mkntfs volumes.
+        Grub4Dos => vec![Fat16, Fat32, Ntfs],
+        Syslinux4 | Syslinux6 | ReactOs => vec![Fat16, Fat32],
         UefiNtfs => vec![Ntfs, Exfat],
         DiskOrIsoImage => {
             let has_4gb = iso.map(|r| r.has_4gb_file).unwrap_or(false);

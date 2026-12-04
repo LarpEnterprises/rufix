@@ -99,8 +99,8 @@ XML placement on target USB:
   - `Fat16` (`< 4 GiB`) and `Fat32` (`>= 32 MiB`, `< 2 TiB`) allowed when `!has_4gb_file` and compatible with boot mode (on UEFI Windows without `4 GiB` file, `Fat32` is allowed and default; when `has_4gb_file`, `Ntfs` is forced default + `UEFI:NTFS`).
   - `Exfat` allowed when `BootSelection::UefiNtfs` or non-bootable (and allowed if user forces dual/UEFI:NTFS).
 - `Grub2`: `Fat16`, `Fat32`, `Ntfs`, `Ext2`, `Ext3`, `Ext4`.
-- `Syslinux6`, `Grub4Dos`: `Fat16`, `Fat32`, `Ntfs`.
-- `Syslinux4`, `ReactOs`: `Fat16`, `Fat32`.
+- `Grub4Dos`: `Fat16`, `Fat32`, `Ntfs`.
+- `Syslinux4`, `Syslinux6`, `ReactOs`: `Fat16`, `Fat32`. (Rufus also offers `Ntfs` for `Syslinux6`; Rufix doesn't, because Syslinux 6.03/6.04 boots from NTFS but its NTFS reader can't find its own files on volumes made by current `mkntfs` — "No MFT record found".)
 - `UefiNtfs`: `Ntfs`, `Exfat`.
 
 ### 5.3 Cluster Size Tables (Rufus `SetFileSystemAndClusterSize`)

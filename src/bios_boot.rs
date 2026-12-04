@@ -33,6 +33,9 @@ pub const MS_SYS: &str = "ms-sys";
 const SECTOR: usize = 512;
 /// BPB offset of the 32-bit "hidden sectors" field (NTFS and FAT32 alike).
 const HIDDEN_SECTORS_OFFSET: usize = 0x1C;
+/// BPB offsets of the CHS geometry (sectors per track, number of heads).
+const SECTORS_PER_TRACK_OFFSET: usize = 0x18;
+const HEADS_OFFSET: usize = 0x1A;
 /// BIOS number of the first hard disk, which a booted USB stick is.
 const BIOS_DRIVE_HDD0: u8 = 0x80;
 
@@ -314,6 +317,14 @@ pub fn patch_boot_sector_for(sector: &mut [u8; SECTOR], part_start_lba: u64, pbr
         .context("partition starts beyond what the boot record can address")?;
     sector[HIDDEN_SECTORS_OFFSET..HIDDEN_SECTORS_OFFSET + 4].copy_from_slice(&hidden.to_le_bytes());
     sector[pbr.drive_number_offset()] = BIOS_DRIVE_HDD0;
+    // `mkntfs` leaves the CHS geometry at 0 when it can't ask the device
+    // (loop devices, some USB bridges); boot code that converts sectors to
+    // CHS (Grub4DOS on NTFS) then fails. Use the usual LBA-mapped geometry.
+    for (offset, value) in [(SECTORS_PER_TRACK_OFFSET, 63u16), (HEADS_OFFSET, 255u16)] {
+        if sector[offset..offset + 2] == [0, 0] {
+            sector[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+    }
     Ok(match pbr {
         PbrFs::Fat16 => None,
         PbrFs::Fat32 => match u16::from_le_bytes([sector[50], sector[51]]) {
@@ -425,9 +436,12 @@ mod tests {
         assert_eq!(patch_boot_sector(&mut ntfs, 2048, WindowsPbr::Ntfs).unwrap(), Some(409_599));
         assert_eq!(&ntfs[0x1C..0x20], &2048u32.to_le_bytes());
         assert_eq!(ntfs[0x24], 0x80);
+        assert_eq!(&ntfs[0x18..0x1C], &[63, 0, 255, 0], "zero geometry gets the LBA default");
 
         let mut fat = sector(b"mkfs.fat", Some(b"FAT32   "));
+        fat[0x18..0x1C].copy_from_slice(&[32, 0, 64, 0]);
         assert_eq!(patch_boot_sector(&mut fat, 2048, WindowsPbr::Fat32).unwrap(), Some(6));
+        assert_eq!(&fat[0x18..0x1C], &[32, 0, 64, 0], "a real geometry is kept");
         assert_eq!(&fat[0x1C..0x20], &2048u32.to_le_bytes());
         assert_eq!(fat[0x40], 0x80);
     }

@@ -76,8 +76,11 @@ impl Loader {
     pub fn supports(self, fs: FileSystem) -> bool {
         use FileSystem::*;
         match self {
-            Self::FreeDos | Self::Syslinux4 | Self::ReactOs => matches!(fs, Fat16 | Fat32),
-            Self::Syslinux6 | Self::Grub4Dos => matches!(fs, Fat16 | Fat32 | Ntfs),
+            // Syslinux 6.03/6.04 boots from NTFS but its NTFS reader can't
+            // find files on volumes made by current mkntfs ("No MFT record
+            // found"), so it is offered on FAT only.
+            Self::FreeDos | Self::Syslinux4 | Self::Syslinux6 | Self::ReactOs => matches!(fs, Fat16 | Fat32),
+            Self::Grub4Dos => matches!(fs, Fat16 | Fat32 | Ntfs),
             Self::Grub2 => matches!(fs, Fat16 | Fat32 | Ntfs | Ext2 | Ext3 | Ext4),
         }
     }
@@ -378,6 +381,12 @@ pub fn install(
         bail!("{} can't boot from {fs:?}", loader.name());
     }
     let pbr = PbrFs::for_fs(fs);
+    if fs == FileSystem::Ntfs {
+        // Real partition start, drive number and CHS geometry in the NTFS
+        // boot sector: Grub4DOS reads NTFS through them, and `mkntfs` can't
+        // always fill them in.
+        fix_partition_info(part, part_start_lba, PbrFs::Ntfs)?;
+    }
     match loader {
         Loader::FreeDos | Loader::ReactOs => {
             let pbr = pbr.context("no boot record for this file system")?;

@@ -1338,7 +1338,15 @@ fn standalone_boot_case(loader: Loader, filesystems: &[FileSystem]) {
         run("sync", &[]);
         match boot_in_qemu_bios(&disk.backing, &work.path, &marker) {
             Ok(_) => println!("{}/{fs:?}: booted on BIOS", loader.name()),
-            Err(log) => panic!("{}/{fs:?}: {marker} never appeared on COM1:\n{log}", loader.name()),
+            Err(log) => {
+                // RUFIX_TEST_KEEP_FAILED=<dir> keeps the drive image for a look.
+                if let Some(dir) = std::env::var_os("RUFIX_TEST_KEEP_FAILED") {
+                    let keep = Path::new(&dir).join(format!("{marker}.img"));
+                    run("cp", &["--sparse=always", disk.backing.to_str().unwrap(), keep.to_str().unwrap()]);
+                    println!("kept the failed drive image as {}", keep.display());
+                }
+                panic!("{}/{fs:?}: {marker} never appeared on COM1:\n{log}", loader.name())
+            }
         }
     }
 }
@@ -1375,7 +1383,7 @@ fn ramdisk_grub2_boots_on_bios_in_qemu() {
 #[ignore]
 fn ramdisk_syslinux6_boots_on_bios_in_qemu() {
     require_root!();
-    standalone_boot_case(Loader::Syslinux6, &[FileSystem::Fat16, FileSystem::Fat32, FileSystem::Ntfs]);
+    standalone_boot_case(Loader::Syslinux6, &[FileSystem::Fat16, FileSystem::Fat32]);
 }
 
 #[test]
