@@ -853,7 +853,7 @@ pub fn execute_ventoy_with_progress(
         );
     }
     let efi_report = verify_partition_fs(&part2, FileSystem::Fat16)?;
-    if !efi_report.passed {
+    if !vtoyefi_check_ok(&efi_report) {
         bail!(
             "VTOYEFI filesystem check failed on {}: {}",
             part2,
@@ -866,6 +866,32 @@ pub fn execute_ventoy_with_progress(
         bundle.version, opts.device.path
     )));
     Ok(())
+}
+
+/// True when the read-only `fsck.fat` run on VTOYEFI found nothing but the
+/// marks Ventoy itself leaves there. With Secure Boot support off
+/// (`Ventoy2Disk.sh -S`) Ventoy deletes its Secure Boot files by editing the
+/// FAT directly, which leaves orphaned long-file-name entries and only
+/// updates the first FAT. Windows, Linux and firmware read that volume
+/// fine; anything else `fsck.fat` reports still fails the check.
+pub fn vtoyefi_check_ok(report: &crate::verify::FsCheckResult) -> bool {
+    if report.passed {
+        return true;
+    }
+    if report.exit_code != 1 || !report.tool.contains("fsck.fat") && !report.tool.contains("fsck.vfat") {
+        return false;
+    }
+    let mut lines = report.output.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines.all(|line| {
+        line.starts_with("fsck.fat ")
+            || line.starts_with("fsck.vfat ")
+            || line == "FATs differ but appear to be intact."
+            || line == "Using first FAT."
+            || (line.starts_with("Orphaned long file name part \"") && line.ends_with('"'))
+            || line == "Auto-deleting."
+            || line == "Leaving filesystem unchanged."
+            || (line.contains(" files, ") && line.ends_with(" clusters"))
+    })
 }
 
 pub fn execute_ventoy(opts: &VentoyOptions) -> Result<()> {
@@ -1046,6 +1072,46 @@ mod tests {
         assert!(!has_step(&opts));
         opts.wue = Some(local_account_wue());
         assert!(has_step(&opts));
+    }
+
+    fn fsck(exit_code: i32, output: &str) -> crate::verify::FsCheckResult {
+        crate::verify::FsCheckResult {
+            passed: exit_code == 0,
+            tool: "fsck.fat".into(),
+            exit_code,
+            output: output.into(),
+        }
+    }
+
+    #[test]
+    fn vtoyefi_check_accepts_only_ventoys_own_marks() {
+        // Captured from a real `Ventoy2Disk.sh -S` flash (Ventoy 1.1.19).
+        let no_secure_boot = "fsck.fat 4.2 (2021-01-31)
+FATs differ but appear to be intact.
+  Using first FAT.
+Orphaned long file name part \"ENROLL_THIS_KEY_IN_MOKMANAGER.cer\"
+  Auto-deleting.
+Orphaned long file name part \"mmia32.efi\"
+  Auto-deleting.
+
+Leaving filesystem unchanged.
+/dev/loop0p2: 1007 files, 49517/64995 clusters
+";
+        assert!(vtoyefi_check_ok(&fsck(1, no_secure_boot)));
+        assert!(vtoyefi_check_ok(&fsck(0, "fsck.fat 4.2\n/dev/sdb2: 10 files\n")));
+
+        // Real damage still fails.
+        let damaged = "fsck.fat 4.2 (2021-01-31)
+/EFI/BOOT/BOOTX64.EFI
+  Contains a free cluster (1234). Assuming EOF.
+Leaving filesystem unchanged.
+/dev/sdb2: 1007 files, 49517/64995 clusters
+";
+        assert!(!vtoyefi_check_ok(&fsck(1, damaged)));
+        assert!(!vtoyefi_check_ok(&fsck(4, no_secure_boot)));
+        let mut other_tool = fsck(1, no_secure_boot);
+        other_tool.tool = "e2fsck".into();
+        assert!(!vtoyefi_check_ok(&other_tool));
     }
 
     #[test]

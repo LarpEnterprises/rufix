@@ -1635,6 +1635,30 @@ fn ramdisk_ventoy_flashes_and_verifies_random_iso() {
     check_fs(&part2, FileSystem::Fat16);
 }
 
+/// Ventoy without Secure Boot support (`Ventoy2Disk.sh -S`) edits VTOYEFI in
+/// a way `fsck.fat` flags; the flash must still verify.
+#[test]
+#[ignore]
+fn ramdisk_ventoy_without_secure_boot_verifies() {
+    require_root!();
+    let work = RamDir::new();
+    let iso = work.path.join("random-live.iso");
+    std::fs::write(&iso, noise(MIB as usize, 43)).unwrap();
+    let disk = RamDisk::new(128 * MIB);
+    let opts = rufix::ventoy::VentoyOptions {
+        device: disk.device(),
+        scheme: PartitionScheme::Mbr,
+        filesystem: FileSystem::Exfat,
+        label: "VENTOY_TST".into(),
+        secure_boot: false,
+        images: vec![iso],
+        wue: None,
+        drivers_dir: None,
+        dry_run: false,
+    };
+    rufix::ventoy::execute_ventoy(&opts).expect("Ventoy -S flash failed verification");
+}
+
 fn local_account_wue() -> rufix::options::WindowsUserExperience {
     let mut wue = rufix::options::WindowsUserExperience::default();
     wue.bypass_online_account = true;
