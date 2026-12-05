@@ -631,6 +631,84 @@ impl RufixApp {
         .detach();
     }
 
+    fn save_settings(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_new_path(
+            &home_dir(),
+            Some(&format!("rufix-job.{}", rufix::config_file::CONFIG_EXTENSION)),
+        );
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = receiver.await else {
+                return;
+            };
+            this.update(cx, |view, cx| {
+                match rufix::config_file::save(&view.state.config, &path) {
+                    Ok(()) => {
+                        view.state.status_message = format!("Saved settings to {}", path.display());
+                        view.state.push_log(format!("Saved settings to {} (drive not included)", path.display()));
+                    }
+                    Err(error) => {
+                        view.state.status_message = "Could not save settings.".to_string();
+                        view.state.push_log(format!("Saving settings failed: {error:#}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn load_settings(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Load Rufix settings (.rufix.json)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            this.update(cx, |view, cx| {
+                match rufix::config_file::load(&path) {
+                    Ok(cfg) => {
+                        if let Some(iso) = view.state.apply_loaded_config(cfg, &path) {
+                            view.inspect_loaded_image(iso, cx);
+                        }
+                    }
+                    Err(error) => {
+                        view.state.status_message = "Could not load settings.".to_string();
+                        view.state.push_log(format!("Loading settings failed: {error:#}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Inspect the image named by loaded settings, keeping the loaded layout.
+    fn inspect_loaded_image(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { inspect_iso(&path, false) })
+                .await;
+            this.update(cx, |view, cx| {
+                match result {
+                    Ok(report) => view.state.attach_loaded_iso_report(report),
+                    Err(error) => view.state.set_iso_error(format!("{error:#}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn save_drive_image(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(device) = self.state.selected_device().cloned() else {
             return;
@@ -2557,6 +2635,20 @@ impl RufixApp {
                 theme::muted(),
             ));
 
+        let load = components::button(
+            "load-settings",
+            "Load settings",
+            ButtonKind::Ghost,
+            !self.state.is_running,
+            cx.listener(Self::load_settings),
+        );
+        let save = components::button(
+            "save-settings",
+            "Save settings",
+            ButtonKind::Ghost,
+            true,
+            cx.listener(Self::save_settings),
+        );
         let preview = components::button(
             "preview",
             "Preview",
@@ -2581,6 +2673,8 @@ impl RufixApp {
             .items_center()
             .gap(px(theme::SPACE_2))
             .when(narrow, |this| this.flex_col().w_full())
+            .child(if narrow { load.w_full() } else { load })
+            .child(if narrow { save.w_full() } else { save })
             .child(if narrow { preview.w_full() } else { preview })
             .child(if narrow { flash.w_full() } else { flash });
 

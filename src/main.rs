@@ -317,6 +317,9 @@ enum Commands {
     Wue {
         #[command(flatten)]
         wue: WueArgs,
+        /// Take the Windows setup options from a .rufix.json file instead of flags
+        #[arg(long)]
+        config: Option<PathBuf>,
         #[arg(long, value_enum, default_value = "amd64")]
         arch: CliArch,
         #[arg(short, long)]
@@ -390,6 +393,10 @@ enum Commands {
         format: FormatArgs,
         #[arg(long)]
         confirm_silent_wipe: bool,
+        /// Also save these settings to a .rufix.json file (the target drive is
+        /// not saved); combine with --dry-run to only save
+        #[arg(long)]
+        save_config: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -423,6 +430,27 @@ enum Commands {
         device: String,
         #[arg(short, long)]
         output: PathBuf,
+    },
+    /// Run the job saved in a .rufix.json file on a drive (image write,
+    /// Ventoy, or format, depending on the file's boot selection)
+    Apply {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        device: String,
+        /// Required when the file turns on silent install (erases Disk 0);
+        /// a config file never carries this confirmation itself
+        #[arg(long)]
+        confirm_silent_wipe: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Inspect .rufix.json config files
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
     },
     /// Flash the latest Ventoy onto a drive and optionally copy & verify bootable images
     Ventoy {
@@ -465,6 +493,12 @@ enum Commands {
         #[command(subcommand)]
         action: BootFilesAction,
     },
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Print the settings in a .rufix.json file
+    Show { file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -529,6 +563,56 @@ fn parse_cluster(raw: Option<String>) -> Result<ClusterSize> {
         None => Ok(ClusterSize::Default),
         Some(s) => s.parse(),
     }
+}
+
+/// Run an image write for `cfg` on `dev` (shared by `write` and `apply`).
+fn run_write_job(
+    mut cfg: RufusJobConfig,
+    dev: &rufix::devices::BlockDevice,
+    report: &rufix::iso::IsoReport,
+    yes: bool,
+) -> Result<()> {
+    let dev = dev.clone();
+    let dry_run = cfg.dry_run;
+    if let Some(loader) = rufix::standalone_boot::Loader::for_selection(cfg.boot_selection) {
+        anyhow::bail!(
+            "{} boot doesn't write an image; use `rufix format --boot ...` instead",
+            loader.name()
+        );
+    }
+    reconcile_config(&mut cfg, Some(&dev), Some(report));
+    rufix::bios_boot::check_boot_selection_supported(cfg.boot_selection)?;
+
+    if cfg.wue.silent_install && !cfg.confirm_silent_wipe {
+        anyhow::bail!(
+            "silent install requires --confirm-silent-wipe (it will erase Disk 0)"
+        );
+    }
+
+    let opts = write_options_from_config(&cfg, dev.clone());
+    println!("=== Rufix Write Summary ===");
+    println!("  Target:  {} ({})", dev.path, format_bytes(dev.size_bytes));
+    println!(
+        "  Layout:  {} / {} / {} / {}",
+        cfg.boot_selection.display_name(),
+        cfg.partition_scheme.display_name(),
+        cfg.target_system.display_name(),
+        cfg.file_system.display_name(dev.size_bytes)
+    );
+    println!("  Mode:    {}", cfg.write_mode.display_name());
+    for line in wue_summary(&cfg.wue) {
+        println!("  • {line}");
+    }
+    for (i, step) in build_write_plan(&opts, Some(report)).iter().enumerate() {
+        println!("  {}. {} — {}", i + 1, step.title, step.detail);
+    }
+    rufix::bios_boot::preflight(rufix::writer::bios_boot_plan(&opts, Some(report)))?;
+    confirm_destructive(&dev, yes, dry_run)?;
+    execute_write(&opts, Some(report))?;
+    if !dry_run {
+        println!("Done! {} is ready.", dev.path);
+    }
+    Ok(())
 }
 
 fn find_device(path: &str) -> Result<rufix::devices::BlockDevice> {
@@ -737,8 +821,17 @@ fn main() -> Result<()> {
             }
         }
 
-        Commands::Wue { wue, arch, output, summary } => {
-            let wue = wue.into_wue();
+        Commands::Wue { wue, config, arch, output, summary } => {
+            let flags = wue.into_wue();
+            let wue = match config {
+                Some(path) => {
+                    if flags.any_active() {
+                        anyhow::bail!("use either --config or Windows setup flags, not both");
+                    }
+                    rufix::config_file::load(&path)?.wue
+                }
+                None => flags,
+            };
             if summary {
                 eprintln!("Windows User Experience:");
                 for line in wue_summary(&wue) {
@@ -858,6 +951,7 @@ fn main() -> Result<()> {
             advanced,
             format,
             confirm_silent_wipe,
+            save_config,
             dry_run,
             yes,
         } => {
@@ -881,7 +975,7 @@ fn main() -> Result<()> {
             let resolved_label = label
                 .or_else(|| report.volume_label.clone())
                 .unwrap_or_else(|| "RUFIX_WIN".to_string());
-            let mut cfg = RufusJobConfig {
+            let cfg = RufusJobConfig {
                 device_path: dev.path.clone(),
                 boot_selection: boot.map(Into::into).unwrap_or(BootSelection::DiskOrIsoImage),
                 iso_path: Some(iso.clone()),
@@ -902,44 +996,13 @@ fn main() -> Result<()> {
                 confirm_silent_wipe,
                 ..Default::default()
             };
-            if let Some(loader) = rufix::standalone_boot::Loader::for_selection(cfg.boot_selection) {
-                anyhow::bail!(
-                    "{} boot doesn't write an image; use `rufix format --boot ...` instead",
-                    loader.name()
-                );
+            if let Some(path) = &save_config {
+                let mut saved = cfg.clone();
+                reconcile_config(&mut saved, Some(&dev), Some(&report));
+                rufix::config_file::save(&saved, path)?;
+                println!("Saved settings to {}", path.display());
             }
-            reconcile_config(&mut cfg, Some(&dev), Some(&report));
-            rufix::bios_boot::check_boot_selection_supported(cfg.boot_selection)?;
-
-            if cfg.wue.silent_install && !cfg.confirm_silent_wipe {
-                anyhow::bail!(
-                    "silent install requires --confirm-silent-wipe (it will erase Disk 0)"
-                );
-            }
-
-            let opts = write_options_from_config(&cfg, dev.clone());
-            println!("=== Rufix Write Summary ===");
-            println!("  Target:  {} ({})", dev.path, format_bytes(dev.size_bytes));
-            println!(
-                "  Layout:  {} / {} / {} / {}",
-                cfg.boot_selection.display_name(),
-                cfg.partition_scheme.display_name(),
-                cfg.target_system.display_name(),
-                cfg.file_system.display_name(dev.size_bytes)
-            );
-            println!("  Mode:    {}", cfg.write_mode.display_name());
-            for line in wue_summary(&cfg.wue) {
-                println!("  • {line}");
-            }
-            for (i, step) in build_write_plan(&opts, Some(&report)).iter().enumerate() {
-                println!("  {}. {} — {}", i + 1, step.title, step.detail);
-            }
-            rufix::bios_boot::preflight(rufix::writer::bios_boot_plan(&opts, Some(&report)))?;
-            confirm_destructive(&dev, yes, dry_run)?;
-            execute_write(&opts, Some(&report))?;
-            if !dry_run {
-                println!("Done! {} is ready.", dev.path);
-            }
+            run_write_job(cfg, &dev, &report, yes)?;
         }
 
         Commands::Verify { part, fs, device, bytes, expected_sha256 } => {
@@ -1005,6 +1068,88 @@ fn main() -> Result<()> {
                     println!("[{:3.0}%] {detail}", fraction * 100.0);
                 }
             })?;
+        }
+
+        Commands::Apply { config, device, confirm_silent_wipe, dry_run, yes } => {
+            let mut cfg = rufix::config_file::load(&config)?;
+            let dev = find_device(&device)?;
+            cfg.device_path = dev.path.clone();
+            cfg.dry_run = dry_run;
+            cfg.confirm_silent_wipe = confirm_silent_wipe;
+            println!("Settings from {}", config.display());
+            match cfg.boot_selection {
+                BootSelection::DiskOrIsoImage => {
+                    let iso = cfg
+                        .iso_path
+                        .clone()
+                        .context("the config file names no image (iso-path)")?;
+                    let report = inspect_iso(&iso, false)?;
+                    run_write_job(cfg, &dev, &report, yes)?;
+                }
+                BootSelection::Ventoy => {
+                    let wue = cfg.wue.any_active().then(|| cfg.wue.clone());
+                    if let Some(w) = &wue {
+                        for line in wue_summary(w) {
+                            println!("Windows setup: {line}");
+                        }
+                    }
+                    let opts = rufix::ventoy::VentoyOptions {
+                        device: dev.clone(),
+                        scheme: cfg.partition_scheme,
+                        filesystem: cfg.file_system,
+                        label: cfg.volume_label.clone(),
+                        secure_boot: cfg.ventoy_secure_boot,
+                        images: cfg.ventoy_images.clone(),
+                        wue,
+                        dry_run,
+                    };
+                    confirm_destructive(&dev, yes, dry_run)?;
+                    rufix::ventoy::execute_ventoy_with_progress(&opts, &mut |event| match event {
+                        rufix::writer::WriteProgress::Phase(msg) => println!("{msg}"),
+                        rufix::writer::WriteProgress::Progress { fraction, detail } => {
+                            println!("[{:3.0}%] {detail}", fraction * 100.0);
+                        }
+                    })?;
+                }
+                _ => {
+                    reconcile_config(&mut cfg, Some(&dev), None);
+                    rufix::bios_boot::check_boot_selection_supported(cfg.boot_selection)?;
+                    let opts = format_options_from_config(&cfg, dev.clone());
+                    for (i, step) in build_format_plan(&opts).iter().enumerate() {
+                        println!("  {}. {} — {}", i + 1, step.title, step.detail);
+                    }
+                    confirm_destructive(&dev, yes, dry_run)?;
+                    format_drive_only(&opts)?;
+                    if !dry_run {
+                        println!("Done! {} is formatted.", dev.path);
+                    }
+                }
+            }
+        }
+
+        Commands::Config { action: ConfigAction::Show { file } } => {
+            let cfg = rufix::config_file::load(&file)?;
+            println!("{}", file.display());
+            println!("  Boot selection: {}", cfg.boot_selection.display_name());
+            if let Some(iso) = &cfg.iso_path {
+                println!("  Image:          {}", iso.display());
+            }
+            for img in &cfg.ventoy_images {
+                println!("  Ventoy image:   {}", img.display());
+            }
+            println!(
+                "  Layout:         {} / {} / {}",
+                cfg.partition_scheme.display_name(),
+                cfg.target_system.display_name(),
+                cfg.file_system.display_name(0)
+            );
+            println!("  Label:          {}", cfg.volume_label);
+            if let Some(dir) = &cfg.drivers_dir {
+                println!("  Drivers:        {}", dir.display());
+            }
+            for line in wue_summary(&cfg.wue) {
+                println!("  Windows setup:  {line}");
+            }
         }
 
         Commands::Wizard { dry_run, yes } => {
