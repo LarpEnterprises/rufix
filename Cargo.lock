@@ -4469,6 +4469,7 @@ dependencies = [
  "anyhow",
  "clap",
  "md-5",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha1",

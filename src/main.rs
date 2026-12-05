@@ -213,6 +213,10 @@ struct WueArgs {
     offline_internal_drives: bool,
     #[arg(long)]
     force_s_mode: bool,
+    /// Use your own answer file instead of the options above (placed as
+    /// autounattend.xml if it has a windowsPE pass, else in $OEM$\Panther)
+    #[arg(long)]
+    unattend_file: Option<PathBuf>,
 }
 
 impl WueArgs {
@@ -235,6 +239,7 @@ impl WueArgs {
             apply_skusipolicy: self.apply_skusipolicy,
             offline_internal_drives: self.offline_internal_drives,
             force_s_mode: self.force_s_mode,
+            custom_unattend: self.unattend_file,
         }
     }
 }

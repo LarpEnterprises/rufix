@@ -250,6 +250,7 @@ jobs:
             freedos reactos grub4dos grub2_boots syslinux6 syslinux4 standalone \
             ramdisk_ventoy_flashes_and_verifies_random_iso ramdisk_oversize_image_refused_before_touching_disk \
             ramdisk_ventoy_writes_windows_answer_file ramdisk_ventoy_refuses_bad_windows_options_before_touching_disk \
+            ramdisk_write_places_custom_answer_file_by_its_passes \
             ramdisk_ventoy_without_secure_boot_verifies
 
       - name: Upload drive images that failed to boot

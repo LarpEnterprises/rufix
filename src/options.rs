@@ -501,6 +501,10 @@ pub struct WindowsUserExperience {
     /// 12. Restrict Windows to S-Mode (expert mode; conflicts with #2).
     #[serde(default)]
     pub force_s_mode: bool,
+    /// Use this answer file instead of generating one from the options
+    /// above (which must then be off).
+    #[serde(default)]
+    pub custom_unattend: Option<PathBuf>,
 }
 
 fn default_edition_index() -> u32 {
@@ -527,6 +531,7 @@ impl Default for WindowsUserExperience {
             apply_skusipolicy: false,
             offline_internal_drives: false,
             force_s_mode: false,
+            custom_unattend: None,
         }
     }
 }
@@ -546,6 +551,15 @@ impl WindowsUserExperience {
             || self.apply_skusipolicy
             || self.offline_internal_drives
             || self.force_s_mode
+            || self.custom_unattend.is_some()
+    }
+
+    /// True when any built-in option (everything except a custom answer
+    /// file) is on.
+    pub fn builtin_options_active(&self) -> bool {
+        let mut w = self.clone();
+        w.custom_unattend = None;
+        w.any_active()
     }
 
     /// True when the two mutually exclusive Rufus options are both requested.
