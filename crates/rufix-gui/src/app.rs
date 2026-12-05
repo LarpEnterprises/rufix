@@ -2035,6 +2035,18 @@ impl RufixApp {
                     cx.notify();
                 }),
             ));
+            section = section.child(flag_row(
+                "ventoy-theme",
+                "Rufix boot menu theme",
+                Some("Gives Ventoy's boot menu the Rufix look (grey canvas, black selection bar). Off keeps Ventoy's own theme."),
+                cfg.ventoy_theme,
+                !self.state.is_running,
+                cx.listener(|view: &mut Self, _, _, cx| {
+                    let next = !view.state.config.ventoy_theme;
+                    view.state.set_ventoy_theme(next);
+                    cx.notify();
+                }),
+            ));
             return section;
         }
 

@@ -445,6 +445,10 @@ impl GuiState {
             .then(|| self.config.wue.clone())
     }
 
+    pub fn set_ventoy_theme(&mut self, enabled: bool) {
+        self.config.ventoy_theme = enabled;
+    }
+
     pub fn set_ventoy_secure_boot(&mut self, enabled: bool) {
         self.config.ventoy_secure_boot = enabled;
     }
@@ -1099,6 +1103,7 @@ impl GuiState {
                     filesystem: self.config.file_system,
                     label: self.config.volume_label.clone(),
                     secure_boot: self.config.ventoy_secure_boot,
+                    theme: self.config.ventoy_theme,
                     images: self.config.ventoy_images.clone(),
                     wue: self.ventoy_wue(),
                     drivers_dir: self.ventoy_drivers_dir(),
@@ -1335,6 +1340,9 @@ impl GuiState {
             ]);
             if !self.config.ventoy_secure_boot {
                 args.push("--no-secure-boot".into());
+            }
+            if !self.config.ventoy_theme {
+                args.push("--no-theme".into());
             }
             for img in &self.config.ventoy_images {
                 args.extend(["--image".into(), img.display().to_string()]);

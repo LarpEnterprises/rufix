@@ -621,6 +621,9 @@ pub struct RufusJobConfig {
     /// Enable Ventoy Secure Boot support (`Ventoy2Disk.sh -s` vs `-S`).
     #[serde(default = "default_true")]
     pub ventoy_secure_boot: bool,
+    /// Install the Rufix boot menu theme on the Ventoy drive.
+    #[serde(default = "default_true")]
+    pub ventoy_theme: bool,
 }
 
 fn default_true() -> bool {
@@ -650,6 +653,7 @@ impl Default for RufusJobConfig {
             confirm_silent_wipe: false,
             ventoy_images: Vec::new(),
             ventoy_secure_boot: true,
+            ventoy_theme: true,
         }
     }
 }

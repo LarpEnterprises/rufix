@@ -32,7 +32,7 @@ See [docs/rufus-parity-spec.md](docs/rufus-parity-spec.md) for the complete cont
 | **Advanced Drive Properties** | *List USB Hard Drives*, *Add fixes for old BIOSes*, *Enable UEFI media validation*, *Allow dual UEFI/BIOS (Alt-E)*, *Expert mode* (unlocks S-Mode in WUE), UEFI:NTFS boot partition built automatically (optional `uefi-ntfs.img` override), extra drivers folder (`$WinPEDriver$`). |
 | **Format Options** | *File system* (`FAT16`, `FAT32` / `Large FAT32` >32 GiB, `NTFS`, `UDF`, `exFAT`, `ext2`, `ext3`, `ext4`), Rufus-exact *Cluster size* tables masked by device sector size, FS-aware *Volume label* sanitization, *Quick format*, *Create extended label and icon files* (`autorun.inf`), *Check device for bad blocks* (`badblocks -w -s -v`: 1 pass, 2 passes, 4 passes SLC/MLC/TLC). |
 | **Image Inspection & Checksums (`#`)** | Detects UEFI/BIOS bootability, `ISOHybrid`, raw DD-only `.img`/`.vhd`/`.raw`, Windows install WIM/ESD files `>4 GiB`, Linux `casper`/Debian persistence layouts, architecture (`amd64`/`arm64`/`x86`); computes **MD5**, **SHA-1**, **SHA-256**, and **SHA-512** in a single streaming pass (`src/hash.rs`), and says whether the SHA-256 matches an official Microsoft ISO from the bundled checksum database (`src/isodb.rs`). |
-| **Windows ISO Download** | Fido-style downloader (`src/download.rs`, `rufix download windows`, GUI *Download…*) for Windows 11 x64/Arm64 and Windows 10 22H2 straight from Microsoft, resumable via `curl`, verified against the bundled official SHA-256 table. |
+| **ISO Download** | Fido-style downloader (`src/download.rs`, `rufix download windows`, GUI *Download…*) for Windows 11 x64/Arm64 and Windows 10 22H2 straight from Microsoft, verified against the bundled official SHA-256 table; plus the latest Fedora, Ubuntu, Debian, Arch Linux, CachyOS, PikaOS, Linux Mint and openSUSE Tumbleweed ISOs (`src/distros.rs`, `rufix download linux`), verified against each project's published checksum. Resumable via `curl`; several ISOs can be queued straight into a Ventoy drive. |
 | **ISOHybrid Dialog** | Offers *Write in ISO Image mode (Recommended)* vs *Write in DD Image mode* before writing hybrid images (auto-selects DD mode for raw images). |
 | **Windows User Experience (12 Flags)** | 1. Bypass 4 GB+ RAM / Secure Boot / TPM 2.0 (`LabConfig`)<br>2. Bypass Microsoft online account requirement (`BypassNRO`)<br>3. Create local account (sanitized + reserved-name checked)<br>4. Duplicate host timezone / locale / keyboard (plus explicit overrides)<br>5. Disable data collection / skip privacy questions (`ProtectYourPC=3`)<br>6. Disable BitLocker automatic device encryption<br>7. Silent unattended Disk 0 wipe & Edition Index install (guarded by 3 mandatory ack checkboxes in GUI / `--confirm-silent-wipe` in CLI)<br>8. Quality-of-Life enhancements (Copilot, OneDrive, Fast Startup, Teams/Outlook cleanup, classic context menu, etc.)<br>9. Use Windows CA 2023 signed bootloaders (swapped in from `boot.wim`'s `EFI_EX` on build 26200+ media)<br>10. Apply `SkuSiPolicy.p7b` (KB5042562)<br>11. Offline internal drives for Windows To Go (`SanPolicy=4`)<br>12. Restrict Windows to S-Mode (Expert mode; mutually exclusive with BypassNRO) |
 | **Integrity Verification** | Read-only filesystem checks (`fsck.fat -n`, `ntfsfix -n`, `fsck.exfat -n`, `e2fsck -fn`, `udfinfo`), raw prefix SHA-256 check, write/sync/re-read payload test, and structural validation of generated XML across `windowsPE`, `specialize`, `oobeSystem`, and `offlineServicing`. |
@@ -182,6 +182,8 @@ cargo run -- hash /path/to/Win11.iso
 cargo run -- download windows --list                       # languages for Windows 11 x64
 cargo run -- download windows --lang "English International" --arch x64 --out ~/Downloads
 cargo run -- download windows --url '<link copied from Microsoft's page>' --out ~/Downloads
+cargo run -- download linux --list                         # distros and editions
+cargo run -- download linux fedora --edition kde --out ~/Downloads
 
 # 4. Generate autounattend.xml from explicit WUE flags (no presets). To use an
 #    answer file you made elsewhere instead, pass --unattend-file my.xml to write,
@@ -276,6 +278,33 @@ The updater fetches the pages with `curl`.
 
 The Windows 10 page no longer publishes hashes, so Windows 10 downloads report
 `not in database` (compare manually if you have a trusted value).
+
+### Linux ISO Download
+
+`rufix download linux <distro> [--edition ...] [--resolve] [--out DIR]` looks up the
+newest release when you run it, from each project's own listing, so no version
+numbers go stale in Rufix: Fedora's `releases.json` (Beta and test builds skipped),
+Ubuntu's newest supported LTS, Debian's `current` SHA256SUMS, Arch's monthly
+`sha256sums.txt`, the ISO links on cachyos.org and pika-os.com, the newest folder on
+the kernel.org Linux Mint mirror, and openSUSE's `Current` snapshot. The ISO may come
+from any mirror; the finished file is checked against the hash from the project's
+listing (MD5 for PikaOS, which publishes nothing stronger) and renamed to `<name>.bad`
+on a mismatch. Some projects refuse automated requests for a while (PikaOS's CDN
+does after a few lookups); the error then names the project's download page.
+
+In the app, *Download…* opens a list of every OS. Nothing is looked up until you pick
+one, and *Change…* picks the folder ISOs are saved in. In Ventoy mode, *Download
+ISOs…* in the image list lets you tick several; they download one after another and
+join the drive's images.
+
+### Ventoy Boot Menu Theme
+
+In Ventoy mode Rufix also writes its own boot menu theme to `ventoy/theme/rufix/` on
+the data partition and points `ventoy/ventoy.json`'s `theme` plugin at it (merged with
+the `auto_install` entries when Windows setup options are used): a light grey canvas,
+a sunken white list and a black selection bar, like the app. It uses only the font
+Ventoy already loads. Untick *Rufix boot menu theme* (or pass `rufix ventoy --no-theme`)
+to keep Ventoy's own look.
 
 ### Build an AppImage Locally
 

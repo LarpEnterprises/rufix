@@ -482,6 +482,9 @@ enum Commands {
         /// Disable Secure Boot support (Ventoy2Disk.sh -S; enabled by default)
         #[arg(long)]
         no_secure_boot: bool,
+        /// Keep Ventoy's own boot menu look instead of the Rufix theme
+        #[arg(long)]
+        no_theme: bool,
         /// Bootable image (.iso, .wim, .img, .vhd, .vhdx, .efi) to copy & verify (repeatable)
         #[arg(long = "image")]
         images: Vec<PathBuf>,
@@ -1077,6 +1080,7 @@ fn main() -> Result<()> {
             fs,
             label,
             no_secure_boot,
+            no_theme,
             images,
             wue,
             drivers,
@@ -1096,6 +1100,7 @@ fn main() -> Result<()> {
                 filesystem: fs.into(),
                 label,
                 secure_boot: !no_secure_boot,
+                theme: !no_theme,
                 images,
                 wue: wue.any_active().then_some(wue),
                 drivers_dir: drivers,
@@ -1139,6 +1144,7 @@ fn main() -> Result<()> {
                         filesystem: cfg.file_system,
                         label: cfg.volume_label.clone(),
                         secure_boot: cfg.ventoy_secure_boot,
+                        theme: cfg.ventoy_theme,
                         images: cfg.ventoy_images.clone(),
                         wue,
                         drivers_dir: cfg.drivers_dir.clone(),

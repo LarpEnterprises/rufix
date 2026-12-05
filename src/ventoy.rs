@@ -57,6 +57,8 @@ pub struct VentoyOptions {
     /// Extra Windows drivers, copied to `$WinPEDriver$` on the Ventoy data
     /// partition, where Windows Setup looks for them on every drive.
     pub drivers_dir: Option<PathBuf>,
+    /// Install the Rufix boot menu theme (`ventoy/theme/rufix/`).
+    pub theme: bool,
     pub dry_run: bool,
 }
 
@@ -107,11 +109,72 @@ pub fn template_rel_path(arch: Architecture) -> String {
 /// Path of Ventoy's plugin configuration, relative to the partition root.
 pub const VENTOY_JSON_REL_PATH: &str = "ventoy/ventoy.json";
 
-/// Build `ventoy/ventoy.json`: one `auto_install` entry per Windows image,
-/// pointing at the answer file for its architecture. Paths are absolute from
-/// the partition root and case-sensitive, as Ventoy requires.
-pub fn build_ventoy_json(images: &[WindowsImage]) -> String {
-    let entries: Vec<serde_json::Value> = images
+/// Folder of the Rufix boot menu theme, relative to the partition root.
+pub const THEME_REL_DIR: &str = "ventoy/theme/rufix";
+
+/// The Rufix theme's files (written by Rufix; no Ventoy theme files are
+/// copied). Uses only the font Ventoy already loads.
+pub const THEME_FILES: &[(&str, &[u8])] = &[
+    ("theme.txt", include_bytes!("../data/ventoy-theme/theme.txt")),
+    ("menu_c.png", include_bytes!("../data/ventoy-theme/menu_c.png")),
+    ("menu_n.png", include_bytes!("../data/ventoy-theme/menu_n.png")),
+    ("menu_s.png", include_bytes!("../data/ventoy-theme/menu_s.png")),
+    ("menu_e.png", include_bytes!("../data/ventoy-theme/menu_e.png")),
+    ("menu_w.png", include_bytes!("../data/ventoy-theme/menu_w.png")),
+    ("menu_ne.png", include_bytes!("../data/ventoy-theme/menu_ne.png")),
+    ("menu_nw.png", include_bytes!("../data/ventoy-theme/menu_nw.png")),
+    ("menu_se.png", include_bytes!("../data/ventoy-theme/menu_se.png")),
+    ("menu_sw.png", include_bytes!("../data/ventoy-theme/menu_sw.png")),
+    ("select_c.png", include_bytes!("../data/ventoy-theme/select_c.png")),
+    ("thumb_c.png", include_bytes!("../data/ventoy-theme/thumb_c.png")),
+];
+
+/// The `theme` entry of `ventoy.json` for the Rufix theme.
+fn theme_json() -> serde_json::Value {
+    serde_json::json!({
+        "file": format!("/{THEME_REL_DIR}/theme.txt"),
+        "display_mode": "GUI",
+        "ventoy_left": "85%",
+        "ventoy_top": "95%",
+        "ventoy_color": "#808080",
+    })
+}
+
+/// Everything Rufix writes onto the Ventoy data partition besides the
+/// images: the answer files for `wue` (see [`build_unattend_files`]), the
+/// Rufix theme when `theme` is set, and one `ventoy/ventoy.json` that
+/// carries both plugins.
+pub fn build_drive_files(
+    wue: Option<&WindowsUserExperience>,
+    images: &[WindowsImage],
+    theme: bool,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut files: Vec<(String, Vec<u8>)> = build_unattend_files(wue, images)?
+        .into_iter()
+        .filter(|(rel, _)| rel != VENTOY_JSON_REL_PATH)
+        .map(|(rel, text)| (rel, text.into_bytes()))
+        .collect();
+    let auto_install = !files.is_empty();
+    if theme {
+        files.extend(THEME_FILES.iter().map(|(name, bytes)| (format!("{THEME_REL_DIR}/{name}"), bytes.to_vec())));
+    }
+    if auto_install || theme {
+        let mut json = serde_json::Map::new();
+        if auto_install {
+            json.insert("auto_install".into(), auto_install_json(images));
+        }
+        if theme {
+            json.insert("theme".into(), theme_json());
+        }
+        let mut out = serde_json::to_string_pretty(&serde_json::Value::Object(json)).expect("ventoy.json is plain JSON");
+        out.push('\n');
+        files.push((VENTOY_JSON_REL_PATH.to_string(), out.into_bytes()));
+    }
+    Ok(files)
+}
+
+fn auto_install_json(images: &[WindowsImage]) -> serde_json::Value {
+    images
         .iter()
         .map(|img| {
             serde_json::json!({
@@ -121,8 +184,14 @@ pub fn build_ventoy_json(images: &[WindowsImage]) -> String {
                 "timeout": AUTO_INSTALL_TIMEOUT_SECS,
             })
         })
-        .collect();
-    let mut out = serde_json::to_string_pretty(&serde_json::json!({ "auto_install": entries }))
+        .collect()
+}
+
+/// Build `ventoy/ventoy.json`: one `auto_install` entry per Windows image,
+/// pointing at the answer file for its architecture. Paths are absolute from
+/// the partition root and case-sensitive, as Ventoy requires.
+pub fn build_ventoy_json(images: &[WindowsImage]) -> String {
+    let mut out = serde_json::to_string_pretty(&serde_json::json!({ "auto_install": auto_install_json(images) }))
         .expect("ventoy.json is plain JSON");
     out.push('\n');
     out
@@ -544,6 +613,12 @@ pub fn build_ventoy_plan(opts: &VentoyOptions) -> Vec<WriteStep> {
             ),
         });
     }
+    if opts.theme {
+        steps.push(WriteStep {
+            title: "Install Rufix boot menu theme".into(),
+            detail: format!("Write {THEME_REL_DIR}/ and point ventoy/ventoy.json's theme plugin at it"),
+        });
+    }
     if let Some(drivers) = &opts.drivers_dir {
         steps.push(WriteStep {
             title: "Copy extra Windows drivers".into(),
@@ -651,7 +726,7 @@ pub fn execute_ventoy_with_progress(
 
     // Build the answer files before touching the disk, so a bad option or a
     // queue with no Windows ISO fails without a write.
-    let unattend_files = if opts.wue.as_ref().is_some_and(|w| w.any_active()) {
+    let windows_images = if opts.wue.as_ref().is_some_and(|w| w.any_active()) {
         progress(WriteProgress::Phase("Inspecting images for Windows ISOs".into()));
         let windows_images = detect_windows_images(&validated_images);
         for img in &windows_images {
@@ -662,10 +737,11 @@ pub fn execute_ventoy_with_progress(
                 )));
             }
         }
-        build_unattend_files(opts.wue.as_ref(), &windows_images)?
+        windows_images
     } else {
         Vec::new()
     };
+    let drive_files = build_drive_files(opts.wue.as_ref(), &windows_images, opts.theme)?;
     if let Some(dir) = &opts.drivers_dir {
         if !dir.is_dir() {
             bail!("Drivers folder '{}' does not exist or is not a folder.", dir.display());
@@ -745,7 +821,7 @@ pub fn execute_ventoy_with_progress(
         )?;
     }
 
-    if !validated_images.is_empty() || !unattend_files.is_empty() || opts.drivers_dir.is_some() {
+    if !validated_images.is_empty() || !drive_files.is_empty() || opts.drivers_dir.is_some() {
         let total_bytes: u64 = validated_images.iter().map(|(_, _, s)| *s).sum();
         let mut expected_hashes: Vec<(String, String)> = Vec::with_capacity(validated_images.len());
 
@@ -762,10 +838,10 @@ pub fn execute_ventoy_with_progress(
                 done += *size;
                 expected_hashes.push((file_name.clone(), digest));
             }
-            if !unattend_files.is_empty() {
-                progress(WriteProgress::Phase("Writing Windows answer file".into()));
+            if !drive_files.is_empty() {
+                progress(WriteProgress::Phase("Writing Ventoy settings (answer files, theme)".into()));
             }
-            for (rel, contents) in &unattend_files {
+            for (rel, contents) in &drive_files {
                 let dst = mount_dir.join(rel);
                 if let Some(parent) = dst.parent() {
                     std::fs::create_dir_all(parent)
@@ -773,9 +849,9 @@ pub fn execute_ventoy_with_progress(
                 }
                 let mut f = File::create(&dst)
                     .with_context(|| format!("cannot create {}", dst.display()))?;
-                f.write_all(contents.as_bytes())?;
+                f.write_all(contents)?;
                 f.sync_all()?;
-                let digest: String = Sha256::digest(contents.as_bytes())
+                let digest: String = Sha256::digest(contents)
                     .iter()
                     .map(|b| format!("{b:02x}"))
                     .collect();
@@ -963,6 +1039,7 @@ mod tests {
             filesystem: FileSystem::Exfat,
             label: "MY_VENTOY".into(),
             secure_boot: true,
+            theme: false,
             images: Vec::new(),
             wue: None,
             drivers_dir: None,
@@ -1000,6 +1077,45 @@ mod tests {
             assert_eq!(e["autosel"], 1);
             assert_eq!(e["timeout"], AUTO_INSTALL_TIMEOUT_SECS);
         }
+    }
+
+    #[test]
+    fn theme_files_share_ventoy_json_with_auto_install() {
+        // Theme only: theme files plus a ventoy.json with just the theme plugin.
+        let files = build_drive_files(None, &[], true).unwrap();
+        assert_eq!(files.len(), THEME_FILES.len() + 1);
+        assert!(files.iter().any(|(rel, _)| rel == "ventoy/theme/rufix/theme.txt"));
+        let (_, json) = files.iter().find(|(rel, _)| rel == VENTOY_JSON_REL_PATH).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(json).unwrap();
+        assert_eq!(json["theme"]["file"], "/ventoy/theme/rufix/theme.txt");
+        assert!(json.get("auto_install").is_none());
+
+        // Neither: nothing to write.
+        assert!(build_drive_files(None, &[], false).unwrap().is_empty());
+
+        // Both: one ventoy.json carrying both plugins.
+        let mut wue = WindowsUserExperience::default();
+        wue.bypass_tpm_secureboot_ram = true;
+        let images = vec![WindowsImage { file_name: "Win11.iso".into(), arch: Architecture::Amd64, own_answer_file: None }];
+        let files = build_drive_files(Some(&wue), &images, true).unwrap();
+        let jsons: Vec<_> = files.iter().filter(|(rel, _)| rel == VENTOY_JSON_REL_PATH).collect();
+        assert_eq!(jsons.len(), 1);
+        let json: serde_json::Value = serde_json::from_slice(&jsons[0].1).unwrap();
+        assert_eq!(json["auto_install"][0]["image"], "/Win11.iso");
+        assert!(json["theme"].is_object());
+    }
+
+    #[test]
+    fn theme_assets_are_pngs_and_reference_only_shipped_files() {
+        let theme = std::str::from_utf8(THEME_FILES[0].1).unwrap();
+        for (name, bytes) in &THEME_FILES[1..] {
+            assert!(bytes.starts_with(b"\x89PNG"), "{name}");
+        }
+        for prefix in ["menu_", "select_", "thumb_"] {
+            assert!(theme.contains(&format!("\"{prefix}*.png\"")));
+            assert!(THEME_FILES.iter().any(|(n, _)| n.starts_with(prefix) && n.ends_with("_c.png")));
+        }
+        assert!(!theme.contains(".pf2"), "the theme must only use fonts Ventoy already loads");
     }
 
     #[test]
@@ -1061,6 +1177,7 @@ mod tests {
             filesystem: FileSystem::Exfat,
             label: "Ventoy".into(),
             secure_boot: true,
+            theme: false,
             images: Vec::new(),
             wue: None,
             drivers_dir: None,
