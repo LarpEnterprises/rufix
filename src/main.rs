@@ -1107,6 +1107,7 @@ fn main() -> Result<()> {
                         secure_boot: cfg.ventoy_secure_boot,
                         images: cfg.ventoy_images.clone(),
                         wue,
+                        drivers_dir: cfg.drivers_dir.clone(),
                         dry_run,
                     };
                     confirm_destructive(&dev, yes, dry_run)?;
