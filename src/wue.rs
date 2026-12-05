@@ -4,7 +4,7 @@
 //! All 12 Rufus options are mapped 1:1 to `unattend.xml`. There are no
 //! presets and no shortcuts that quietly enable options the user did not pick.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -147,7 +147,67 @@ pub fn detect_host_locale_and_timezone() -> (String, String, String) {
 /// A `windowsPE` pass is required only for the two WUE options that must act
 /// before Windows Setup starts (hardware-check bypass and silent install).
 pub fn needs_winpe_pass(wue: &WindowsUserExperience) -> bool {
-    wue.bypass_tpm_secureboot_ram || wue.silent_install
+    wue.bypass_tpm_secureboot_ram
+        || wue.silent_install
+        || wue
+            .custom_unattend
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|xml| check_custom_unattend(&xml).ok())
+            .unwrap_or(false)
+}
+
+/// Check a user-supplied answer file: it must be well-formed XML with an
+/// `<unattend>` root. Returns whether it has a `windowsPE` pass, which
+/// decides where it goes (see [`needs_winpe_pass`]).
+pub fn check_custom_unattend(xml: &str) -> Result<bool> {
+    let doc = roxmltree::Document::parse(xml).context("not well-formed XML")?;
+    if doc.root_element().tag_name().name() != "unattend" {
+        anyhow::bail!(
+            "not a Windows answer file: the root element is <{}>, not <unattend>",
+            doc.root_element().tag_name().name()
+        );
+    }
+    Ok(doc.descendants().any(|n| {
+        n.tag_name().name() == "settings" && n.attribute("pass") == Some(PASS_WINPE)
+    }))
+}
+
+/// The minimal `windowsPE` pass Setup needs to accept an answer file handed
+/// over by Ventoy: an empty product key and nothing else.
+fn minimal_winpe_pass(arch_name: &str) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "  <settings pass=\"{PASS_WINPE}\">");
+    push_component_open(&mut out, "Microsoft-Windows-Setup", arch_name);
+    out.push_str(
+        "      <UserData>\n\
+         \x20       <ProductKey>\n\
+         \x20         <Key />\n\
+         \x20       </ProductKey>\n\
+         \x20     </UserData>\n",
+    );
+    out.push_str(COMPONENT_CLOSE);
+    out.push_str("  </settings>\n");
+    out
+}
+
+/// Add [`minimal_winpe_pass`] to a custom answer file that has no
+/// `windowsPE` pass, using the file's own architecture when it names one.
+fn with_minimal_winpe_pass(xml: &str, arch: Architecture) -> String {
+    let arch_name = xml
+        .split("processorArchitecture=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .filter(|a| !a.is_empty())
+        .unwrap_or(arch.xml_name())
+        .to_string();
+    let block = minimal_winpe_pass(&arch_name);
+    let at = xml
+        .find("<settings")
+        .map(|i| xml[..i].rfind('\n').map_or(i, |nl| nl + 1))
+        .or_else(|| xml.rfind("</unattend>"))
+        .unwrap_or(xml.len());
+    format!("{}{}{}", &xml[..at], block, &xml[at..])
 }
 
 fn push_component_open(buf: &mut String, name: &str, arch: &str) {
@@ -248,6 +308,22 @@ fn generate(
 ) -> Result<Option<String>> {
     if !wue.any_active() {
         return Ok(None);
+    }
+    if let Some(path) = &wue.custom_unattend {
+        if wue.builtin_options_active() {
+            anyhow::bail!(
+                "your own answer file replaces the built-in Windows setup options; turn them off or remove the file"
+            );
+        }
+        let xml = std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read answer file {}", path.display()))?;
+        let has_winpe = check_custom_unattend(&xml)
+            .with_context(|| format!("answer file {}", path.display()))?;
+        return Ok(Some(if always_winpe && !has_winpe {
+            with_minimal_winpe_pass(&xml, arch)
+        } else {
+            xml
+        }));
     }
     if wue.has_s_mode_conflict() {
         anyhow::bail!(
@@ -577,6 +653,9 @@ fn append_pass(xml: &mut String, name: &str, body: &str) {
 /// Plain-language review of the active WUE options, shown before writing.
 pub fn wue_summary(wue: &WindowsUserExperience) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(path) = &wue.custom_unattend {
+        lines.push(format!("Use your own answer file: {}", path.display()));
+    }
     if wue.bypass_tpm_secureboot_ram {
         lines.push("Remove 4 GB+ RAM, Secure Boot and TPM 2.0 requirements".into());
     }
@@ -728,6 +807,75 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    fn custom_file(tag: &str, xml: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rufix-custom-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unattend.xml");
+        std::fs::write(&path, xml).unwrap();
+        path
+    }
+
+    const OOBE_ONLY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+  <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <OOBE><HideEULAPage>true</HideEULAPage></OOBE>
+    </component>
+  </settings>
+</unattend>
+"#;
+
+    #[test]
+    fn custom_answer_file_is_used_verbatim_and_placed_by_its_passes() {
+        let path = custom_file("verbatim", OOBE_ONLY);
+        let mut wue = WindowsUserExperience::default();
+        wue.custom_unattend = Some(path.clone());
+        assert!(wue.any_active());
+        assert!(!wue.builtin_options_active());
+        assert!(!needs_winpe_pass(&wue));
+        assert_eq!(generate_unattend_xml(&wue, Architecture::Amd64).unwrap().unwrap(), OOBE_ONLY);
+
+        let with_pe = OOBE_ONLY.replace("oobeSystem", "windowsPE");
+        std::fs::write(&path, &with_pe).unwrap();
+        assert!(needs_winpe_pass(&wue));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn ventoy_adds_minimal_winpe_pass_to_custom_file_in_its_own_arch() {
+        let path = custom_file("ventoy", OOBE_ONLY);
+        let mut wue = WindowsUserExperience::default();
+        wue.custom_unattend = Some(path.clone());
+        let xml = generate_ventoy_unattend_xml(&wue, Architecture::Amd64).unwrap().unwrap();
+        assert!(check_custom_unattend(&xml).unwrap(), "{xml}");
+        let pe = winpe_pass(&xml);
+        assert!(pe.contains("<Key />"));
+        assert!(pe.contains("processorArchitecture=\"arm64\""), "{xml}");
+        assert!(xml.contains("<HideEULAPage>true</HideEULAPage>"));
+        // A file that already has a windowsPE pass is left alone.
+        let with_pe = xml.clone();
+        std::fs::write(&path, &with_pe).unwrap();
+        assert_eq!(generate_ventoy_unattend_xml(&wue, Architecture::Amd64).unwrap().unwrap(), with_pe);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn custom_answer_file_is_checked_and_exclusive() {
+        let mut wue = WindowsUserExperience::default();
+        wue.custom_unattend = Some(custom_file("broken", "<unattend><settings></unattend>"));
+        assert!(generate_unattend_xml(&wue, Architecture::Amd64).is_err());
+        wue.custom_unattend = Some(custom_file("html", "<html><body/></html>"));
+        let err = generate_unattend_xml(&wue, Architecture::Amd64).unwrap_err();
+        assert!(format!("{err:#}").contains("not <unattend>"), "{err:#}");
+        wue.custom_unattend = Some(custom_file("excl", OOBE_ONLY));
+        wue.create_local_account = true;
+        wue.local_username = "user".into();
+        assert!(generate_unattend_xml(&wue, Architecture::Amd64).is_err());
+        wue.custom_unattend = Some(std::path::PathBuf::from("/nonexistent/unattend.xml"));
+        wue.create_local_account = false;
+        assert!(generate_unattend_xml(&wue, Architecture::Amd64).is_err());
     }
 
     #[test]

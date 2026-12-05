@@ -1471,6 +1471,36 @@ fn make_ca2023_iso(dir: &Path, build: u32) -> PathBuf {
     iso
 }
 
+/// Your own answer file is written verbatim, to `$OEM$\Panther` when it has
+/// no windowsPE pass and to the root as `autounattend.xml` when it has one.
+#[test]
+#[ignore]
+fn ramdisk_write_places_custom_answer_file_by_its_passes() {
+    require_root!();
+    let work = RamDir::new();
+    let (iso, _) = make_windows_iso(&work.path);
+    let report = inspect_iso(&iso, false).unwrap();
+    let oobe_only = "<unattend xmlns=\"urn:schemas-microsoft-com:unattend\">\n  <settings pass=\"oobeSystem\"/>\n</unattend>\n";
+    let with_pe = oobe_only.replace("oobeSystem", "windowsPE");
+    for (xml, rel, other) in [
+        (oobe_only.to_string(), "sources/$OEM$/$$/Panther/unattend.xml", "autounattend.xml"),
+        (with_pe, "autounattend.xml", "sources/$OEM$/$$/Panther/unattend.xml"),
+    ] {
+        let file = work.path.join("mine.xml");
+        std::fs::write(&file, &xml).unwrap();
+        let disk = RamDisk::new(256 * MIB);
+        let mut opts = write_opts(&iso, disk.device(), FileSystem::Fat32);
+        opts.wue = Some(rufix::options::WindowsUserExperience {
+            custom_unattend: Some(file),
+            ..Default::default()
+        });
+        execute_write(&opts, Some(&report)).unwrap_or_else(|e| panic!("write failed: {e:#}"));
+        let usb = Mounted::new(&disk.part(1), FileSystem::Fat32, &work.path);
+        assert_eq!(std::fs::read_to_string(usb.path.join(rel)).unwrap(), xml);
+        assert!(!usb.path.join(other).exists(), "{other} should not be written");
+    }
+}
+
 fn ca2023_opts(iso: &Path, device: BlockDevice, fs: FileSystem) -> WriteOptions {
     let mut opts = write_opts(iso, device, fs);
     opts.wue = Some(rufix::options::WindowsUserExperience {

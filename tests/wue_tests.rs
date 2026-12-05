@@ -35,6 +35,7 @@ fn all_flags() -> WindowsUserExperience {
         apply_skusipolicy: true,
         offline_internal_drives: true,
         force_s_mode: true,
+        custom_unattend: None,
     }
 }
 

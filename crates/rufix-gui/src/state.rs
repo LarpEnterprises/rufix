@@ -819,6 +819,13 @@ impl GuiState {
         self.reconcile();
     }
 
+    pub fn set_custom_unattend(&mut self, path: Option<PathBuf>) {
+        if let Some(p) = &path {
+            self.push_log(format!("Using your own answer file: {}", p.display()));
+        }
+        self.config.wue.custom_unattend = path;
+    }
+
     pub fn set_force_s_mode(&mut self, enabled: bool) {
         if enabled && !self.config.advanced_drive.expert_mode {
             self.status_message =
@@ -966,6 +973,11 @@ impl GuiState {
         // leftover settings must not block a job that ignores them.
         if !self.wue_applies() {
             return None;
+        }
+        if self.config.wue.custom_unattend.is_some() {
+            if let Err(err) = generate_unattend_xml(&self.config.wue, self.xml_arch) {
+                return Some(format!("Answer file: {err:#}"));
+            }
         }
         if let Some(err) = self.username_error() {
             return Some(format!("WUE local account error: {err}"));
@@ -1455,6 +1467,9 @@ fn append_format_args(cfg: &RufusJobConfig, args: &mut Vec<String>) {
 
 fn append_wue_args(cfg: &RufusJobConfig, args: &mut Vec<String>) {
     let w = &cfg.wue;
+    if let Some(path) = &w.custom_unattend {
+        args.extend(["--unattend-file".into(), path.display().to_string()]);
+    }
     if w.bypass_tpm_secureboot_ram {
         args.push("--bypass-tpm-secureboot-ram".into());
     }
@@ -1840,6 +1855,32 @@ mod tests {
         state.set_boot_selection(BootSelection::MsDos);
         assert!(state.start_block_reason().unwrap().contains("MS-DOS"));
         assert!(state.write_command_args("rufix").is_none());
+    }
+
+    #[test]
+    fn custom_answer_file_is_passed_and_cannot_mix_with_builtin_options() {
+        let dir = std::env::temp_dir().join(format!("rufix-gui-custom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml = dir.join("autounattend.xml");
+        std::fs::write(
+            &xml,
+            "<unattend xmlns=\"urn:schemas-microsoft-com:unattend\"><settings pass=\"windowsPE\"/></unattend>",
+        )
+        .unwrap();
+        let mut state = GuiState::new();
+        state.refresh_devices(vec![usb_dev("/dev/sda", 32)]);
+        state.apply_iso_report(windows_iso(false, true));
+        state.set_custom_unattend(Some(xml.clone()));
+        assert!(state.can_start(), "{:?}", state.start_block_reason());
+        assert_eq!(state.unattend_filename(), "autounattend.xml");
+        let args = state.write_command_args("rufix").unwrap();
+        assert!(args.windows(2).any(|w| w[0] == "--unattend-file" && w[1] == xml.display().to_string()));
+
+        state.set_create_local_account(true);
+        state.set_local_username("user");
+        let reason = state.start_block_reason().unwrap();
+        assert!(reason.contains("replaces the built-in"), "{reason}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

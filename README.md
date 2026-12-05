@@ -183,7 +183,10 @@ cargo run -- download windows --list                       # languages for Windo
 cargo run -- download windows --lang "English International" --arch x64 --out ~/Downloads
 cargo run -- download windows --url '<link copied from Microsoft's page>' --out ~/Downloads
 
-# 4. Generate autounattend.xml from explicit WUE flags (no presets)
+# 4. Generate autounattend.xml from explicit WUE flags (no presets). To use an
+#    answer file you made elsewhere instead, pass --unattend-file my.xml to write,
+#    ventoy or wue: it is checked, then placed as autounattend.xml when it has a
+#    windowsPE pass and in sources/$OEM$/$$/Panther/ otherwise.
 cargo run -- wue \
   --bypass-tpm-secureboot-ram \
   --bypass-online-account \

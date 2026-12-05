@@ -596,6 +596,32 @@ impl RufixApp {
         .detach();
     }
 
+    fn choose_custom_unattend(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select your own answer file (autounattend.xml / unattend.xml)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.into_iter().next() {
+                    this.update(cx, |view, cx| {
+                        view.state.set_custom_unattend(Some(path));
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn clear_custom_unattend(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.set_custom_unattend(None);
+        cx.notify();
+    }
+
     fn clear_drivers_dir(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.state.set_drivers_dir(None);
         self.state.status_message = "Driver folder cleared.".to_string();
@@ -2037,6 +2063,25 @@ impl RufixApp {
         let ventoy = self.state.is_ventoy();
         let expert = self.state.config.advanced_drive.expert_mode;
         let mut body = div().w_full().flex().flex_col().gap(px(theme::SPACE_2));
+
+        let custom_label = wue
+            .custom_unattend
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "None (use the options below)".to_string());
+        body = body.child(path_override_row(
+            &format!("{prefix}-custom-xml"),
+            "Use my own answer file",
+            custom_label,
+            wue.custom_unattend.is_some(),
+            cx.listener(Self::choose_custom_unattend),
+            cx.listener(Self::clear_custom_unattend),
+        ));
+        if wue.custom_unattend.is_some() {
+            body = body.child(components::muted_line(
+                "Your file replaces the options below; turn them off. With a windowsPE pass it goes in as autounattend.xml, otherwise in $OEM$\\Panther.",
+            ));
+        }
 
         body = body.child(flag_row(
             SharedString::new(format!("{prefix}-tpm")),
