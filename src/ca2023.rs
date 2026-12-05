@@ -29,7 +29,6 @@
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::iso::IsoReport;
 use crate::options::{Architecture, FileSystem};
@@ -45,8 +44,6 @@ pub const BOOTMGR_EX: &str = "/Windows/Boot/EFI_EX/bootmgr_EX.efi";
 pub const FONTS_EX_DIR: &str = "/Windows/Boot/FONTS_EX";
 /// Where Windows media keeps its boot fonts, relative to the stick root.
 pub const MEDIA_FONTS_DIR: &str = "efi/microsoft/boot/fonts";
-
-static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// True when this write asks for the CA 2023 swap at all.
 pub fn requested(opts: &WriteOptions) -> bool {
@@ -321,24 +318,7 @@ pub fn prepare_from_tree(
              boot files. {TURN_OFF}, or use newer media."
         );
     }
-    for path in [BOOTMGFW_EX, BOOTMGR_EX] {
-        if !wim_has_path(&boot_wim, boot_img.index, path)? {
-            bail!(
-                "sources/boot.wim image {} (\"{}\") has no {path}, so this media has no CA 2023 \
-                 boot loaders to use. {TURN_OFF}.",
-                boot_img.index,
-                boot_img.name
-            );
-        }
-    }
-
-    let dir = std::env::temp_dir().join(format!(
-        "rufix-ca2023-{}-{}",
-        std::process::id(),
-        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let dir = crate::writer::create_private_temp_dir("rufix-ca2023")?;
     let mut files = Ca2023Files {
         bootmgfw: dir.join("bootmgfw_EX.efi"),
         bootmgr: dir.join("bootmgr_EX.efi"),
@@ -364,9 +344,14 @@ pub fn prepare_from_tree(
     ];
     run_wimlib(&args, "extract the CA 2023 boot files from sources/boot.wim")?;
     // Extracted names keep the image's case; look them up loosely.
-    for want in ["bootmgfw_EX.efi", "bootmgr_EX.efi"] {
-        let got = find_case_insensitive(&files.dir, want)
-            .with_context(|| format!("`wimlib-imagex extract` did not produce {want}"))?;
+    for (want, wim_path) in [("bootmgfw_EX.efi", BOOTMGFW_EX), ("bootmgr_EX.efi", BOOTMGR_EX)] {
+        let got = find_case_insensitive(&files.dir, want).with_context(|| {
+            format!(
+                "sources/boot.wim image {} (\"{}\") has no {wim_path}, so this media has no \
+                 CA 2023 boot loaders to use. {TURN_OFF}.",
+                boot_img.index, boot_img.name
+            )
+        })?;
         if want.starts_with("bootmgfw") {
             files.bootmgfw = got;
         } else {

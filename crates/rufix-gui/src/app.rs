@@ -4290,7 +4290,11 @@ fn resolve_rufix_bin(env_override: Option<&str>, current_exe: Option<&std::path:
 }
 
 fn rufix_bin() -> String {
-    let env_override = std::env::var("RUFIX_CLI_BIN").ok();
+    // Only honor RUFIX_CLI_BIN inside an AppImage (where AppRun stages a
+    // root-traversable CLI copy), avoiding arbitrary binary redirection under pkexec.
+    let env_override = std::env::var_os("APPDIR")
+        .filter(|v| !v.is_empty())
+        .and_then(|_| std::env::var("RUFIX_CLI_BIN").ok());
     let current_exe = std::env::current_exe().ok();
     resolve_rufix_bin(env_override.as_deref(), current_exe.as_deref())
 }

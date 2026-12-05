@@ -15,7 +15,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::devices::{format_bytes, refuse_system_device, BlockDevice};
 use crate::iso::inspect_iso;
@@ -26,9 +26,10 @@ use crate::rules::check_ventoy_images_fit_device;
 use crate::verify::verify_partition_fs;
 use crate::wue::generate_ventoy_unattend_xml;
 use crate::writer::{
-    ensure_root, find_binary, format_partition, mount_partition, mount_with_cleanup,
-    mounted_devices, partition_path, sanitize_volume_label, unmount_child_partitions,
-    unmount_retrying, wait_for_partition_node, ProgressCallback, WriteProgress, WriteStep,
+    create_private_temp_dir, ensure_root, find_binary, format_partition, mount_partition,
+    mount_with_cleanup, mounted_devices, partition_path, sanitize_volume_label,
+    unmount_child_partitions, unmount_retrying, wait_for_partition_node, ProgressCallback,
+    WriteProgress, WriteStep,
 };
 
 /// Base URL for official Ventoy GitHub releases.
@@ -359,17 +360,35 @@ pub fn resolve_latest_version() -> Result<String> {
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
-    let mut f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
+    crate::hash::compute_sha256(path)
+}
+
+/// When running as root, only trust an explicit `RUFIX_VENTOY_DIR` override if
+/// both the directory and `Ventoy2Disk.sh` are owned by root and not
+/// group/world-writable. Prevents unprivileged users from injecting a
+/// trojanized script into an elevated `rufix` invocation.
+fn is_safe_override_dir(dir: &Path) -> bool {
+    let script = dir.join("Ventoy2Disk.sh");
+    if !script.is_file() {
+        return false;
     }
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    if ensure_root().is_err() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let check = |p: &Path| {
+            std::fs::metadata(p)
+                .map(|m| m.uid() == 0 && (m.mode() & 0o022) == 0)
+                .unwrap_or(false)
+        };
+        check(dir) && check(&script)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn ventoy_cache_dir(version: &str) -> Option<PathBuf> {
@@ -430,7 +449,7 @@ pub fn fetch_or_cached_ventoy(
 ) -> Result<VentoyBundle> {
     if let Ok(dir) = std::env::var("RUFIX_VENTOY_DIR") {
         let dir = PathBuf::from(dir);
-        if dir.join("Ventoy2Disk.sh").is_file() {
+        if is_safe_override_dir(&dir) {
             return Ok(VentoyBundle {
                 version: version_override.unwrap_or("local").to_string(),
                 dir,
@@ -452,40 +471,35 @@ pub fn fetch_or_cached_ventoy(
     let sha_url = format!("{VENTOY_RELEASES_URL}/download/{tag}/sha256.txt");
     let tarball_url = format!("{VENTOY_RELEASES_URL}/download/{tag}/{asset_name}");
 
-    let work_dir = std::env::temp_dir().join(format!(
-        "rufix-ventoy-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&work_dir)?;
+    let work_dir = create_private_temp_dir("rufix-ventoy")?;
 
     let cache_dir = ventoy_cache_dir(&version);
     let cached_tarball = cache_dir.as_ref().map(|d| d.join(&asset_name));
-    let cached_sha = cache_dir.as_ref().map(|d| d.join("sha256.txt"));
 
-    // Always download or read sha256.txt and verify the tarball against it.
+    // Always fetch authoritative sha256.txt over HTTPS into the private 0700
+    // work directory — never trust a cached sha256.txt from a user-writable
+    // directory when running privileged.
     let sha_path = work_dir.join("sha256.txt");
-    if let Some(c_sha) = cached_sha.as_ref().filter(|p| p.is_file()) {
-        std::fs::copy(c_sha, &sha_path)?;
-    } else {
-        download_https(&sha_url, &sha_path)?;
-    }
+    download_https(&sha_url, &sha_path)?;
     let sha_contents = std::fs::read_to_string(&sha_path)?;
     let expected_sha = parse_sha256_txt(&sha_contents, &asset_name)
         .with_context(|| format!("could not find SHA-256 for {asset_name} in sha256.txt"))?;
 
+    // Copy any cached tarball into our private 0700 work directory *before*
+    // hashing so the verified file cannot be swapped out (TOCTOU) before tar
+    // extracts it.
     let tarball_path = work_dir.join(&asset_name);
     let mut have_valid_cache = false;
     if let Some(c_tar) = cached_tarball.as_ref().filter(|p| p.is_file()) {
-        if sha256_file(c_tar).ok().as_deref() == Some(expected_sha.as_str()) {
-            progress(WriteProgress::Phase(format!(
-                "Using cached Ventoy v{version} (SHA-256 verified)"
-            )));
-            std::fs::copy(c_tar, &tarball_path)?;
-            have_valid_cache = true;
+        if std::fs::copy(c_tar, &tarball_path).is_ok() {
+            if sha256_file(&tarball_path).ok().as_deref() == Some(expected_sha.as_str()) {
+                progress(WriteProgress::Phase(format!(
+                    "Using cached Ventoy v{version} (SHA-256 verified)"
+                )));
+                have_valid_cache = true;
+            } else {
+                let _ = std::fs::remove_file(&tarball_path);
+            }
         }
     }
 
@@ -500,11 +514,10 @@ pub fn fetch_or_cached_ventoy(
                 "Ventoy tarball SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
             );
         }
-        // Best-effort cache write (non-fatal if unwritable).
+        // Best-effort cache write of the tarball only (non-fatal if unwritable).
         if let Some(dir) = &cache_dir {
             if std::fs::create_dir_all(dir).is_ok() {
                 let _ = std::fs::copy(&tarball_path, dir.join(&asset_name));
-                let _ = std::fs::copy(&sha_path, dir.join("sha256.txt"));
             }
         }
     }
@@ -672,6 +685,8 @@ fn copy_and_hash(
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 4 * 1024 * 1024];
     let mut copied = 0u64;
+    let mut last_report = Instant::now();
+    let mut last_pct: u32 = u32::MAX;
 
     loop {
         let n = reader.read(&mut buf)?;
@@ -683,13 +698,25 @@ fn copy_and_hash(
         copied += n as u64;
         if total_bytes > 0 {
             let frac = ((bytes_done_before + copied) as f64 / total_bytes as f64).clamp(0.0, 1.0);
-            progress(WriteProgress::Progress {
-                fraction: frac,
-                detail: format!("Copying {display_name} ({})", format_bytes(copied)),
-            });
+            let pct = (frac * 100.0) as u32;
+            if pct != last_pct || last_report.elapsed() >= Duration::from_millis(100) {
+                last_pct = pct;
+                last_report = Instant::now();
+                progress(WriteProgress::Progress {
+                    fraction: frac,
+                    detail: format!("Copying {display_name} ({})", format_bytes(copied)),
+                });
+            }
         }
     }
     writer.sync_all()?;
+    if total_bytes > 0 {
+        let frac = ((bytes_done_before + copied) as f64 / total_bytes as f64).clamp(0.0, 1.0);
+        progress(WriteProgress::Progress {
+            fraction: frac,
+            detail: format!("Copying {display_name} ({})", format_bytes(copied)),
+        });
+    }
     Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -815,11 +842,12 @@ pub fn execute_ventoy_with_progress(
     wait_for_partition_node(&part1, Duration::from_secs(10))?;
     wait_for_partition_node(&part2, Duration::from_secs(10))?;
 
-    let post_flash_frac = if validated_images.is_empty() && unattend_files.is_empty() {
-        0.85
-    } else {
-        0.28
-    };
+    let post_flash_frac =
+        if validated_images.is_empty() && drive_files.is_empty() && opts.drivers_dir.is_none() {
+            0.85
+        } else {
+            0.28
+        };
     progress(WriteProgress::Progress {
         fraction: post_flash_frac,
         detail: "Ventoy partitions ready".into(),
@@ -899,12 +927,12 @@ pub fn execute_ventoy_with_progress(
                     "cp",
                     &[
                         "-r",
+                        "--",
                         &format!("{}/.", drivers_src.display()),
                         &dst.to_string_lossy(),
                     ],
                 )?;
             }
-            let _ = Command::new(find_binary("sync")).status();
             Ok(())
         })?;
 
@@ -914,11 +942,7 @@ pub fn execute_ventoy_with_progress(
             fraction: 0.84,
             detail: "Verifying SHA-256 integrity of copied images".into(),
         });
-        let verify_dir = std::env::temp_dir().join(format!(
-            "rufix-ventoy-verify-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&verify_dir)?;
+        let verify_dir = create_private_temp_dir("rufix-ventoy-verify")?;
         let mount_res = mount_partition(&part1, &verify_dir, opts.filesystem);
         let verify_res = if let Err(e) = mount_res {
             Err(e)

@@ -138,7 +138,9 @@ pub fn parse_lsblk_json(
         if let Some(children) = dev.children {
             for child in children {
                 let child_mounts = collect_mounts(&child.mountpoints);
-                if child_mounts.iter().any(|m| is_system_mount(m)) {
+                if child_mounts.iter().any(|m| is_system_mount(m))
+                    || descendants_have_system_mount(&child)
+                {
                     has_system_mount = true;
                 }
                 let child_path = child
@@ -206,6 +208,27 @@ fn collect_mounts(raw: &Option<Vec<Option<String>>>) -> Vec<String> {
 
 fn is_system_mount(mount: &str) -> bool {
     SYSTEM_MOUNTS.contains(&mount) || mount.starts_with("/sys") || mount == "[SWAP]"
+}
+
+/// Recursively inspect nested `lsblk` children (e.g. LUKS `crypt` or LVM `lvm`
+/// volumes stacked inside a partition) so encrypted/LVM system disks are never
+/// misclassified as safe targets.
+fn descendants_have_system_mount(dev: &LsblkDevice) -> bool {
+    let Some(children) = &dev.children else {
+        return false;
+    };
+    for child in children {
+        if collect_mounts(&child.mountpoints)
+            .iter()
+            .any(|m| is_system_mount(m))
+        {
+            return true;
+        }
+        if descendants_have_system_mount(child) {
+            return true;
+        }
+    }
+    false
 }
 
 fn matches_device_or_partition(source: &str, device_path: &str) -> bool {
@@ -470,5 +493,44 @@ mod tests {
         assert!(!is_udev_block_event_line(
             "UDEV  [1234.567890] change   /devices/virtual/block/zram0 (block)"
         ));
+    }
+
+    #[test]
+    fn nested_luks_and_lvm_system_mounts_mark_parent_disk_protected() {
+        let luks_json = r#"{
+            "blockdevices": [
+                {
+                    "name": "sda", "path": "/dev/sda", "type": "disk",
+                    "size": 512000000000, "model": "USB SSD", "vendor": "Samsung",
+                    "tran": "usb", "rm": true, "ro": false,
+                    "phy-sec": 512, "log-sec": 512, "mountpoints": [null],
+                    "children": [
+                        {
+                            "name": "sda1", "path": "/dev/sda1", "type": "part",
+                            "size": 511000000000, "mountpoints": [null],
+                            "children": [
+                                {
+                                    "name": "cryptroot", "path": "/dev/mapper/cryptroot", "type": "crypt",
+                                    "size": 510900000000, "mountpoints": [null],
+                                    "children": [
+                                        {
+                                            "name": "vg0-root", "path": "/dev/mapper/vg0-root", "type": "lvm",
+                                            "size": 510000000000, "mountpoints": ["/"]
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        // Filtered out of normal USB list because of nested `/` mount.
+        let safe_only = parse_lsblk_json(luks_json, true, false).unwrap();
+        assert!(safe_only.is_empty());
+        // Still flagged as `has_system_mount` when listing all fixed disks.
+        let all = parse_lsblk_json(luks_json, true, true).unwrap();
+        assert_eq!(all.len(), 1);
+        assert!(all[0].has_system_mount);
     }
 }

@@ -113,13 +113,27 @@ fn bundled_tool(exe: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// Locate an external utility even when `/sbin` is absent from `$PATH`.
+/// Resolved hits are memoized per process to avoid rescanning `$PATH` on every
+/// subprocess call.
 pub fn find_binary(name: &str) -> PathBuf {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
     if name.contains(std::path::MAIN_SEPARATOR) {
         return PathBuf::from(name);
     }
     if let Some(bundled) = std::env::current_exe().ok().and_then(|exe| bundled_tool(&exe, name)) {
         return bundled;
     }
+
+    static CACHE: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(name) {
+            return hit.clone();
+        }
+    }
+
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(path_var) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&path_var));
@@ -133,10 +147,42 @@ pub fn find_binary(name: &str) -> PathBuf {
     for dir in dirs {
         let candidate = dir.join(name);
         if is_executable_file(&candidate) {
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(name.to_string(), candidate.clone());
+            }
             return candidate;
         }
     }
     PathBuf::from(name)
+}
+
+/// Create an exclusive `0700` temporary directory under `/tmp`, retrying on
+/// collision so a pre-planted directory or symlink in `/tmp` cannot be hijacked
+/// when running as root.
+pub(crate) fn create_private_temp_dir(prefix: &str) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = MOUNT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let candidate = base.join(format!("{prefix}-{pid}-{seq}-{nanos:09x}"));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to create private temp directory {}", candidate.display())
+                });
+            }
+        }
+    }
+    anyhow::bail!("could not allocate an exclusive temporary directory for {prefix}")
 }
 
 #[cfg(unix)]
@@ -181,26 +227,37 @@ fn device_for_partition(part_path: &str) -> Option<String> {
 }
 
 /// Re-read the partition table and wait until the kernel materialises the node.
+/// Short-circuits immediately when the node already exists and bounds
+/// `udevadm settle` so unrelated host udev events cannot stall flashing.
 pub fn wait_for_partition_node(part_path: &str, timeout: Duration) -> Result<()> {
-    let probe = |maybe_dev: Option<&str>| {
-        let mut cmd = Command::new(find_binary("partprobe"));
-        if let Some(dev) = maybe_dev {
-            cmd.arg(dev);
-        }
-        let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
-    };
-    match device_for_partition(part_path) {
-        Some(dev) => probe(Some(&dev)),
-        None => probe(None),
+    if Path::new(part_path).exists() {
+        return Ok(());
     }
-    let _ = Command::new(find_binary("udevadm"))
-        .args(["settle"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
 
     let start = Instant::now();
+    let parent_dev = device_for_partition(part_path);
+    let mut probed = false;
     while !Path::new(part_path).exists() {
+        if !probed {
+            let mut cmd = Command::new(find_binary("partprobe"));
+            if let Some(dev) = &parent_dev {
+                cmd.arg(dev);
+            }
+            let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+            let _ = Command::new(find_binary("udevadm"))
+                .args([
+                    "settle",
+                    "--timeout=2",
+                    &format!("--exit-if-exists={part_path}"),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            probed = true;
+            if Path::new(part_path).exists() {
+                return Ok(());
+            }
+        }
         if start.elapsed() >= timeout {
             anyhow::bail!(
                 "partition node {} did not appear within {} ms",
@@ -1036,7 +1093,10 @@ pub fn mount_fs_type(fs: FileSystem) -> &'static str {
 
 pub(crate) fn mount_partition(part_path: &str, mount_dir: &Path, fs: FileSystem) -> Result<()> {
     let mountpoint = mount_dir.to_string_lossy().to_string();
-    match run_checked("mount", &["-t", mount_fs_type(fs), part_path, &mountpoint]) {
+    let fs_type = mount_fs_type(fs);
+    let primary = run_checked("mount", &["-t", fs_type, "-o", "noatime", part_path, &mountpoint])
+        .or_else(|_| run_checked("mount", &["-t", fs_type, part_path, &mountpoint]));
+    match primary {
         Ok(()) => Ok(()),
         Err(mount_err) if fs == FileSystem::Ntfs => {
             run_checked("ntfs-3g", &[part_path, &mountpoint]).with_context(|| {
@@ -1114,9 +1174,7 @@ pub(crate) fn mount_with_cleanup<F>(part: &str, fs: FileSystem, action: F) -> Re
 where
     F: FnOnce(&Path) -> Result<()>,
 {
-    let seq = MOUNT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mount_dir = std::env::temp_dir().join(format!("rufix-mnt-{}-{seq}", std::process::id()));
-    std::fs::create_dir_all(&mount_dir)?;
+    let mount_dir = create_private_temp_dir("rufix-mnt")?;
     let mounted = mount_partition(part, &mount_dir, fs);
     let result = match mounted {
         Ok(()) => action(&mount_dir),
@@ -1234,7 +1292,6 @@ pub fn format_drive_only_with_progress(
         opts.device.path.clone()
     } else {
         progress(WriteProgress::Phase("Clearing partition table".into()));
-        wipefs(&opts.device.path);
         clear_mbr_and_gpt(&opts.device.path, opts.device.size_bytes)?;
         progress(WriteProgress::Phase("Creating partition table".into()));
         partition_disk(
@@ -1496,7 +1553,6 @@ pub fn execute_write_with_progress(
         opts.device.path.clone()
     } else {
         progress(WriteProgress::Phase("Clearing partition table".into()));
-        wipefs(&opts.device.path);
         clear_mbr_and_gpt(&opts.device.path, opts.device.size_bytes)?;
         progress(WriteProgress::Phase("Creating partition table".into()));
         partition_disk(
@@ -1624,13 +1680,13 @@ pub fn execute_write_with_progress(
                 "cp",
                 &[
                     "-r",
+                    "--",
                     &format!("{}/.", drivers_src.display()),
                     &dst.to_string_lossy(),
                 ],
             )?;
         }
-        progress(WriteProgress::Phase("Syncing caches".into()));
-        run_checked("sync", &[])
+        Ok(())
     })?;
     // Syslinux installs into the unmounted file system.
     if let Some(crate::linux_boot::LinuxLoader::Syslinux { dir }) = &linux_loader {
@@ -1674,6 +1730,8 @@ pub fn write_dd_image_with_progress(
         .with_context(|| format!("failed to open device {} for writing", dst_device))?;
     let mut buf = vec![0u8; COPY_CHUNK];
     let mut written = 0u64;
+    let mut last_pct: u8 = 0;
+    let mut last_emit = Instant::now();
     loop {
         let n = read_full_chunk(&mut input, &mut buf)?;
         if n == 0 {
@@ -1681,7 +1739,16 @@ pub fn write_dd_image_with_progress(
         }
         output.write_all(&buf[..n])?;
         written += n as u64;
-        report_fraction(progress, written, total);
+        let pct = if total > 0 {
+            ((written as f64 / total as f64) * 100.0).min(100.0) as u8
+        } else {
+            0
+        };
+        if pct > last_pct || last_emit.elapsed() >= Duration::from_millis(100) {
+            last_pct = pct;
+            last_emit = Instant::now();
+            report_fraction(progress, written, total);
+        }
     }
     output.sync_all()?;
     report_fraction(progress, total.max(written), total.max(written));
@@ -1705,7 +1772,7 @@ pub fn extract_iso_with_progress(
     if let Some(path) = exclude {
         cmd.arg(format!("-x!{path}"));
     }
-    cmd.arg(iso);
+    cmd.arg("--").arg(iso);
     run_with_percent_progress(cmd, &format!("`7z` failed to extract {}", iso.display()), progress).map_err(|e| {
         if format!("{e:#}").contains("Dangerous link path") {
             e.context(
@@ -1791,25 +1858,26 @@ fn run_with_percent_progress(
         .stdout
         .take()
         .with_context(|| format!("`{program}` produced no stdout handle"))?;
-    let stderr_handle = child.stderr.take().map(|mut stderr| {
+    let stderr_handle = child.stderr.take().map(|stderr| {
         std::thread::spawn(move || {
+            const MAX_STDERR: u64 = 64 * 1024;
             let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
+            let _ = stderr.take(MAX_STDERR).read_to_string(&mut text);
             text
         })
     });
 
-    let mut carry: Vec<u8> = Vec::new();
+    const CARRY_MAX: usize = 16;
+    let mut window = [0u8; CARRY_MAX + 8192];
+    let mut carry_len = 0usize;
     let mut last_reported: Option<u8> = None;
-    let mut chunk = [0u8; 8192];
     loop {
-        let n = stdout.read(&mut chunk)?;
+        let n = stdout.read(&mut window[carry_len..])?;
         if n == 0 {
             break;
         }
-        let mut window = carry.clone();
-        window.extend_from_slice(&chunk[..n]);
-        if let Some(percent) = last_percent(&window) {
+        let total_len = carry_len + n;
+        if let Some(percent) = last_percent(&window[..total_len]) {
             if last_reported != Some(percent) {
                 last_reported = Some(percent);
                 progress(WriteProgress::Progress {
@@ -1818,8 +1886,9 @@ fn run_with_percent_progress(
                 });
             }
         }
-        let keep = window.len().saturating_sub(16);
-        carry = window[keep..].to_vec();
+        let next_carry = total_len.min(CARRY_MAX);
+        window.copy_within(total_len - next_carry..total_len, 0);
+        carry_len = next_carry;
     }
 
     let status = child
