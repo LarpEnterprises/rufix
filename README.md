@@ -10,7 +10,7 @@
 
 Rufix reproduces the exact **Rufus 4.17** drive, format, write-mode, checksum, bad-blocks, and Windows User Experience controls directly on Linux using an independent MIT-licensed Rust codebase (`rufix` CLI/core + `rufix-gui` GPUI desktop app) — with **zero synthetic presets**. Pick your ISO and USB drive, inspect dynamic partition/filesystem rules, configure any of the 12 explicit WUE checkboxes if installing Windows, review the generated execution plan, and write safely.
 
-> **Current status (`v0.3.0`):** Rufus 4.17 parity option & cascade engine, single-pass MD5/SHA-1/SHA-256/SHA-512 hashing, hardware-tested multi-filesystem Linux writer & verifier (with automatic `install.wim` splitting for FAT32, a built-in UEFI:NTFS partition, and BIOS boot code for MBR Windows sticks), 12-option WUE `autounattend.xml` / `unattend.xml` generator, [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
+> **Current status (`v0.3.1-dev.1`):** Rufus 4.17 parity option & cascade engine, single-pass MD5/SHA-1/SHA-256/SHA-512 hashing, hardware-tested multi-filesystem Linux writer & verifier (with automatic `install.wim` splitting for FAT32, a built-in UEFI:NTFS partition, and BIOS boot code for MBR Windows sticks), 12-option WUE `autounattend.xml` / `unattend.xml` generator, [GPUI](https://gpui.rs) desktop app (`rufix-gui`), and automated x86_64 AppImage CI builds.
 
 ### Install (Linux x86_64)
 
@@ -220,6 +220,20 @@ sudo ./target/debug/rufix verify --part /dev/sdX1 --fs fat32
 
 # 8. Save a USB drive to a raw .img backup with fsync
 sudo ./target/debug/rufix save-image --device /dev/sdX --output usb-backup.img
+
+# 9. Save a job's settings to a .rufix.json file, then repeat it on any drive
+cargo run -- write --iso /path/to/Win11.iso --device /dev/sdX --create-local-account \
+  --username Admin --bypass-online-account --dry-run --save-config win11.rufix.json
+cargo run -- config show win11.rufix.json
+sudo ./target/debug/rufix apply --config win11.rufix.json --device /dev/sdY
+```
+
+### Saved Settings (`.rufix.json`)
+
+Every option of a job (boot selection, image or Ventoy images, layout, label, advanced options, drivers folder and Windows setup options) can be saved to a `.rufix.json` file and loaded again: **Save settings** / **Load settings** in the app, or `--save-config`, `rufix apply --config` and `rufix wue --config` on the command line. A file never stores the target drive, dry-run, or the silent-install wipe confirmation, so a file someone sends you can't choose a drive or pre-approve erasing a disk; `rufix apply` asks for `--device` (and `--confirm-silent-wipe` when needed) every time. Options missing from a file take their defaults, so older and hand-written files still load; a file from a newer Rufix with a higher `rufix-config` format number is refused.
+
+```json
+{ "rufix-config": 1, "written-by": "rufix 0.4.0", "config": { "boot-selection": "ventoy", "ventoy-images": ["/isos/Win11.iso"], "wue": { "create-local-account": true, "local-username": "Admin" } } }
 ```
 
 ### Windows ISO Download & Checksum Database

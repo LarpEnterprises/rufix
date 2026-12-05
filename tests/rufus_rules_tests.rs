@@ -34,6 +34,7 @@ fn iso(has_efi: bool, has_bios: bool, windows: bool, big: bool, dd_only: bool) -
         has_efi_boot: has_efi,
         has_bios_boot: has_bios,
         has_panther_unattend: false,
+        has_root_autounattend: false,
         has_wintogo: false,
         has_persistence: false,
         uses_casper: false,

@@ -24,6 +24,10 @@ pub struct IsoReport {
     pub has_efi_boot: bool,
     pub has_bios_boot: bool,
     pub has_panther_unattend: bool,
+    /// The image has `autounattend.xml` at its root, which Windows Setup
+    /// picks up on its own and which can clash with Rufix's answer file.
+    #[serde(default)]
+    pub has_root_autounattend: bool,
     pub has_wintogo: bool,
     pub has_persistence: bool,
     pub uses_casper: bool,
@@ -42,6 +46,19 @@ pub struct IsoReport {
 }
 
 impl IsoReport {
+    /// Where the image keeps its own Windows answer file, if it has one.
+    /// Windows Setup reads it on its own, so it can override or clash with
+    /// the answer file Rufix writes.
+    pub fn own_answer_file(&self) -> Option<&'static str> {
+        if self.has_root_autounattend {
+            Some("autounattend.xml")
+        } else if self.has_panther_unattend {
+            Some("sources/$OEM$/$$/Panther/unattend.xml")
+        } else {
+            None
+        }
+    }
+
     /// True when the image has a file over FAT32's 4 GiB limit and that file
     /// is the install image in splittable `.wim` form, so a FAT32 write can
     /// still work by splitting it into `.swm` parts. Solid `.esd` images
@@ -154,6 +171,7 @@ pub(crate) fn raw_image_report(path: &str, size_bytes: u64) -> IsoReport {
         has_efi_boot: false,
         has_bios_boot: false,
         has_panther_unattend: false,
+        has_root_autounattend: false,
         has_wintogo: false,
         has_persistence: false,
         uses_casper: false,
@@ -264,6 +282,7 @@ pub fn analyze_entries(path: &str, size_bytes: u64, entries: &[ArchiveEntry]) ->
     let mut has_efi_ia32 = false;
     let mut has_bios_boot = false;
     let mut has_panther_unattend = false;
+    let mut has_root_autounattend = false;
     let mut has_persistence = false;
     let mut uses_casper = false;
     let mut install_image_path: Option<String> = None;
@@ -302,6 +321,9 @@ pub fn analyze_entries(path: &str, size_bytes: u64, entries: &[ArchiveEntry]) ->
         }
         if lower.ends_with("panther/unattend.xml") || lower.ends_with("panther\\unattend.xml") {
             has_panther_unattend = true;
+        }
+        if lower == "autounattend.xml" {
+            has_root_autounattend = true;
         }
         if lower.contains("persistence.conf") || lower.contains("casper-rw") {
             has_persistence = true;
@@ -356,6 +378,7 @@ pub fn analyze_entries(path: &str, size_bytes: u64, entries: &[ArchiveEntry]) ->
         has_efi_boot,
         has_bios_boot,
         has_panther_unattend,
+        has_root_autounattend,
         has_wintogo,
         has_persistence,
         uses_casper,
@@ -421,6 +444,25 @@ Size = 5400000000
     }
 
     #[test]
+    fn detects_root_autounattend_only_at_the_root() {
+        let entries = vec![
+            ArchiveEntry { path: "sources/boot.wim".into(), size: 10 },
+            ArchiveEntry { path: "AutoUnattend.xml".into(), size: 10 },
+        ];
+        let report = analyze_entries("custom.iso", 100, &entries);
+        assert!(report.has_root_autounattend);
+        assert_eq!(report.own_answer_file(), Some("autounattend.xml"));
+
+        let nested = vec![
+            ArchiveEntry { path: "sources/boot.wim".into(), size: 10 },
+            ArchiveEntry { path: "support/samples/autounattend.xml".into(), size: 10 },
+        ];
+        let report = analyze_entries("plain.iso", 100, &nested);
+        assert!(!report.has_root_autounattend);
+        assert_eq!(report.own_answer_file(), None);
+    }
+
+    #[test]
     fn detects_casper_and_panther_media() {
         let entries = vec![
             ArchiveEntry { path: "casper/vmlinuz".into(), size: 10 },
@@ -430,6 +472,8 @@ Size = 5400000000
         let report = analyze_entries("live.iso", 100, &entries);
         assert!(report.uses_casper);
         assert!(report.has_panther_unattend);
+        assert!(!report.has_root_autounattend);
+        assert_eq!(report.own_answer_file(), Some("sources/$OEM$/$$/Panther/unattend.xml"));
         assert_eq!(
             report.recommended_image_option(),
             ImageOption::Persistence { size_mb: 0 }
