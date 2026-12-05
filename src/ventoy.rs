@@ -54,6 +54,9 @@ pub struct VentoyOptions {
     /// Ventoy's `auto_install` plugin. `None` (or no active option) writes no
     /// answer file.
     pub wue: Option<WindowsUserExperience>,
+    /// Extra Windows drivers, copied to `$WinPEDriver$` on the Ventoy data
+    /// partition, where Windows Setup looks for them on every drive.
+    pub drivers_dir: Option<PathBuf>,
     pub dry_run: bool,
 }
 
@@ -69,6 +72,9 @@ pub struct WindowsImage {
     /// File name at the root of the Ventoy partition.
     pub file_name: String,
     pub arch: Architecture,
+    /// The ISO's own answer file, if it has one (see
+    /// [`IsoReport::own_answer_file`](crate::iso::IsoReport::own_answer_file)).
+    pub own_answer_file: Option<&'static str>,
 }
 
 /// Inspect the queued images and return the Windows ISOs with their
@@ -87,6 +93,7 @@ pub fn detect_windows_images(images: &[(PathBuf, String, u64)]) -> Vec<WindowsIm
             (report.is_windows_iso || report.has_wintogo).then(|| WindowsImage {
                 file_name: name.clone(),
                 arch: report.detected_arch,
+                own_answer_file: report.own_answer_file(),
             })
         })
         .collect()
@@ -537,6 +544,12 @@ pub fn build_ventoy_plan(opts: &VentoyOptions) -> Vec<WriteStep> {
             ),
         });
     }
+    if let Some(drivers) = &opts.drivers_dir {
+        steps.push(WriteStep {
+            title: "Copy extra Windows drivers".into(),
+            detail: format!("Copy {} -> <Ventoy partition>/$WinPEDriver$", drivers.display()),
+        });
+    }
     steps.push(WriteStep {
         title: "Verify filesystem integrity".into(),
         detail: format!(
@@ -641,10 +654,23 @@ pub fn execute_ventoy_with_progress(
     let unattend_files = if opts.wue.as_ref().is_some_and(|w| w.any_active()) {
         progress(WriteProgress::Phase("Inspecting images for Windows ISOs".into()));
         let windows_images = detect_windows_images(&validated_images);
+        for img in &windows_images {
+            if let Some(own) = img.own_answer_file {
+                progress(WriteProgress::Phase(format!(
+                    "Note: {} has its own {own}; Windows Setup may also apply its settings",
+                    img.file_name
+                )));
+            }
+        }
         build_unattend_files(opts.wue.as_ref(), &windows_images)?
     } else {
         Vec::new()
     };
+    if let Some(dir) = &opts.drivers_dir {
+        if !dir.is_dir() {
+            bail!("Drivers folder '{}' does not exist or is not a folder.", dir.display());
+        }
+    }
 
     let plan = build_ventoy_plan(opts);
     if opts.dry_run {
@@ -719,7 +745,7 @@ pub fn execute_ventoy_with_progress(
         )?;
     }
 
-    if !validated_images.is_empty() || !unattend_files.is_empty() {
+    if !validated_images.is_empty() || !unattend_files.is_empty() || opts.drivers_dir.is_some() {
         let total_bytes: u64 = validated_images.iter().map(|(_, _, s)| *s).sum();
         let mut expected_hashes: Vec<(String, String)> = Vec::with_capacity(validated_images.len());
 
@@ -754,6 +780,20 @@ pub fn execute_ventoy_with_progress(
                     .map(|b| format!("{b:02x}"))
                     .collect();
                 expected_hashes.push((rel.clone(), digest));
+            }
+            if let Some(drivers_src) = &opts.drivers_dir {
+                progress(WriteProgress::Phase("Copying extra Windows drivers".into()));
+                let dst = mount_dir.join("$WinPEDriver$");
+                std::fs::create_dir_all(&dst)
+                    .with_context(|| format!("failed to create {}", dst.display()))?;
+                crate::writer::run_checked(
+                    "cp",
+                    &[
+                        "-r",
+                        &format!("{}/.", drivers_src.display()),
+                        &dst.to_string_lossy(),
+                    ],
+                )?;
             }
             let _ = Command::new(find_binary("sync")).status();
             Ok(())
@@ -899,6 +939,7 @@ mod tests {
             secure_boot: true,
             images: Vec::new(),
             wue: None,
+            drivers_dir: None,
             dry_run: true,
         };
         assert_eq!(
@@ -918,8 +959,8 @@ mod tests {
     #[test]
     fn ventoy_json_points_each_windows_iso_at_its_arch_template() {
         let images = vec![
-            WindowsImage { file_name: "Win11_24H2.iso".into(), arch: Architecture::Amd64 },
-            WindowsImage { file_name: "Win11 ARM \"test\".iso".into(), arch: Architecture::Arm64 },
+            WindowsImage { file_name: "Win11_24H2.iso".into(), arch: Architecture::Amd64, own_answer_file: None },
+            WindowsImage { file_name: "Win11 ARM \"test\".iso".into(), arch: Architecture::Arm64, own_answer_file: None },
         ];
         let json: serde_json::Value = serde_json::from_str(&build_ventoy_json(&images)).unwrap();
         let entries = json["auto_install"].as_array().unwrap();
@@ -939,9 +980,9 @@ mod tests {
     fn unattend_files_one_xml_per_arch_plus_ventoy_json() {
         let wue = local_account_wue();
         let images = vec![
-            WindowsImage { file_name: "a.iso".into(), arch: Architecture::Amd64 },
-            WindowsImage { file_name: "b.iso".into(), arch: Architecture::Amd64 },
-            WindowsImage { file_name: "c.iso".into(), arch: Architecture::Arm64 },
+            WindowsImage { file_name: "a.iso".into(), arch: Architecture::Amd64, own_answer_file: None },
+            WindowsImage { file_name: "b.iso".into(), arch: Architecture::Amd64, own_answer_file: None },
+            WindowsImage { file_name: "c.iso".into(), arch: Architecture::Arm64, own_answer_file: None },
         ];
         let files = build_unattend_files(Some(&wue), &images).unwrap();
         let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
@@ -960,7 +1001,7 @@ mod tests {
 
     #[test]
     fn unattend_files_empty_without_options_and_errors_without_windows_iso() {
-        let images = vec![WindowsImage { file_name: "a.iso".into(), arch: Architecture::Amd64 }];
+        let images = vec![WindowsImage { file_name: "a.iso".into(), arch: Architecture::Amd64, own_answer_file: None }];
         assert!(build_unattend_files(None, &images).unwrap().is_empty());
         assert!(build_unattend_files(Some(&WindowsUserExperience::default()), &images)
             .unwrap()
@@ -996,6 +1037,7 @@ mod tests {
             secure_boot: true,
             images: Vec::new(),
             wue: None,
+            drivers_dir: None,
             dry_run: true,
         };
         let has_step = |o: &VentoyOptions| {

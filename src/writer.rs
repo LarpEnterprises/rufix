@@ -613,6 +613,16 @@ pub fn build_write_plan(opts: &WriteOptions, iso_report: Option<&IsoReport>) -> 
                 unattend_xml_relpath(wue)
             ),
         });
+        if let Some(own) = iso_report.and_then(|r| r.own_answer_file()) {
+            let detail = if own == unattend_xml_relpath(wue) {
+                format!("The image's own {own} is replaced by Rufix's")
+            } else {
+                format!(
+                    "The image already has {own}; Windows Setup also reads it, so its settings can override or clash with Rufix's"
+                )
+            };
+            steps.push(WriteStep { title: "Note: image has its own answer file".into(), detail });
+        }
     }
     steps.extend(crate::ca2023::plan_steps(opts, iso_report));
     if opts.advanced_format.create_extended_label_and_icon {

@@ -1293,6 +1293,7 @@ mod tests {
             has_efi_boot: true,
             has_bios_boot: false,
             has_panther_unattend: false,
+            has_root_autounattend: false,
             has_wintogo: true,
             has_persistence: false,
             uses_casper: false,

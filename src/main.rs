@@ -445,6 +445,10 @@ enum Commands {
         /// bootloaders are not available in Ventoy mode)
         #[command(flatten)]
         wue: WueArgs,
+        /// Folder of extra Windows drivers, copied to $WinPEDriver$ on the
+        /// Ventoy partition
+        #[arg(long)]
+        drivers: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -978,6 +982,7 @@ fn main() -> Result<()> {
             no_secure_boot,
             images,
             wue,
+            drivers,
             dry_run,
             yes,
         } => {
@@ -996,6 +1001,7 @@ fn main() -> Result<()> {
                 secure_boot: !no_secure_boot,
                 images,
                 wue: wue.any_active().then_some(wue),
+                drivers_dir: drivers,
                 dry_run,
             };
             confirm_destructive(&dev, yes, dry_run)?;

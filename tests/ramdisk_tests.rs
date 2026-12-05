@@ -1616,6 +1616,7 @@ fn ramdisk_ventoy_flashes_and_verifies_random_iso() {
         secure_boot: true,
         images: vec![iso_path.clone()],
         wue: None,
+        drivers_dir: None,
         dry_run: false,
     };
 
@@ -1654,6 +1655,9 @@ fn ramdisk_ventoy_writes_windows_answer_file() {
     let (win_iso, _) = make_windows_iso(&work.path);
     let other_iso = work.path.join("random-live.iso");
     std::fs::write(&other_iso, noise(MIB as usize, 41)).unwrap();
+    let drivers = work.path.join("drivers");
+    std::fs::create_dir_all(drivers.join("net")).unwrap();
+    std::fs::write(drivers.join("net/mock.inf"), b"; mock driver\r\n").unwrap();
 
     let disk = RamDisk::new(256 * MIB);
     let opts = rufix::ventoy::VentoyOptions {
@@ -1664,6 +1668,7 @@ fn ramdisk_ventoy_writes_windows_answer_file() {
         secure_boot: true,
         images: vec![win_iso.clone(), other_iso.clone()],
         wue: Some(local_account_wue()),
+        drivers_dir: Some(drivers.clone()),
         dry_run: false,
     };
     rufix::ventoy::execute_ventoy(&opts).expect("Ventoy flash with answer file failed");
@@ -1688,6 +1693,10 @@ fn ramdisk_ventoy_writes_windows_answer_file() {
     assert!(xml.contains("BypassNRO"), "{xml}");
     assert!(mounted.path.join("mock-windows.iso").is_file());
     assert!(mounted.path.join("random-live.iso").is_file());
+    assert_eq!(
+        std::fs::read(mounted.path.join("$WinPEDriver$/net/mock.inf")).unwrap(),
+        b"; mock driver\r\n"
+    );
     drop(mounted);
     check_fs(&disk.part(2), FileSystem::Fat16);
 }
@@ -1719,6 +1728,7 @@ fn ramdisk_ventoy_refuses_bad_windows_options_before_touching_disk() {
             secure_boot: true,
             images,
             wue: Some(wue),
+            drivers_dir: None,
             dry_run: false,
         };
         assert!(rufix::ventoy::execute_ventoy(&opts).is_err());
@@ -1771,6 +1781,7 @@ fn ramdisk_oversize_image_refused_before_touching_disk() {
         secure_boot: true,
         images: vec![big_iso],
         wue: None,
+        drivers_dir: None,
         dry_run: false,
     };
     let v_err = rufix::ventoy::execute_ventoy(&ventoy_opts).unwrap_err();
