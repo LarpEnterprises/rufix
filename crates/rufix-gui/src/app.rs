@@ -11,10 +11,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    actions, div, point, prelude::*, px, size, App, Application, Bounds, ClickEvent, Context,
-    CursorStyle, Div, ElementId, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Render, ScrollHandle,
-    SharedString, Timer, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    actions, div, point, prelude::*, px, relative, size, App, Application, Bounds, ClickEvent,
+    Context, CursorStyle, Div, ElementId, FocusHandle, FontWeight, Hsla, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Render,
+    ScrollHandle, SharedString, Timer, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use rufix::devices::{format_bytes, list_devices, BlockDevice, BlockDeviceMonitor};
 use rufix::download::{self as dl, Arch as DlArch, Release};
@@ -1032,6 +1032,7 @@ impl RufixApp {
                 let finished = terminal.is_some();
                 let updated = this.update(cx, |view, cx| {
                     for line in lines {
+                        view.state.update_flash_progress_from_line(&line);
                         view.state.push_log(line);
                     }
                     if !finished && elapsed >= 1 && elapsed != last_second {
@@ -2957,6 +2958,62 @@ impl RufixApp {
             true,
             cx.listener(Self::save_settings),
         );
+        let center_control: Div = if self.state.is_running {
+            let fraction = self.state.flash_progress.unwrap_or(0.0).clamp(0.0, 1.0);
+            let pct_display = format!("{:3.0}%", fraction * 100.0);
+            let bar = div()
+                .relative()
+                .h(px(theme::CONTROL_H))
+                .when(narrow, |this| this.flex_1())
+                .when(!narrow, |this| this.w(px(260.0)))
+                .bg(theme::white())
+                .border_1()
+                .border_color(theme::dark())
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(relative(fraction))
+                        .bg(theme::dark()),
+                );
+            div()
+                .flex()
+                .items_center()
+                .gap(px(theme::SPACE_2))
+                .when(narrow, |this| this.w_full())
+                .child(bar)
+                .child(
+                    div()
+                        .flex_none()
+                        .min_w(px(38.0))
+                        .font_family(theme::FONT_MONO)
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(theme::TEXT_BODY))
+                        .text_color(theme::text())
+                        .child(pct_display),
+                )
+        } else {
+            let flash = components::button(
+                "flash",
+                "Flash",
+                ButtonKind::Primary,
+                can_start,
+                cx.listener(Self::request_start),
+            );
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(narrow, |this| this.w_full())
+                .child(if narrow {
+                    flash.w_full()
+                } else {
+                    flash.w(px(260.0))
+                })
+        };
         let preview = components::button(
             "preview",
             "Preview",
@@ -2964,27 +3021,15 @@ impl RufixApp {
             true,
             cx.listener(Self::dry_run),
         );
-        let flash = components::button(
-            "flash",
-            if self.state.is_running {
-                "Flashing…"
-            } else {
-                "Flash"
-            },
-            ButtonKind::Primary,
-            can_start,
-            cx.listener(Self::request_start),
-        );
-
-        let buttons = div()
+        let right = div()
             .flex()
             .items_center()
             .gap(px(theme::SPACE_2))
             .when(narrow, |this| this.flex_col().w_full())
+            .when(!narrow, |this| this.flex_1().justify_end())
             .child(if narrow { load.w_full() } else { load })
             .child(if narrow { save.w_full() } else { save })
-            .child(if narrow { preview.w_full() } else { preview })
-            .child(if narrow { flash.w_full() } else { flash });
+            .child(if narrow { preview.w_full() } else { preview });
 
         let mut footer = div()
             .flex_none()
@@ -3001,7 +3046,7 @@ impl RufixApp {
         if narrow {
             footer = footer.flex_col();
         }
-        footer.child(status).child(buttons)
+        footer.child(status).child(center_control).child(right)
     }
 
     // -----------------------------------------------------------------

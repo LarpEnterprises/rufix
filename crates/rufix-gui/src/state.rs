@@ -68,6 +68,8 @@ pub struct GuiState {
     pub xml_arch: Architecture,
     pub silent_ack: [bool; 3],
     pub is_running: bool,
+    /// Monotonic flash progress in `0.0..=1.0` while `is_running` is true.
+    pub flash_progress: Option<f32>,
     pub status_message: String,
     pub logs: Vec<String>,
     pub download: DownloadUi,
@@ -108,6 +110,7 @@ impl GuiState {
             xml_arch: Architecture::Amd64,
             silent_ack: [false; 3],
             is_running: false,
+            flash_progress: None,
             status_message: "Select an ISO or drive to begin.".to_string(),
             logs: vec![format!("Rufix v{} ready.", env!("CARGO_PKG_VERSION"))],
             download: DownloadUi::default(),
@@ -1286,12 +1289,21 @@ impl GuiState {
         }
         self.confirm_modal_open = false;
         self.is_running = true;
+        self.flash_progress = Some(0.0);
         true
+    }
+
+    pub fn update_flash_progress_from_line(&mut self, line: &str) {
+        if let Some(frac) = parse_progress_line(line) {
+            let current = self.flash_progress.unwrap_or(0.0);
+            self.flash_progress = Some(frac.max(current).clamp(0.0, 1.0));
+        }
     }
 
     pub fn finish_write(&mut self, message: impl Into<String>) {
         let msg = message.into();
         self.is_running = false;
+        self.flash_progress = None;
         self.status_message = msg.clone();
         self.push_log(msg);
     }
@@ -1449,6 +1461,22 @@ impl GuiState {
             "--output".into(),
             output.display().to_string(),
         ])
+    }
+}
+
+/// Parse a `[ 42%] ...` or `[100%] ...` progress line emitted by the `rufix`
+/// CLI into a `0.0..=1.0` fraction.
+pub fn parse_progress_line(line: &str) -> Option<f32> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let inner = rest[..end].trim();
+    let num_str = inner.strip_suffix('%')?.trim();
+    let pct: f32 = num_str.parse().ok()?;
+    if pct.is_finite() {
+        Some((pct / 100.0).clamp(0.0, 1.0))
+    } else {
+        None
     }
 }
 
@@ -2453,5 +2481,26 @@ mod tests {
             .iter()
             .any(|a| a == "--create-local-account" || a == "--silent-install" || a == "--drivers"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flash_progress_parses_cli_lines_and_stays_monotonic() {
+        assert_eq!(parse_progress_line("[  0%] Starting"), Some(0.0));
+        assert_eq!(parse_progress_line("[ 42%] Copying ubuntu.iso"), Some(0.42));
+        assert_eq!(parse_progress_line("[100%] Done!"), Some(1.0));
+        assert_eq!(parse_progress_line("Plain log line"), None);
+        assert_eq!(parse_progress_line("! stderr line"), None);
+
+        let mut state = GuiState::new();
+        state.flash_progress = Some(0.0);
+        state.update_flash_progress_from_line("[ 35%] Copying");
+        assert_eq!(state.flash_progress, Some(0.35));
+        // Never moves backwards on out-of-order/lower phase messages.
+        state.update_flash_progress_from_line("[ 10%] Phase");
+        assert_eq!(state.flash_progress, Some(0.35));
+        state.update_flash_progress_from_line("[100%] Done");
+        assert_eq!(state.flash_progress, Some(1.0));
+        state.finish_write("Flash completed.");
+        assert_eq!(state.flash_progress, None);
     }
 }

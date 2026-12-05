@@ -11,8 +11,9 @@ use rufix::options::{
 use rufix::rules::reconcile_config;
 use rufix::verify::{verify_partition_fs, verify_raw_prefix_sha256};
 use rufix::writer::{
-    build_format_plan, build_write_plan, execute_write, format_drive_only, partition_path,
-    save_drive_to_image, write_options_from_config, format_options_from_config,
+    build_format_plan, build_write_plan, execute_write_with_progress, format_drive_only,
+    format_options_from_config, partition_path, save_drive_to_image, write_options_from_config,
+    WriteProgress,
 };
 use rufix::wue::{generate_unattend_xml, wue_summary};
 use std::io::{self, Write};
@@ -651,9 +652,54 @@ fn run_write_job(
     }
     rufix::bios_boot::preflight(rufix::writer::bios_boot_plan(&opts, Some(report)))?;
     confirm_destructive(&dev, yes, dry_run)?;
-    execute_write(&opts, Some(report))?;
+    let mut last_pct: f64 = 0.0;
+    execute_write_with_progress(&opts, Some(report), &mut |event| {
+        match event {
+            WriteProgress::Phase(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                let mapped = if lower.contains("unmount") {
+                    3.0
+                } else if lower.contains("clear") || lower.contains("wipe") {
+                    6.0
+                } else if lower.contains("partition") {
+                    10.0
+                } else if lower.contains("format") {
+                    16.0
+                } else if lower.contains("extract")
+                    || lower.contains("writing raw")
+                    || lower.contains("streaming")
+                {
+                    20.0
+                } else if lower.contains("split") {
+                    78.0
+                } else if lower.contains("boot")
+                    || lower.contains("unattend")
+                    || lower.contains("driver")
+                {
+                    88.0
+                } else if lower.contains("sync") || lower.contains("flush") {
+                    94.0
+                } else if lower.contains("verif") {
+                    97.0
+                } else {
+                    last_pct
+                };
+                if mapped > last_pct {
+                    last_pct = mapped;
+                }
+                println!("[{:3.0}%] {msg}", last_pct);
+            }
+            WriteProgress::Progress { fraction, detail } => {
+                let scaled = (20.0 + fraction.clamp(0.0, 1.0) * 68.0).max(last_pct);
+                last_pct = scaled;
+                println!("[{:3.0}%] {detail}", last_pct);
+            }
+        }
+        let _ = io::stdout().flush();
+    })?;
     if !dry_run {
-        println!("Done! {} is ready.", dev.path);
+        println!("[100%] Done! {} is ready.", dev.path);
+        let _ = io::stdout().flush();
     }
     Ok(())
 }
@@ -957,8 +1003,14 @@ fn main() -> Result<()> {
                 println!("  {}. {} — {}", i + 1, step.title, step.detail);
             }
             confirm_destructive(&dev, yes, dry_run)?;
+            if !dry_run {
+                println!("[ 10%] Formatting {}...", dev.path);
+                let _ = io::stdout().flush();
+            }
             format_drive_only(&opts)?;
             if verify && !dry_run {
+                println!("[ 85%] Verifying filesystem...");
+                let _ = io::stdout().flush();
                 let target_part = if cfg.partition_scheme == PartitionScheme::SuperFloppyDisk {
                     dev.path.clone()
                 } else {
@@ -972,7 +1024,8 @@ fn main() -> Result<()> {
                 }
             }
             if !dry_run {
-                println!("Done! {} is formatted.", dev.path);
+                println!("[100%] Done! {} is formatted.", dev.path);
+                let _ = io::stdout().flush();
             }
         }
 
@@ -1109,11 +1162,14 @@ fn main() -> Result<()> {
                 dry_run,
             };
             confirm_destructive(&dev, yes, dry_run)?;
-            rufix::ventoy::execute_ventoy_with_progress(&opts, &mut |event| match event {
-                rufix::writer::WriteProgress::Phase(msg) => println!("{msg}"),
-                rufix::writer::WriteProgress::Progress { fraction, detail } => {
-                    println!("[{:3.0}%] {detail}", fraction * 100.0);
+            rufix::ventoy::execute_ventoy_with_progress(&opts, &mut |event| {
+                match event {
+                    WriteProgress::Phase(msg) => println!("{msg}"),
+                    WriteProgress::Progress { fraction, detail } => {
+                        println!("[{:3.0}%] {detail}", fraction.clamp(0.0, 1.0) * 100.0);
+                    }
                 }
+                let _ = io::stdout().flush();
             })?;
         }
 

@@ -759,17 +759,28 @@ pub fn execute_ventoy_with_progress(
 
     ensure_root()?;
 
+    progress(WriteProgress::Progress {
+        fraction: 0.05,
+        detail: "Resolving latest Ventoy release".into(),
+    });
     let bundle = fetch_or_cached_ventoy(None, progress)?;
+    progress(WriteProgress::Progress {
+        fraction: 0.14,
+        detail: format!("Ventoy v{} verified", bundle.version),
+    });
 
     if !mounted_devices(&opts.device).is_empty() {
         progress(WriteProgress::Phase("Unmounting existing partitions".into()));
         unmount_child_partitions(&opts.device)?;
     }
 
-    progress(WriteProgress::Phase(format!(
-        "Flashing Ventoy v{} onto {}",
-        bundle.version, opts.device.path
-    )));
+    progress(WriteProgress::Progress {
+        fraction: 0.18,
+        detail: format!(
+            "Flashing Ventoy v{} onto {}",
+            bundle.version, opts.device.path
+        ),
+    });
     let script_args = ventoy2disk_args(opts);
     let mut child = Command::new(find_binary("sh"))
         .arg("Ventoy2Disk.sh")
@@ -804,6 +815,16 @@ pub fn execute_ventoy_with_progress(
     wait_for_partition_node(&part1, Duration::from_secs(10))?;
     wait_for_partition_node(&part2, Duration::from_secs(10))?;
 
+    let post_flash_frac = if validated_images.is_empty() && unattend_files.is_empty() {
+        0.85
+    } else {
+        0.28
+    };
+    progress(WriteProgress::Progress {
+        fraction: post_flash_frac,
+        detail: "Ventoy partitions ready".into(),
+    });
+
     if opts.filesystem != FileSystem::Exfat {
         let label = sanitize_volume_label(&opts.label, opts.filesystem);
         progress(WriteProgress::Phase(format!(
@@ -825,16 +846,28 @@ pub fn execute_ventoy_with_progress(
         let total_bytes: u64 = validated_images.iter().map(|(_, _, s)| *s).sum();
         let mut expected_hashes: Vec<(String, String)> = Vec::with_capacity(validated_images.len());
 
-        progress(WriteProgress::Phase(format!(
-            "Copying {} bootable image(s) to Ventoy partition",
-            validated_images.len()
-        )));
+        progress(WriteProgress::Progress {
+            fraction: 0.30,
+            detail: format!(
+                "Copying {} bootable image(s) to Ventoy partition",
+                validated_images.len()
+            ),
+        });
         mount_with_cleanup(&part1, opts.filesystem, |mount_dir| {
             let mut done = 0u64;
             for (src_path, file_name, size) in &validated_images {
                 let dst = mount_dir.join(file_name);
+                let mut scaled = |ev: WriteProgress| match ev {
+                    WriteProgress::Progress { fraction, detail } => {
+                        progress(WriteProgress::Progress {
+                            fraction: 0.30 + fraction.clamp(0.0, 1.0) * 0.52,
+                            detail,
+                        });
+                    }
+                    other => progress(other),
+                };
                 let digest =
-                    copy_and_hash(src_path, &dst, done, total_bytes, file_name, progress)?;
+                    copy_and_hash(src_path, &dst, done, total_bytes, file_name, &mut scaled)?;
                 done += *size;
                 expected_hashes.push((file_name.clone(), digest));
             }
@@ -877,9 +910,10 @@ pub fn execute_ventoy_with_progress(
 
         // Remount read-only (drops mount cache) and verify SHA-256 of every
         // copied image directly from the Ventoy partition.
-        progress(WriteProgress::Phase(
-            "Verifying SHA-256 integrity of copied images".into(),
-        ));
+        progress(WriteProgress::Progress {
+            fraction: 0.84,
+            detail: "Verifying SHA-256 integrity of copied images".into(),
+        });
         let verify_dir = std::env::temp_dir().join(format!(
             "rufix-ventoy-verify-{}",
             std::process::id()
@@ -890,13 +924,16 @@ pub fn execute_ventoy_with_progress(
             Err(e)
         } else {
             let mut inner_res = Ok(());
-            for (file_name, expected_sha) in &expected_hashes {
+            let total_verify = expected_hashes.len().max(1);
+            for (idx, (file_name, expected_sha)) in expected_hashes.iter().enumerate() {
                 let target_file = verify_dir.join(file_name);
                 match sha256_file(&target_file) {
                     Ok(actual_sha) if actual_sha == *expected_sha => {
-                        progress(WriteProgress::Phase(format!(
-                            "Verified {file_name} (SHA-256 OK)"
-                        )));
+                        let frac = 0.84 + ((idx + 1) as f64 / total_verify as f64) * 0.11;
+                        progress(WriteProgress::Progress {
+                            fraction: frac,
+                            detail: format!("Verified {file_name} (SHA-256 OK)"),
+                        });
                     }
                     Ok(actual_sha) => {
                         inner_res = Err(anyhow::anyhow!(
@@ -917,9 +954,10 @@ pub fn execute_ventoy_with_progress(
         verify_res?;
     }
 
-    progress(WriteProgress::Phase(
-        "Verifying Ventoy partition filesystems".into(),
-    ));
+    progress(WriteProgress::Progress {
+        fraction: 0.96,
+        detail: "Verifying Ventoy partition filesystems".into(),
+    });
     let fs_report = verify_partition_fs(&part1, opts.filesystem)?;
     if !fs_report.passed {
         bail!(
@@ -937,10 +975,13 @@ pub fn execute_ventoy_with_progress(
         );
     }
 
-    progress(WriteProgress::Phase(format!(
-        "Ventoy v{} flashed and verified on {}",
-        bundle.version, opts.device.path
-    )));
+    progress(WriteProgress::Progress {
+        fraction: 1.0,
+        detail: format!(
+            "Ventoy v{} flashed and verified on {}",
+            bundle.version, opts.device.path
+        ),
+    });
     Ok(())
 }
 
