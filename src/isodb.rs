@@ -2,8 +2,8 @@
 //!
 //! Microsoft publishes a "Verify your download" table on each software-download
 //! page. Those values live in `data/windows-iso-sha256.json`, embedded at build
-//! time, so a downloaded or user-supplied ISO can be checked offline. The README
-//! ("Updating the checksum database") explains how to refresh the table.
+//! time, so a downloaded or user-supplied ISO can be checked offline. The docs
+//! (docs/downloads.md, "Updating the checksum database") explain how to refresh the table.
 
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
