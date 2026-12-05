@@ -1419,6 +1419,25 @@ impl RufixApp {
                 section = section.child(list);
             }
 
+            if self.state.ventoy_has_windows_iso() {
+                let drivers_label = cfg
+                    .drivers_dir
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "None".to_string());
+                section = section.child(path_override_row(
+                    "drivers-ventoy",
+                    "Windows drivers ($WinPEDriver$)",
+                    drivers_label,
+                    cfg.drivers_dir.is_some(),
+                    cx.listener(Self::choose_drivers_dir),
+                    cx.listener(Self::clear_drivers_dir),
+                ));
+                for note in self.state.ventoy_own_answer_notes() {
+                    section = section.child(components::muted_line(format!("Note: {note}")));
+                }
+            }
+
             if let Some(err) = &self.state.ventoy_image_error {
                 section = section.child(components::error_line(err.clone()));
             }
@@ -3733,6 +3752,7 @@ fn demo_iso_report(variant: Option<&str>) -> IsoReport {
             has_efi_boot: false,
             has_bios_boot: false,
             has_panther_unattend: false,
+            has_root_autounattend: false,
             has_wintogo: false,
             has_persistence: false,
             uses_casper: false,
@@ -3758,6 +3778,7 @@ fn demo_iso_report(variant: Option<&str>) -> IsoReport {
             has_efi_boot: true,
             has_bios_boot: true,
             has_panther_unattend: false,
+            has_root_autounattend: false,
             has_wintogo: false,
             has_persistence: true,
             uses_casper: true,
@@ -3783,6 +3804,7 @@ fn demo_iso_report(variant: Option<&str>) -> IsoReport {
             has_efi_boot: true,
             has_bios_boot: true,
             has_panther_unattend: false,
+            has_root_autounattend: false,
             has_wintogo: true,
             has_persistence: false,
             uses_casper: false,
