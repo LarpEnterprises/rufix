@@ -28,7 +28,7 @@ use rufix::options::{
 use rufix::ventoy::supported_extensions_display;
 
 use crate::components::{self, ButtonKind};
-use crate::state::{GuiState, WueOpenOrigin, SILENT_ACK_LABELS};
+use crate::state::{DownloadJob, DownloadUi, GuiState, OsChoice, WueOpenOrigin, SILENT_ACK_LABELS};
 use crate::theme;
 
 actions!(rufix_gui, [Quit]);
@@ -378,10 +378,51 @@ impl RufixApp {
     // -----------------------------------------------------------------
 
     fn open_download(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.download.modal_open = true;
+        self.state.download.open(false);
         window.focus(&self.modal_focus);
-        self.fetch_download_languages(cx);
         cx.notify();
+    }
+
+    fn open_ventoy_download(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.download.open(true);
+        window.focus(&self.modal_focus);
+        cx.notify();
+    }
+
+    /// Show an OS's options (and tick it in multi mode). Windows languages
+    /// are fetched only now, once the user has picked Windows.
+    fn focus_download_os(&mut self, choice: OsChoice, cx: &mut Context<Self>) {
+        if self.state.download.running {
+            return;
+        }
+        if self.state.download.focus(choice) {
+            self.fetch_download_languages(cx);
+        }
+        cx.notify();
+    }
+
+    fn choose_download_dir(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Save downloaded ISOs in".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(dir) = paths.into_iter().next() {
+                    this.update(cx, |view, cx| {
+                        if !view.state.download.running {
+                            view.state.push_log(format!("Downloads will be saved in {}", dir.display()));
+                            view.state.download.out_dir = dir;
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
     }
 
     /// Fetch the language list for the selected release/arch, unless it is
@@ -417,116 +458,170 @@ impl RufixApp {
         .detach();
     }
 
-    fn set_download_release(&mut self, release: Release, cx: &mut Context<Self>) {
-        self.state.download.set_release(release);
-        self.fetch_download_languages(cx);
-        cx.notify();
-    }
-
     fn set_download_arch(&mut self, arch: DlArch, cx: &mut Context<Self>) {
         self.state.download.set_arch(arch);
         self.fetch_download_languages(cx);
         cx.notify();
     }
 
-    /// Run the download on a worker thread (curl blocks) and poll its events,
-    /// like the privileged writer. The finished ISO becomes the selected image.
+    /// Run the queued downloads one after another on a worker thread (curl
+    /// blocks) and poll its events, like the privileged writer. One at a time
+    /// keeps Microsoft's request screening calm; a failed item does not stop
+    /// the rest. Finished files become the selected image, or join the Ventoy
+    /// image list when the queue was started from there.
     fn start_download(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(request) = self.state.download.request() else {
-            return;
-        };
         if !self.state.download.can_start() {
             return;
         }
+        let jobs = self.state.download.jobs();
         let cancel = self.state.download.start();
-        self.state.push_log(format!(
-            "Downloading Windows {} {} ({}) to {}",
-            request.release.number(),
-            request.arch.as_str(),
-            request.language.as_deref().unwrap_or("English"),
-            request.out_dir.display()
-        ));
+        let total = jobs.len();
         enum DlEvent {
+            Begin(usize, String),
             Phase(String),
-            Progress(f64, String),
-            Done(anyhow::Result<dl::Verified>),
+            Progress(usize, f64, String),
+            Finished(String, Result<(PathBuf, String), String>),
+            AllDone,
         }
         let (sender, receiver) = mpsc::channel::<DlEvent>();
         std::thread::spawn(move || {
-            let progress_sender = sender.clone();
-            let result = dl::download_windows(&request, Some(&cancel), &mut |event| {
-                let _ = progress_sender.send(match event {
-                    rufix::writer::WriteProgress::Phase(msg) => DlEvent::Phase(msg),
-                    rufix::writer::WriteProgress::Progress { fraction, detail } => DlEvent::Progress(fraction, detail),
-                });
-            });
-            let _ = sender.send(DlEvent::Done(result));
-        });
-
-        cx.spawn(async move |this, cx| loop {
-            Timer::after(Duration::from_millis(200)).await;
-            let mut events = Vec::new();
-            while let Ok(event) = receiver.try_recv() {
-                events.push(event);
-            }
-            let mut finished = false;
-            let updated = this.update(cx, |view, cx| {
-                for event in events {
-                    match event {
-                        DlEvent::Phase(msg) => {
-                            view.state.download.detail = msg.clone();
-                            view.state.push_log(msg);
+            for (index, job) in jobs.into_iter().enumerate() {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let label = job.label();
+                let _ = sender.send(DlEvent::Begin(index, label.clone()));
+                let progress_sender = sender.clone();
+                let mut on_progress = |event: rufix::writer::WriteProgress| {
+                    let _ = progress_sender.send(match event {
+                        rufix::writer::WriteProgress::Phase(msg) => DlEvent::Phase(msg),
+                        rufix::writer::WriteProgress::Progress { fraction, detail } => {
+                            DlEvent::Progress(index, fraction, detail)
                         }
-                        DlEvent::Progress(fraction, detail) => {
-                            view.state.download.fraction = fraction as f32;
-                            view.state.download.detail = detail.clone();
-                            view.state.status_message = format!("Downloading ISO… {detail}");
-                        }
-                        DlEvent::Done(Ok(verified)) => {
-                            finished = true;
+                    });
+                };
+                let result = match &job {
+                    DownloadJob::Windows(request) => {
+                        dl::download_windows(request, Some(&cancel), &mut on_progress).map(|verified| {
                             let verdict = match &verified.official {
                                 Some(entry) => format!("matches official {}", entry.label()),
                                 None => "not in database".to_string(),
                             };
-                            view.state.push_log(format!("SHA-256 {} ({verdict})", verified.sha256));
-                            view.state.status_message = format!("Downloaded {}", verified.path.display());
-                            view.state.download.finish(None);
-                            if !view.demo_mode {
-                                send_notification(
-                                    "Rufix — Download Complete",
-                                    format!("Saved {}", verified.path.display()),
-                                    Urgency::Normal,
+                            let note = format!("SHA-256 {} ({verdict})", verified.sha256);
+                            (verified.path, note)
+                        })
+                    }
+                    DownloadJob::Linux { distro, edition, out_dir } => {
+                        rufix::distros::download_linux(distro, edition, out_dir, Some(&cancel), &mut on_progress).map(
+                            |done| {
+                                let note = format!(
+                                    "{} {} matches the published value",
+                                    done.checksum.algorithm(),
+                                    done.checksum.hex()
                                 );
+                                (done.path, note)
+                            },
+                        )
+                    }
+                };
+                let _ = sender.send(DlEvent::Finished(label, result.map_err(|e| format!("{e:#}"))));
+            }
+            let _ = sender.send(DlEvent::AllDone);
+        });
+
+        self.state.push_log(format!(
+            "Downloading {total} ISO{} to {}",
+            if total == 1 { "" } else { "s" },
+            self.state.download.out_dir.display()
+        ));
+        cx.spawn(async move |this, cx| {
+            let mut failures: Vec<String> = Vec::new();
+            let mut saved: Vec<PathBuf> = Vec::new();
+            let mut current = String::new();
+            loop {
+                Timer::after(Duration::from_millis(200)).await;
+                let mut events = Vec::new();
+                while let Ok(event) = receiver.try_recv() {
+                    events.push(event);
+                }
+                let mut finished = false;
+                let updated = this.update(cx, |view, cx| {
+                    for event in events {
+                        match event {
+                            DlEvent::Begin(index, label) => {
+                                current = if total > 1 {
+                                    format!("{} of {total}: {label}", index + 1)
+                                } else {
+                                    label.clone()
+                                };
+                                view.state.download.fraction = index as f32 / total as f32;
+                                view.state.download.detail = current.clone();
+                                view.state.push_log(format!("Downloading {label}"));
                             }
-                            if view.state.is_running {
-                                view.state.push_log(format!(
-                                    "Downloaded {}; select it when the current write finishes.",
-                                    verified.path.display()
-                                ));
-                            } else {
-                                view.load_image(verified.path, cx);
+                            DlEvent::Phase(msg) => {
+                                view.state.download.detail = format!("{current} — {msg}");
+                                view.state.push_log(msg);
                             }
-                        }
-                        DlEvent::Done(Err(error)) => {
-                            finished = true;
-                            let message = format!("{error:#}");
-                            view.state.push_log(format!("Download failed: {message}"));
-                            view.state.status_message = "ISO download failed — see log.".to_string();
-                            if !view.demo_mode {
-                                send_notification(
-                                    "Rufix — Download Failed",
-                                    message.clone(),
-                                    Urgency::Critical,
-                                );
+                            DlEvent::Progress(index, fraction, detail) => {
+                                view.state.download.fraction = (index as f32 + fraction as f32) / total as f32;
+                                view.state.download.detail = format!("{current} — {detail}");
+                                view.state.status_message = format!("Downloading ISO… {current} {detail}");
                             }
-                            view.state.download.finish(Some(message));
+                            DlEvent::Finished(label, Ok((path, note))) => {
+                                view.state.push_log(format!("{label}: {note}"));
+                                view.state.push_log(format!("Saved {}", path.display()));
+                                if view.state.download.for_ventoy {
+                                    view.state.add_ventoy_images(vec![path.clone()]);
+                                }
+                                saved.push(path);
+                            }
+                            DlEvent::Finished(label, Err(message)) => {
+                                view.state.push_log(format!("{label} failed: {message}"));
+                                failures.push(format!("{label}: {message}"));
+                            }
+                            DlEvent::AllDone => {
+                                finished = true;
+                                let error = (!failures.is_empty()).then(|| failures.join("\n"));
+                                let for_ventoy = view.state.download.for_ventoy;
+                                view.state.download.finish(error.clone());
+                                view.state.status_message = match (&error, saved.len()) {
+                                    (None, 1) => format!("Downloaded {}", saved[0].display()),
+                                    (None, n) => format!("Downloaded {n} ISOs"),
+                                    (Some(_), _) => "ISO download failed — see log.".to_string(),
+                                };
+                                if !view.demo_mode {
+                                    match &error {
+                                        None => send_notification(
+                                            "Rufix — Download Complete",
+                                            view.state.status_message.clone(),
+                                            Urgency::Normal,
+                                        ),
+                                        Some(message) => send_notification(
+                                            "Rufix — Download Failed",
+                                            message.clone(),
+                                            Urgency::Critical,
+                                        ),
+                                    }
+                                }
+                                if !for_ventoy && saved.len() == 1 {
+                                    let path = saved[0].clone();
+                                    if view.state.is_running {
+                                        view.state.push_log(format!(
+                                            "Downloaded {}; select it when the current write finishes.",
+                                            path.display()
+                                        ));
+                                    } else {
+                                        view.load_image(path, cx);
+                                    }
+                                }
+                            }
                         }
                     }
+                    cx.notify();
+                });
+                if updated.is_err() || finished {
+                    break;
                 }
-                cx.notify();
-            });
-            if updated.is_err() || finished {
-                break;
             }
         })
         .detach();
@@ -1173,6 +1268,22 @@ impl RufixApp {
             self.state.set_qol_enhancements(true);
         }
 
+        if variant == Some("download") {
+            self.state.download.open(false);
+            self.state.download.focus(OsChoice::Linux("debian"));
+            self.state.download.set_edition("debian", "kde");
+        }
+
+        if variant == Some("ventoy-download") {
+            self.state.show_advanced_drive = true;
+            self.state.set_boot_selection(BootSelection::Ventoy);
+            self.state.download.open(true);
+            for distro in ["fedora", "cachyos", "pikaos"] {
+                self.state.download.focus(OsChoice::Linux(distro));
+            }
+            self.state.download.set_edition("pikaos", "Hyprland");
+        }
+
         self.state
             .push_log("Demo mode: seeded sample drives and image.".to_string());
         self.state
@@ -1392,6 +1503,13 @@ impl RufixApp {
                     cx.listener(Self::choose_ventoy_images),
                 ))
                 .child(components::button(
+                    "ventoy-download-images",
+                    "Download ISOs…",
+                    ButtonKind::Secondary,
+                    !self.state.is_running,
+                    cx.listener(Self::open_ventoy_download),
+                ))
+                .child(components::button(
                     "ventoy-clear-images",
                     "Clear",
                     ButtonKind::Ghost,
@@ -1406,7 +1524,7 @@ impl RufixApp {
 
             if cfg.ventoy_images.is_empty() {
                 section = section.child(components::empty_box(
-                    "Optional: add one or more .iso / .wim / .img / .vhd / .vhdx / .efi files to copy & verify right after flashing Ventoy.",
+                    "Optional: add one or more .iso / .wim / .img / .vhd / .vhdx / .efi files, or download Windows and Linux ISOs, to copy & verify right after flashing Ventoy.",
                 ));
             } else {
                 let mut list = div()
@@ -2951,65 +3069,170 @@ impl RufixApp {
     fn render_download_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = &self.state.download;
         let locked = ui.running;
-        let mut body = div().w_full().flex().flex_col().gap(px(theme::SPACE_2));
 
-        let mut releases = div().flex().flex_wrap().gap(px(theme::SPACE_1));
-        for (id, label, release) in [("dl-rel-11", "Windows 11", Release::Win11), ("dl-rel-10", "Windows 10 22H2", Release::Win10)] {
-            releases = releases.child(components::segmented(
-                id,
-                label,
-                ui.release == release,
-                cx.listener(move |view: &mut Self, _, _, cx| {
-                    if !view.state.download.running {
-                        view.set_download_release(release, cx);
-                    }
-                }),
-            ));
-        }
-        body = body.child(field("Release", releases));
-
-        let mut arches = div().flex().flex_wrap().gap(px(theme::SPACE_1));
-        for (id, label, arch) in [("dl-arch-x64", "x64", DlArch::X64), ("dl-arch-arm64", "Arm64", DlArch::Arm64)] {
-            if ui.release == Release::Win10 && arch == DlArch::Arm64 {
-                continue;
+        // Left: every OS, Windows first. Nothing is fetched until one is picked.
+        let mut list = div().w_full().flex().flex_col();
+        for (index, choice) in DownloadUi::all_choices().into_iter().enumerate() {
+            match (index, choice) {
+                (0, _) => list = list.child(components::list_group("Windows")),
+                (_, OsChoice::Linux(_)) if index == 2 => list = list.child(components::list_group("Linux")),
+                _ => {}
             }
-            arches = arches.child(components::segmented(
-                id,
-                label,
-                ui.arch == arch,
-                cx.listener(move |view: &mut Self, _, _, cx| {
-                    if !view.state.download.running {
-                        view.set_download_arch(arch, cx);
+            let note = match choice {
+                OsChoice::Windows(_) => "Official ISO from Microsoft".to_string(),
+                OsChoice::Linux(id) => {
+                    let d = rufix::distros::find(id);
+                    let blurb = d.map_or("", |d| d.blurb).to_string();
+                    match d {
+                        Some(d) if d.editions.len() > 1 && ui.is_picked(choice) => {
+                            let ed = ui.edition_for(id);
+                            let ed = d.editions.iter().find(|e| e.id == ed).map_or(ed, |e| e.name);
+                            format!("{blurb} · {ed}")
+                        }
+                        _ => blurb,
                     }
-                }),
+                }
+            };
+            list = list.child(components::os_row(
+                SharedString::new(format!("dl-os-{index}")),
+                choice.name(),
+                note,
+                ui.focused == Some(choice),
+                ui.multi.then(|| ui.is_picked(choice)),
+                cx.listener(move |view: &mut Self, _, _, cx| view.focus_download_os(choice, cx)),
             ));
         }
-        body = body.child(field("Architecture", arches));
+        let list = components::list_frame(div().id("dl-os-list").h(px(330.0)).overflow_y_scroll().child(list))
+            .w(px(260.0))
+            .flex_none();
 
-        if ui.languages_loading {
-            body = body.child(components::muted_line("Asking Microsoft for the language list…"));
-        } else if !ui.languages.is_empty() {
-            let mut langs = div().flex().flex_wrap().gap(px(theme::SPACE_1));
-            for sku in &ui.languages {
-                let language = sku.language.clone();
-                langs = langs.child(components::segmented(
-                    SharedString::new(format!("dl-lang-{}", sku.id)),
-                    sku.localized_language.clone(),
-                    ui.language.as_deref() == Some(sku.language.as_str()),
-                    cx.listener(move |view: &mut Self, _, _, cx| {
-                        if !view.state.download.running {
-                            view.state.download.language = Some(language.clone());
-                            cx.notify();
-                        }
-                    }),
+        // Right: the picked OS's options.
+        let mut options = div().flex_1().min_w_0().flex().flex_col().gap(px(theme::SPACE_3));
+        match ui.focused {
+            None => {
+                options = options.child(components::empty_box(if ui.multi {
+                    "Tick one or more operating systems on the left. Each one is downloaded in turn and added to the Ventoy drive's images."
+                } else {
+                    "Pick an operating system on the left to see its options. Nothing is looked up until you do."
+                }));
+            }
+            Some(OsChoice::Windows(release)) => {
+                let mut arches = div().flex().flex_wrap().gap(px(theme::SPACE_1));
+                for (id, label, arch) in [("dl-arch-x64", "x64", DlArch::X64), ("dl-arch-arm64", "Arm64", DlArch::Arm64)] {
+                    if release == Release::Win10 && arch == DlArch::Arm64 {
+                        continue;
+                    }
+                    arches = arches.child(components::segmented(
+                        id,
+                        label,
+                        ui.arch == arch,
+                        cx.listener(move |view: &mut Self, _, _, cx| {
+                            if !view.state.download.running {
+                                view.set_download_arch(arch, cx);
+                            }
+                        }),
+                    ));
+                }
+                options = options.child(field("Architecture", arches));
+                if ui.languages_loading {
+                    options = options.child(components::muted_line("Asking Microsoft for the language list…"));
+                } else if !ui.languages.is_empty() {
+                    let mut langs = div().flex().flex_wrap().gap(px(theme::SPACE_1));
+                    for sku in &ui.languages {
+                        let language = sku.language.clone();
+                        langs = langs.child(components::segmented(
+                            SharedString::new(format!("dl-lang-{}", sku.id)),
+                            sku.localized_language.clone(),
+                            ui.language.as_deref() == Some(sku.language.as_str()),
+                            cx.listener(move |view: &mut Self, _, _, cx| {
+                                if !view.state.download.running {
+                                    view.state.download.language = Some(language.clone());
+                                    cx.notify();
+                                }
+                            }),
+                        ));
+                    }
+                    options = options.child(field(
+                        "Language",
+                        div().id("dl-langs").max_h(px(200.0)).overflow_y_scroll().child(langs),
+                    ));
+                }
+                options = options.child(components::muted_line(
+                    "Checked against the official SHA-256 table bundled with Rufix. Microsoft sometimes refuses automated requests; then download from its page in a browser and select the file.",
                 ));
             }
-            body = body.child(field(
-                "Language",
-                div().id("dl-langs").max_h(px(180.0)).overflow_y_scroll().child(langs),
+            Some(OsChoice::Linux(id)) => {
+                if let Some(d) = rufix::distros::find(id) {
+                    if d.editions.len() > 1 {
+                        let mut eds = div().flex().flex_wrap().gap(px(theme::SPACE_1));
+                        let current = ui.edition_for(id);
+                        for (i, e) in d.editions.iter().enumerate() {
+                            let edition = e.id;
+                            let distro = d.id;
+                            eds = eds.child(components::segmented(
+                                SharedString::new(format!("dl-ed-{id}-{i}")),
+                                e.name,
+                                current == e.id,
+                                cx.listener(move |view: &mut Self, _, _, cx| {
+                                    if !view.state.download.running {
+                                        view.state.download.set_edition(distro, edition);
+                                        cx.notify();
+                                    }
+                                }),
+                            ));
+                        }
+                        options = options.child(field("Edition", eds));
+                    }
+                    let check = if d.id == "pikaos" {
+                        "PikaOS only publishes MD5 checksums, so the file is checked with MD5."
+                    } else {
+                        "The file is checked against the SHA-256 the project publishes."
+                    };
+                    options = options
+                        .child(components::kv_row("Release", d.blurb, false))
+                        .child(components::kv_row("Project", d.homepage, true))
+                        .child(components::muted_line(format!(
+                            "Rufix looks up the newest {} ISO when the download starts. {check}",
+                            d.name
+                        )));
+                }
+            }
+        }
+
+        let mut body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(theme::SPACE_3))
+            .child(div().w_full().flex().gap(px(theme::SPACE_3)).child(list).child(options));
+
+        if ui.multi {
+            let picked: Vec<String> = ui.jobs().iter().map(|j| j.label()).collect();
+            body = body.child(components::kv_row(
+                &format!("Selected ({})", ui.picked.len()),
+                if ui.picked.is_empty() { "nothing yet".to_string() } else { picked.join(", ") },
+                false,
             ));
         }
-        body = body.child(components::kv_row("Save to", ui.out_dir.display().to_string(), true));
+        body = body.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(theme::SPACE_2))
+                .child(div().flex_1().min_w_0().child(components::kv_row(
+                    "Save to",
+                    ui.out_dir.display().to_string(),
+                    true,
+                )))
+                .child(components::button(
+                    "dl-dir",
+                    "Change…",
+                    ButtonKind::Secondary,
+                    !locked,
+                    cx.listener(Self::choose_download_dir),
+                )),
+        );
 
         if ui.running || ui.fraction > 0.0 {
             body = body.child(
@@ -3024,13 +3247,13 @@ impl RufixApp {
             body = body.child(components::muted_line(ui.detail.clone()));
         }
         if let Some(error) = &ui.error {
-            body = body.child(components::error_line(error.clone()));
+            for line in error.lines() {
+                body = body.child(components::error_line(line.to_string()));
+            }
         }
-        body = body.child(components::muted_line(
-            "Downloads come straight from Microsoft and are checked against the official SHA-256 table bundled with Rufix. Microsoft sometimes refuses automated requests; then download from its page in a browser and select the file.",
-        ));
 
         let mut footer = div().flex().justify_end().gap(px(theme::SPACE_2));
+        let windows_focused = matches!(ui.focused, Some(OsChoice::Windows(_)));
         if locked {
             footer = footer.child(components::button(
                 "dl-cancel",
@@ -3042,7 +3265,7 @@ impl RufixApp {
                     cx.notify();
                 }),
             ));
-        } else if ui.error.is_some() && ui.languages.is_empty() {
+        } else if windows_focused && ui.error.is_some() && ui.languages.is_empty() {
             footer = footer.child(components::button(
                 "dl-retry",
                 "Retry",
@@ -3054,6 +3277,8 @@ impl RufixApp {
                 }),
             ));
         }
+        let count = ui.selection().len();
+        let start_label = if ui.multi && count > 1 { format!("Download {count}") } else { "Download".to_string() };
         footer = footer
             .child(components::button(
                 "dl-close",
@@ -3067,17 +3292,22 @@ impl RufixApp {
             ))
             .child(components::button(
                 "dl-start",
-                "Download",
+                start_label,
                 ButtonKind::Primary,
                 ui.can_start(),
                 cx.listener(Self::start_download),
             ));
 
+        let (title, subtitle) = if ui.multi {
+            ("Download ISOs for Ventoy", "Pick several; each is verified and added to the Ventoy images")
+        } else {
+            ("Download ISO", "Windows from Microsoft or Linux from each project, verified after download")
+        };
         modal_shell(
-            640.0,
+            820.0,
             false,
-            "Download Windows ISO",
-            "Official ISOs from Microsoft, verified against bundled SHA-256 values",
+            title,
+            subtitle,
             body,
             footer,
             &self.modal_focus,
