@@ -217,6 +217,20 @@ sudo ./target/debug/rufix verify --part /dev/sdX1 --fs fat32
 
 # 8. Save a USB drive to a raw .img backup with fsync
 sudo ./target/debug/rufix save-image --device /dev/sdX --output usb-backup.img
+
+# 9. Save a job's settings to a .rufix.json file, then repeat it on any drive
+cargo run -- write --iso /path/to/Win11.iso --device /dev/sdX --create-local-account \
+  --username Admin --bypass-online-account --dry-run --save-config win11.rufix.json
+cargo run -- config show win11.rufix.json
+sudo ./target/debug/rufix apply --config win11.rufix.json --device /dev/sdY
+```
+
+### Saved Settings (`.rufix.json`)
+
+Every option of a job (boot selection, image or Ventoy images, layout, label, advanced options, drivers folder and Windows setup options) can be saved to a `.rufix.json` file and loaded again: **Save settings** / **Load settings** in the app, or `--save-config`, `rufix apply --config` and `rufix wue --config` on the command line. A file never stores the target drive, dry-run, or the silent-install wipe confirmation, so a file someone sends you can't choose a drive or pre-approve erasing a disk; `rufix apply` asks for `--device` (and `--confirm-silent-wipe` when needed) every time. Options missing from a file take their defaults, so older and hand-written files still load; a file from a newer Rufix with a higher `rufix-config` format number is refused.
+
+```json
+{ "rufix-config": 1, "written-by": "rufix 0.4.0", "config": { "boot-selection": "ventoy", "ventoy-images": ["/isos/Win11.iso"], "wue": { "create-local-account": true, "local-username": "Admin" } } }
 ```
 
 ### Windows ISO Download & Checksum Database

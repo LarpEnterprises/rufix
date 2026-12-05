@@ -573,6 +573,44 @@ impl GuiState {
         self.status_message = format!("Loaded {name}");
     }
 
+    /// Replace every setting with one loaded from a `.rufix.json` file. The
+    /// selected drive stays selected (config files never name one). Returns
+    /// the image to inspect, if the file names one; attach the result with
+    /// [`Self::attach_loaded_iso_report`] so the loaded layout is kept.
+    pub fn apply_loaded_config(
+        &mut self,
+        mut cfg: rufix::options::RufusJobConfig,
+        source: &Path,
+    ) -> Option<PathBuf> {
+        cfg.device_path = self.config.device_path.clone();
+        let images = std::mem::take(&mut cfg.ventoy_images);
+        self.config = cfg;
+        self.iso_report = None;
+        self.iso_error = None;
+        self.checksums = None;
+        self.silent_ack = [false; 3];
+        self.ventoy_windows_images.clear();
+        self.add_ventoy_images(images);
+        self.reconcile();
+        self.push_log(format!("Loaded settings from {}", source.display()));
+        self.status_message = format!(
+            "Loaded settings from {}",
+            source.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+        );
+        (self.config.boot_selection == BootSelection::DiskOrIsoImage)
+            .then(|| self.config.iso_path.clone())
+            .flatten()
+    }
+
+    /// Attach the inspection of a loaded config's image without replacing the
+    /// loaded layout by the image's recommendations.
+    pub fn attach_loaded_iso_report(&mut self, report: IsoReport) {
+        self.xml_arch = report.detected_arch;
+        self.checksums = report.checksums.clone();
+        self.iso_report = Some(report);
+        self.reconcile();
+    }
+
     pub fn set_iso_error(&mut self, message: impl Into<String>) {
         let msg = message.into();
         self.iso_error = Some(msg.clone());
@@ -2038,6 +2076,29 @@ mod tests {
             .any(|w| w[0] == "--image" && w[1] == iso.display().to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loading_a_config_keeps_the_selected_drive() {
+        let mut state = GuiState::new();
+        state.refresh_devices(vec![usb_dev("/dev/sdb", 32)]);
+        let selected = state.config.device_path.clone();
+        assert!(!selected.is_empty());
+        let mut cfg = rufix::options::RufusJobConfig {
+            device_path: "/dev/sda".into(),
+            boot_selection: BootSelection::Ventoy,
+            volume_label: "FROMFILE".into(),
+            ..Default::default()
+        };
+        cfg.wue.create_local_account = true;
+        cfg.wue.local_username = "user".into();
+        state.silent_ack = [true; 3];
+        let to_inspect = state.apply_loaded_config(cfg, Path::new("/tmp/job.rufix.json"));
+        assert_eq!(to_inspect, None);
+        assert_eq!(state.config.device_path, selected);
+        assert!(state.is_ventoy());
+        assert!(state.config.wue.create_local_account);
+        assert_eq!(state.silent_ack, [false; 3]);
     }
 
     fn ventoy_state_with_iso(tag: &str, windows: bool) -> (GuiState, PathBuf) {
