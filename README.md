@@ -248,10 +248,12 @@ finished file is hashed and checked against `data/windows-iso-sha256.json`. If t
 release, language, arch and build match a bundled entry and the hash differs, the file
 is renamed to `<name>.bad` and the command fails. The downloader refuses to run as root.
 
-Microsoft screens the download-link request and often refuses automated clients
-(`Sentinel` rejection, message code 715-123130), depending on network, IP or VPN use.
-Rufix does not try to get around that screening. When the request is refused, it says
-so. You can then download from the page in your browser. Either copy the link into
+Before asking for links, Rufix registers its session with Microsoft's screening the
+same way the download page's script does, and it sends the page as `Referer` on the
+link request. Microsoft still scores each network: one that made too many lookups
+(or some VPNs and proxies) is refused for a while, browsers included (`Sentinel`
+rejection, message code 715-123130). Rufix doesn't retry a refusal. It says so, and
+you can download from the page in your browser. Either copy the link into
 `rufix download windows --url <link>` (resume + verification), or select the ISO and use
 `rufix inspect --hash` or the GUI's `#` button, which report
 `matches official …` / `not in database`.

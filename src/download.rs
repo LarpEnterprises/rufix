@@ -2,16 +2,26 @@
 //!
 //! Behaviour (clean-room, written from observing the public pages):
 //!
+//! 0. The page registers its session ID with Microsoft's fraud screening
+//!    before any API call: its script loads
+//!    `https://ov-df.microsoft.com/mdt.js?instanceId=...&session_id=<id>`,
+//!    whose reply names a URL that the browser then opens with `&mdt=<epoch
+//!    ms>&rticks=<n>` appended. Rufix makes the same two requests (plus the
+//!    `vlscppe.microsoft.com/tags` session-profiling call), using the same
+//!    session ID for the API calls that follow.
 //! 1. The edition ID comes from the `<select id="product-edition">` on
 //!    `https://www.microsoft.com/en-us/software-download/windows11` (x64) or
 //!    `/windows11arm64`. The windows10 page no longer has the dropdown, so
 //!    Windows 10 22H2 uses its known edition ID.
 //! 2. `getskuinformationbyproductedition` lists one SKU per language.
 //! 3. `GetProductDownloadLinksBySku` returns time-limited links per architecture.
+//!    It is sent with the page as `Referer`, like the page does. Microsoft
+//!    sometimes answers either call with an empty reply; those are retried.
 //!
-//! Microsoft runs bot screening ("Sentinel") on the links call and often turns
-//! away scripted clients. Rufix does not try to get past it. When Microsoft
-//! refuses, the error tells the user to download from the page in a browser.
+//! Microsoft also scores requests by network ("Sentinel"), and a network that
+//! made too many lookups is refused for a while, browsers included. Rufix does
+//! not retry those refusals. The error tells the user to download from the
+//! page in a browser.
 //! They can then hand the link to `--url` (resumable download plus checksum
 //! check) or verify the file with `rufix inspect --hash`.
 //!
@@ -29,6 +39,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub const API_BASE: &str = "https://www.microsoft.com/software-download-connector/api";
 /// The `profile` value the software-download page sends with every API call.
 const PROFILE: &str = "606624d44113";
+/// The fraud-screening `instanceId` in the page's session script.
+const DFP_INSTANCE: &str = "560dc9f3-1aa5-4a2f-b63c-9e18f8d0e175";
+/// The session-profiling `org_id` for the software-download pages.
+const VLSCPPE_ORG: &str = "y6jn8c31";
+/// Attempts for an API call that comes back empty, and the pause between them.
+const EMPTY_REPLY_ATTEMPTS: u32 = 3;
+const EMPTY_REPLY_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
 const USER_AGENT: &str = concat!("Rufix/", env!("CARGO_PKG_VERSION"), " (+https://github.com/LarpEnterprises/rufix)");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,9 +349,17 @@ fn curl() -> PathBuf {
 
 /// GET `url` and return the body (small API/page responses only).
 fn http_get(url: &str) -> Result<String> {
-    let output = Command::new(curl())
-        .args(["--silent", "--show-error", "--fail", "--location", "--proto", "=https"])
-        .args(["--max-time", "60", "--retry", "2", "--user-agent", USER_AGENT])
+    http_get_with_referer(url, None)
+}
+
+fn http_get_with_referer(url: &str, referer: Option<&str>) -> Result<String> {
+    let mut cmd = Command::new(curl());
+    cmd.args(["--silent", "--show-error", "--fail", "--location", "--proto", "=https"])
+        .args(["--max-time", "60", "--retry", "2", "--user-agent", USER_AGENT]);
+    if let Some(referer) = referer {
+        cmd.args(["--referer", referer]);
+    }
+    let output = cmd
         .arg(url)
         .stdin(Stdio::null())
         .output()
@@ -353,6 +378,71 @@ fn http_get(url: &str) -> Result<String> {
 pub fn new_session_id() -> Result<String> {
     let id = std::fs::read_to_string("/proc/sys/kernel/random/uuid").context("cannot read /proc/sys/kernel/random/uuid")?;
     Ok(id.trim().to_string())
+}
+
+/// The URL the browser opens after loading `mdt.js`: the reply's
+/// `window.dfp.url` with `&mdt=<now_ms>&rticks=<n>` appended. `None` when the
+/// reply doesn't look like the script the page loads, or names another host.
+pub fn dfp_reply_url(mdt_js: &str, now_ms: u128) -> Option<String> {
+    let start = mdt_js.find("url:\"")? + "url:\"".len();
+    let url = &mdt_js[start..];
+    let url = &url[..url.find('"')?];
+    if !url.starts_with("https://ov-df.microsoft.com/?") || url.contains(['\\', '<', ' ']) {
+        return None;
+    }
+    let after = &mdt_js[mdt_js.find("rticks=\"+")? + "rticks=\"+".len()..];
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    Some(format!("{url}&mdt={now_ms}&rticks={digits}"))
+}
+
+/// Register `session` with Microsoft's screening the way the download page
+/// does, so the API calls made with it are accepted.
+pub fn prepare_session(session: &str) -> Result<()> {
+    http_get(&format!("https://vlscppe.microsoft.com/tags?org_id={VLSCPPE_ORG}&session_id={session}"))?;
+    let script = http_get(&format!(
+        "https://ov-df.microsoft.com/mdt.js?instanceId={DFP_INSTANCE}&PageId=si&session_id={session}"
+    ))?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let reply = dfp_reply_url(&script, now_ms).with_context(|| {
+        format!(
+            "Microsoft's session script has changed and Rufix can't read it: {}",
+            snippet(&script)
+        )
+    })?;
+    http_get(&reply)?;
+    Ok(())
+}
+
+/// True when the API answered without an error but also without the
+/// `field` list. Microsoft does this now and then; asking again works.
+fn is_empty_reply(json: &str, field: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return false;
+    };
+    let has_errors = |v: Option<&serde_json::Value>| v.and_then(|e| e.as_array()).is_some_and(|e| !e.is_empty());
+    if has_errors(value.get("Errors")) || has_errors(value.pointer("/ValidationContainer/Errors")) {
+        return false;
+    }
+    value.get(field).and_then(|f| f.as_array()).is_none_or(|f| f.is_empty())
+}
+
+/// GET an API URL, asking again while the reply is empty.
+fn api_get(url: &str, field: &str, referer: Option<&str>) -> Result<String> {
+    let mut attempt = 1;
+    loop {
+        let body = http_get_with_referer(url, referer)?;
+        if attempt >= EMPTY_REPLY_ATTEMPTS || !is_empty_reply(&body, field) {
+            return Ok(body);
+        }
+        attempt += 1;
+        std::thread::sleep(EMPTY_REPLY_PAUSE);
+    }
 }
 
 fn api_url(action: &str, edition: &str, sku: &str, session: &str) -> String {
@@ -381,16 +471,20 @@ pub fn resolve_edition(release: Release, arch: Arch) -> Result<u32> {
     }
 }
 
-/// Languages (one SKU each) offered for `release`/`arch`.
+/// Languages (one SKU each) offered for `release`/`arch`. Registers
+/// `session` first; pass the same session to [`fetch_links`].
 pub fn list_skus(release: Release, arch: Arch, session: &str) -> Result<Vec<Sku>> {
     let edition = resolve_edition(release, arch)?;
-    let body = http_get(&api_url("getskuinformationbyproductedition", &edition.to_string(), "undefined", session))?;
+    prepare_session(session)?;
+    let url = api_url("getskuinformationbyproductedition", &edition.to_string(), "undefined", session);
+    let body = api_get(&url, "Skus", None)?;
     parse_skus(&body, page_url(release, arch))
 }
 
 /// Download links for one SKU (time-limited; Microsoft may refuse this call).
 pub fn fetch_links(release: Release, arch: Arch, sku: &Sku, session: &str) -> Result<Vec<DownloadLink>> {
-    let body = http_get(&api_url("GetProductDownloadLinksBySku", "undefined", &sku.id, session))?;
+    let url = api_url("GetProductDownloadLinksBySku", "undefined", &sku.id, session);
+    let body = api_get(&url, "ProductDownloadOptions", Some(page_url(release, arch)))?;
     parse_links(&body, page_url(release, arch))
 }
 
@@ -641,6 +735,32 @@ mod tests {
         let link = pick_link(&links, Arch::X64).unwrap();
         assert_eq!(link.file_name().as_deref(), Some("Win11_26H2_English_x64.iso"));
         assert!(pick_link(&links, Arch::Arm64).is_err());
+    }
+
+    #[test]
+    fn reads_the_session_script_reply() {
+        let script = fixture("ov-df-mdt.js");
+        let url = dfp_reply_url(&script, 1_700_000_000_123).unwrap();
+        assert_eq!(
+            url,
+            "https://ov-df.microsoft.com/?session_id=61b20d09-b07e-4e7f-9532-7dc68709b3f3\
+             &CustomerId=560dc9f3-1aa5-4a2f-b63c-9e18f8d0e175&PageId=si&w=8DF53127416513C\
+             &mdt=1700000000123&rticks=1796504283203"
+        );
+        assert_eq!(dfp_reply_url("<html>blocked</html>", 1), None);
+        let elsewhere = script.replace("https://ov-df.microsoft.com/", "https://example.invalid/");
+        assert_eq!(dfp_reply_url(&elsewhere, 1), None);
+        let no_ticks = script.replace("rticks=\"+", "rticks=\"");
+        assert_eq!(dfp_reply_url(&no_ticks, 1), None);
+    }
+
+    #[test]
+    fn empty_replies_are_told_apart_from_errors() {
+        assert!(is_empty_reply(r#"{"ValidationContainer":{"Errors":[]}}"#, "Skus"));
+        assert!(is_empty_reply(r#"{"Skus":[]}"#, "Skus"));
+        assert!(!is_empty_reply(&fixture("skus-win11-x64.json"), "Skus"));
+        assert!(!is_empty_reply(&fixture("error-sentinel-reject.json"), "ProductDownloadOptions"));
+        assert!(!is_empty_reply("<html>blocked</html>", "Skus"));
     }
 
     #[test]
