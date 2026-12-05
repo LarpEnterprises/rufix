@@ -1,0 +1,81 @@
+# Rufix boot menu theme for Ventoy, written by Rufix.
+# Light grey canvas, a sunken white list well and a black selection bar,
+# matching the Rufix desktop app. Uses only the font Ventoy already loads.
+
+title-text: ""
+desktop-color: "#f0f0f0"
+message-color: "#111111"
+message-bg-color: "#f0f0f0"
+
++ label {
+  left = 15%
+  top = 9%
+  width = 70%
+  height = 24
+  align = "left"
+  color = "#111111"
+  text = "RUFIX  ·  bootable drive"
+}
+
++ label {
+  left = 15%
+  top = 9%+26
+  width = 70%
+  height = 20
+  align = "left"
+  color = "#555555"
+  text = "Pick an image and press Enter."
+}
+
++ label {
+  left = 15%
+  top = 9%
+  width = 70%
+  height = 24
+  align = "right"
+  color = "#555555"
+  text = "larpenterprises.github.io"
+}
+
++ boot_menu {
+  left = 15%
+  top = 18%
+  width = 70%
+  height = 62%
+
+  menu_pixmap_style = "menu_*.png"
+  item_color = "#111111"
+  selected_item_color = "#f0f0f0"
+  selected_item_pixmap_style = "select_*.png"
+
+  item_height = 28
+  item_padding = 8
+  item_spacing = 2
+  item_icon_space = 0
+
+  scrollbar = true
+  scrollbar_width = 6
+  scrollbar_thumb = "thumb_*.png"
+}
+
++ progress_bar {
+  id = "__timeout__"
+  left = 15%
+  top = 82%
+  width = 70%
+  height = 18
+  fg_color = "#111111"
+  bg_color = "#ffffff"
+  border_color = "#808080"
+  text_color = "#808080"
+  text = "@TIMEOUT_NOTIFICATION_SHORT@"
+}
+
+# Ventoy fills these placeholders with its hotkey help and the boot modes
+# toggled by those hotkeys (memdisk, grub2, wimboot, ...).
++ label { left = 15% top = 88% width = 70% height = 20 align = "center" color = "#555555" text = "@VTOY_HOTKEY_TIP@" }
++ label { left = 15% top = 92% width = 17% height = 20 align = "left" color = "#b42318" text = "@VTOY_MEM_DISK@" }
++ label { left = 32% top = 92% width = 17% height = 20 align = "left" color = "#b42318" text = "@VTOY_ISO_RAW@" }
++ label { left = 49% top = 92% width = 17% height = 20 align = "left" color = "#b42318" text = "@VTOY_GRUB2_MODE@" }
++ label { left = 66% top = 92% width = 19% height = 20 align = "left" color = "#b42318" text = "@VTOY_WIMBOOT_MODE@" }
++ label { left = 15% top = 95% width = 70% height = 20 align = "left" color = "#b42318" text = "@VTOY_ISO_UEFI_DRV@" }

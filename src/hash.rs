@@ -84,6 +84,22 @@ pub fn compute_sha256(path: &Path) -> Result<String> {
     Ok(hex_encode(sha256.finalize()))
 }
 
+/// Compute only MD5 of `path` (for downloads whose publisher only lists MD5).
+pub fn compute_md5(path: &Path) -> Result<String> {
+    let mut file = File::open(path)
+        .with_context(|| format!("cannot open image {}", path.display()))?;
+    let mut md5 = Md5::new();
+    let mut buf = vec![0u8; HASH_CHUNK];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        md5.update(&buf[..n]);
+    }
+    Ok(hex_encode(md5.finalize()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

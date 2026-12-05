@@ -348,7 +348,7 @@ fn curl() -> PathBuf {
 }
 
 /// GET `url` and return the body (small API/page responses only).
-fn http_get(url: &str) -> Result<String> {
+pub(crate) fn http_get(url: &str) -> Result<String> {
     http_get_with_referer(url, None)
 }
 

@@ -559,3 +559,109 @@ pub fn list_frame(list: impl IntoElement) -> Div {
 pub fn modal_frame(content: impl IntoElement) -> Div {
     beveled(content, Bevel::Raised, 2.0)
 }
+
+/// One entry of the download modal's OS list: name and a short note. The
+/// focused entry carries the selection colours; `check` adds a tick box
+/// (multi-select) whose state is `checked`.
+pub fn os_row(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    note: impl Into<SharedString>,
+    focused: bool,
+    check: Option<bool>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let (background, name_color, note_color) = if focused {
+        (theme::selected_bg(), theme::selected_text(), theme::faded(theme::selected_text(), 0.72))
+    } else {
+        (transparent_black(), theme::text(), theme::muted())
+    };
+    let mut row = div()
+        .id(id)
+        .w_full()
+        .h(px(38.0))
+        .flex()
+        .items_center()
+        .border_b_1()
+        .border_color(theme::rule())
+        .bg(background)
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(div().flex_none().w(px(2.0)).h_full().bg(if focused { theme::selected_text() } else { transparent_black() }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .px(px(10.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div().w_full().flex().child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(theme::FONT_SANS)
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(theme::TEXT_BODY))
+                            .line_height(px(14.0))
+                            .text_color(name_color)
+                            .child(name.into()),
+                    ),
+                )
+                .child(
+                    div().w_full().flex().child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(theme::FONT_SANS)
+                            .text_size(px(theme::TEXT_LABEL))
+                            .line_height(px(13.0))
+                            .text_color(note_color)
+                            .child(note.into()),
+                    ),
+                ),
+        );
+    if let Some(checked) = check {
+        let mut inner = div()
+            .size(px(11.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if checked { theme::text() } else { theme::white() })
+            .font_family(theme::FONT_MONO)
+            .font_weight(FontWeight::BOLD)
+            .text_size(px(9.0))
+            .line_height(px(9.0))
+            .text_color(theme::inverse());
+        if checked {
+            inner = inner.child("x");
+        }
+        row = row.child(div().flex_none().pr(px(10.0)).child(beveled(inner, Bevel::Sunken, 1.0)));
+    }
+    if focused {
+        row
+    } else {
+        row.hover(|style| style.bg(theme::hover()))
+    }
+}
+
+/// A small muted group title inside a list well.
+pub fn list_group(title: &str) -> impl IntoElement {
+    div()
+        .w_full()
+        .px(px(10.0))
+        .pt(px(6.0))
+        .pb(px(3.0))
+        .border_b_1()
+        .border_color(theme::rule())
+        .bg(theme::canvas())
+        .font_family(theme::FONT_MONO)
+        .font_weight(FontWeight::BOLD)
+        .text_size(px(10.0))
+        .line_height(px(12.0))
+        .text_color(theme::muted())
+        .child(title.to_uppercase())
+}

@@ -482,6 +482,9 @@ enum Commands {
         /// Disable Secure Boot support (Ventoy2Disk.sh -S; enabled by default)
         #[arg(long)]
         no_secure_boot: bool,
+        /// Keep Ventoy's own boot menu look instead of the Rufix theme
+        #[arg(long)]
+        no_theme: bool,
         /// Bootable image (.iso, .wim, .img, .vhd, .vhdx, .efi) to copy & verify (repeatable)
         #[arg(long = "image")]
         images: Vec<PathBuf>,
@@ -499,7 +502,7 @@ enum Commands {
         #[arg(long)]
         yes: bool,
     },
-    /// Download an official ISO from Microsoft and check it against the bundled checksums
+    /// Download an official Windows ISO from Microsoft, or a Linux ISO from its project, and verify it
     Download {
         #[command(subcommand)]
         what: DownloadWhat,
@@ -514,6 +517,8 @@ enum Commands {
         #[command(subcommand)]
         action: BootFilesAction,
     },
+    /// Check whether a newer Rufix release exists (never downloads or installs anything)
+    CheckUpdate,
 }
 
 #[derive(Subcommand)]
@@ -576,6 +581,23 @@ enum DownloadWhat {
         /// Download this link (copied from Microsoft's page) instead of asking the API
         #[arg(long)]
         url: Option<String>,
+    },
+    /// Latest ISO of a Linux distribution, checked against the project's published checksum
+    Linux {
+        /// Distro id (see --list), e.g. fedora, ubuntu, debian, arch, cachyos, pikaos, mint, opensuse
+        distro: Option<String>,
+        /// Edition id (default: the distro's first edition)
+        #[arg(long)]
+        edition: Option<String>,
+        /// List distros and editions instead of downloading
+        #[arg(long)]
+        list: bool,
+        /// Only look up the ISO's link and checksum
+        #[arg(long)]
+        resolve: bool,
+        /// Download directory (default: current directory)
+        #[arg(long, default_value = ".")]
+        out: PathBuf,
     },
 }
 
@@ -1060,6 +1082,7 @@ fn main() -> Result<()> {
             fs,
             label,
             no_secure_boot,
+            no_theme,
             images,
             wue,
             drivers,
@@ -1079,6 +1102,7 @@ fn main() -> Result<()> {
                 filesystem: fs.into(),
                 label,
                 secure_boot: !no_secure_boot,
+                theme: !no_theme,
                 images,
                 wue: wue.any_active().then_some(wue),
                 drivers_dir: drivers,
@@ -1122,6 +1146,7 @@ fn main() -> Result<()> {
                         filesystem: cfg.file_system,
                         label: cfg.volume_label.clone(),
                         secure_boot: cfg.ventoy_secure_boot,
+                        theme: cfg.ventoy_theme,
                         images: cfg.ventoy_images.clone(),
                         wue,
                         drivers_dir: cfg.drivers_dir.clone(),
@@ -1184,15 +1209,82 @@ fn main() -> Result<()> {
         Commands::BootFiles { action } => run_boot_files(action)?,
 
         Commands::Download { what } => run_download(what)?,
+
+        Commands::CheckUpdate => {
+            use rufix::update;
+            println!("Rufix {}", update::CURRENT_VERSION);
+            if update::disabled() {
+                println!("Update checks are turned off (RUFIX_NO_UPDATE_CHECK).");
+            } else {
+                match update::check()? {
+                    Some(u) => println!("Rufix {} is available: {}", u.version, u.url),
+                    None => println!("You have the latest release."),
+                }
+            }
+            println!("Project: {}", update::PROJECT_URL);
+        }
     }
 
+    Ok(())
+}
+
+fn cli_progress() -> impl FnMut(rufix::writer::WriteProgress) {
+    use rufix::writer::WriteProgress;
+    let mut last_len = 0;
+    move |event| match event {
+        WriteProgress::Phase(msg) => {
+            if last_len > 0 {
+                eprintln!();
+                last_len = 0;
+            }
+            eprintln!("{msg}");
+        }
+        WriteProgress::Progress { detail, fraction } => {
+            eprint!("\r  {detail:<8}");
+            last_len = detail.len();
+            if fraction >= 1.0 {
+                eprintln!();
+                last_len = 0;
+            }
+        }
+    }
+}
+
+fn run_linux_download(distro: Option<String>, edition: Option<String>, list: bool, resolve: bool, out: PathBuf) -> Result<()> {
+    use rufix::distros;
+    if list || distro.is_none() {
+        for d in distros::catalog() {
+            let editions: Vec<String> = d.editions.iter().map(|e| format!("{} ({})", e.id, e.name)).collect();
+            println!("{:<10} {:<20} {}", d.id, d.name, editions.join(", "));
+        }
+        return Ok(());
+    }
+    let distro = distro.unwrap_or_default();
+    let d = distros::find(&distro).with_context(|| format!("unknown distro `{distro}`; see `rufix download linux --list`"))?;
+    let edition = edition.unwrap_or_else(|| d.editions[0].id.to_string());
+    if resolve {
+        let r = distros::resolve(d.id, &edition)?;
+        println!("File:     {}", r.file_name);
+        println!("URL:      {}", r.url);
+        println!("{:<9} {}", format!("{}:", r.checksum.algorithm()), r.checksum.hex());
+        return Ok(());
+    }
+    let mut progress = cli_progress();
+    let done = distros::download_linux(d.id, &edition, &out, None, &mut progress)?;
+    println!("Saved:    {}", done.path.display());
+    println!("Verified: {} {} matches the published value", done.checksum.algorithm(), done.checksum.hex());
     Ok(())
 }
 
 fn run_download(what: DownloadWhat) -> Result<()> {
     use rufix::download::{self, Arch, DownloadRequest, Release};
     use rufix::writer::WriteProgress;
-    let DownloadWhat::Windows { release, lang, arch, list, out, url } = what;
+    let (release, lang, arch, list, out, url) = match what {
+        DownloadWhat::Windows { release, lang, arch, list, out, url } => (release, lang, arch, list, out, url),
+        DownloadWhat::Linux { distro, edition, list, resolve, out } => {
+            return run_linux_download(distro, edition, list, resolve, out)
+        }
+    };
     let release = Release::parse(&release)?;
     let arch = Arch::parse(&arch)?;
     if list {

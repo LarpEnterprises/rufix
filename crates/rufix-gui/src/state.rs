@@ -445,6 +445,10 @@ impl GuiState {
             .then(|| self.config.wue.clone())
     }
 
+    pub fn set_ventoy_theme(&mut self, enabled: bool) {
+        self.config.ventoy_theme = enabled;
+    }
+
     pub fn set_ventoy_secure_boot(&mut self, enabled: bool) {
         self.config.ventoy_secure_boot = enabled;
     }
@@ -1099,6 +1103,7 @@ impl GuiState {
                     filesystem: self.config.file_system,
                     label: self.config.volume_label.clone(),
                     secure_boot: self.config.ventoy_secure_boot,
+                    theme: self.config.ventoy_theme,
                     images: self.config.ventoy_images.clone(),
                     wue: self.ventoy_wue(),
                     drivers_dir: self.ventoy_drivers_dir(),
@@ -1335,6 +1340,9 @@ impl GuiState {
             ]);
             if !self.config.ventoy_secure_boot {
                 args.push("--no-secure-boot".into());
+            }
+            if !self.config.ventoy_theme {
+                args.push("--no-theme".into());
             }
             for img in &self.config.ventoy_images {
                 args.extend(["--image".into(), img.display().to_string()]);
@@ -1629,10 +1637,69 @@ fn append_wue_args(cfg: &RufusJobConfig, args: &mut Vec<String>) {
     }
 }
 
-/// State of the "Download Windows ISO" modal.
+/// An operating system the download modal offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsChoice {
+    Windows(Release),
+    /// A `rufix::distros` id.
+    Linux(&'static str),
+}
+
+impl OsChoice {
+    pub fn name(&self) -> String {
+        match self {
+            OsChoice::Windows(Release::Win11) => "Windows 11".into(),
+            OsChoice::Windows(Release::Win10) => "Windows 10 22H2".into(),
+            OsChoice::Linux(id) => rufix::distros::find(id).map_or_else(|| id.to_string(), |d| d.name.to_string()),
+        }
+    }
+}
+
+/// One queued download.
+#[derive(Debug, Clone)]
+pub enum DownloadJob {
+    Windows(DownloadRequest),
+    Linux { distro: &'static str, edition: &'static str, out_dir: PathBuf },
+}
+
+impl DownloadJob {
+    pub fn label(&self) -> String {
+        match self {
+            DownloadJob::Windows(r) => format!(
+                "Windows {} {} ({})",
+                r.release.number(),
+                r.arch.as_str(),
+                r.language.as_deref().unwrap_or("English")
+            ),
+            DownloadJob::Linux { distro, edition, .. } => {
+                let d = rufix::distros::find(distro);
+                let name = d.map_or(*distro, |d| d.name);
+                let ed = d
+                    .and_then(|d| d.editions.iter().find(|e| e.id == *edition))
+                    .map_or(*edition, |e| e.name);
+                if d.is_some_and(|d| d.editions.len() > 1) {
+                    format!("{name} {ed}")
+                } else {
+                    name.to_string()
+                }
+            }
+        }
+    }
+}
+
+/// State of the "Download ISO" modal.
 #[derive(Debug, Clone)]
 pub struct DownloadUi {
     pub modal_open: bool,
+    /// Opened from the Ventoy image list: several OSes can be ticked and
+    /// finished files are added to the Ventoy images.
+    pub multi: bool,
+    /// The OS whose options are shown. Nothing is fetched until one is picked.
+    pub focused: Option<OsChoice>,
+    /// Ticked OSes in multi mode, in the order they were ticked.
+    pub picked: Vec<OsChoice>,
+    /// Chosen edition per distro (absent: the distro's first edition).
+    pub linux_editions: Vec<(&'static str, &'static str)>,
     pub release: Release,
     pub arch: DlArch,
     /// Languages for the current release/arch, once fetched.
@@ -1644,6 +1711,8 @@ pub struct DownloadUi {
     pub language: Option<String>,
     pub out_dir: PathBuf,
     pub running: bool,
+    /// Started for the Ventoy image list (fixed when the queue starts).
+    pub for_ventoy: bool,
     pub fraction: f32,
     pub detail: String,
     pub error: Option<String>,
@@ -1656,6 +1725,10 @@ impl Default for DownloadUi {
         let downloads = home.join("Downloads");
         Self {
             modal_open: false,
+            multi: false,
+            focused: None,
+            picked: Vec::new(),
+            linux_editions: Vec::new(),
             release: Release::Win11,
             arch: DlArch::X64,
             languages: Vec::new(),
@@ -1664,6 +1737,7 @@ impl Default for DownloadUi {
             language: None,
             out_dir: if downloads.is_dir() { downloads } else { home },
             running: false,
+            for_ventoy: false,
             fraction: 0.0,
             detail: String::new(),
             error: None,
@@ -1673,6 +1747,67 @@ impl Default for DownloadUi {
 }
 
 impl DownloadUi {
+    /// Every OS in display order: Windows first, then the Linux catalog.
+    pub fn all_choices() -> Vec<OsChoice> {
+        let mut out = vec![OsChoice::Windows(Release::Win11), OsChoice::Windows(Release::Win10)];
+        out.extend(rufix::distros::catalog().iter().map(|d| OsChoice::Linux(d.id)));
+        out
+    }
+
+    pub fn open(&mut self, multi: bool) {
+        self.modal_open = true;
+        if !self.running {
+            self.multi = multi;
+            if multi != self.for_ventoy || !multi {
+                self.picked.clear();
+            }
+            self.error = None;
+        }
+    }
+
+    /// Show `choice`'s options. In multi mode this also ticks or unticks it.
+    /// Returns true when a Windows language list should be fetched.
+    pub fn focus(&mut self, choice: OsChoice) -> bool {
+        if self.multi {
+            if let Some(i) = self.picked.iter().position(|c| *c == choice) {
+                if self.focused == Some(choice) {
+                    self.picked.remove(i);
+                }
+            } else {
+                self.picked.push(choice);
+            }
+        }
+        self.focused = Some(choice);
+        self.error = None;
+        if let OsChoice::Windows(release) = choice {
+            self.set_release(release);
+            return true;
+        }
+        false
+    }
+
+    pub fn is_picked(&self, choice: OsChoice) -> bool {
+        if self.multi {
+            self.picked.contains(&choice)
+        } else {
+            self.focused == Some(choice)
+        }
+    }
+
+    pub fn edition_for(&self, distro: &str) -> &'static str {
+        self.linux_editions
+            .iter()
+            .find(|(d, _)| *d == distro)
+            .map(|(_, e)| *e)
+            .or_else(|| rufix::distros::find(distro).map(|d| d.editions[0].id))
+            .unwrap_or("")
+    }
+
+    pub fn set_edition(&mut self, distro: &'static str, edition: &'static str) {
+        self.linux_editions.retain(|(d, _)| *d != distro);
+        self.linux_editions.push((distro, edition));
+    }
+
     /// Windows 10 has no Arm64 ISO, so picking 10 forces x64.
     pub fn set_release(&mut self, release: Release) {
         if self.release != release {
@@ -1716,23 +1851,49 @@ impl DownloadUi {
         self.languages = skus;
     }
 
-    pub fn can_start(&self) -> bool {
-        !self.running && !self.languages_loading && self.language.is_some() && !self.languages.is_empty()
+    /// The OSes that would be downloaded.
+    pub fn selection(&self) -> Vec<OsChoice> {
+        if self.multi {
+            self.picked.clone()
+        } else {
+            self.focused.into_iter().collect()
+        }
     }
 
-    pub fn request(&self) -> Option<DownloadRequest> {
-        Some(DownloadRequest {
-            release: self.release,
-            arch: self.arch,
-            language: Some(self.language.clone()?),
-            out_dir: self.out_dir.clone(),
-            url: None,
-        })
+    pub fn jobs(&self) -> Vec<DownloadJob> {
+        self.selection()
+            .into_iter()
+            .filter_map(|choice| match choice {
+                OsChoice::Windows(release) => Some(DownloadJob::Windows(DownloadRequest {
+                    release,
+                    // Windows 10 has no Arm64 ISO.
+                    arch: if release == Release::Win10 { DlArch::X64 } else { self.arch },
+                    language: Some(self.language.clone()?),
+                    out_dir: self.out_dir.clone(),
+                    url: None,
+                })),
+                OsChoice::Linux(distro) => Some(DownloadJob::Linux {
+                    distro,
+                    edition: self.edition_for(distro),
+                    out_dir: self.out_dir.clone(),
+                }),
+            })
+            .collect()
+    }
+
+    pub fn can_start(&self) -> bool {
+        let selection = self.selection();
+        let needs_language = selection.iter().any(|c| matches!(c, OsChoice::Windows(_)));
+        !self.running
+            && !selection.is_empty()
+            && !(needs_language && (self.languages_loading || self.language.is_none()))
+            && self.jobs().len() == selection.len()
     }
 
     pub fn start(&mut self) -> Arc<AtomicBool> {
         let cancel = Arc::new(AtomicBool::new(false));
         self.running = true;
+        self.for_ventoy = self.multi;
         self.fraction = 0.0;
         self.detail = "Starting…".to_string();
         self.error = None;
@@ -1747,6 +1908,7 @@ impl DownloadUi {
         }
     }
 
+    /// The whole queue ended. Any error keeps the modal open.
     pub fn finish(&mut self, error: Option<String>) {
         self.running = false;
         self.cancel = None;
@@ -1754,6 +1916,7 @@ impl DownloadUi {
         if self.error.is_none() {
             self.fraction = 1.0;
             self.modal_open = false;
+            self.picked.clear();
         }
     }
 }
@@ -2046,9 +2209,11 @@ mod tests {
     }
 
     #[test]
-    fn download_ui_prefers_english_and_resets_on_release_change() {
+    fn download_ui_waits_for_an_os_and_prefers_english() {
         let mut dl = DownloadUi::default();
-        assert!(!dl.can_start());
+        dl.open(false);
+        assert!(dl.focused.is_none() && !dl.can_start(), "nothing is picked or fetched on open");
+        assert!(dl.focus(OsChoice::Windows(Release::Win11)), "picking Windows asks for languages");
         dl.set_languages(vec![sku("Arabic"), sku("English"), sku("German")]);
         assert_eq!(dl.language.as_deref(), Some("English"));
         assert!(dl.can_start());
@@ -2059,18 +2224,52 @@ mod tests {
         assert_eq!(dl.language.as_deref(), Some("German"));
 
         let generation = dl.languages_generation;
-        dl.set_release(Release::Win10);
+        dl.focus(OsChoice::Windows(Release::Win10));
         assert_eq!(dl.arch, DlArch::X64, "Windows 10 has no Arm64 ISO");
         assert!(dl.languages_generation > generation);
         dl.set_arch(DlArch::Arm64);
         assert_eq!(dl.arch, DlArch::X64);
+
+        // A Linux pick needs no language list and replaces the Windows pick.
+        assert!(!dl.focus(OsChoice::Linux("debian")));
+        assert_eq!(dl.selection(), vec![OsChoice::Linux("debian")]);
+        dl.set_edition("debian", "kde");
+        match &dl.jobs()[0] {
+            DownloadJob::Linux { distro, edition, .. } => assert_eq!((*distro, *edition), ("debian", "kde")),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(dl.jobs()[0].label(), "Debian Live KDE Plasma");
+    }
+
+    #[test]
+    fn download_ui_multi_select_for_ventoy() {
+        let mut dl = DownloadUi::default();
+        dl.open(true);
+        dl.focus(OsChoice::Linux("fedora"));
+        dl.focus(OsChoice::Linux("arch"));
+        dl.focus(OsChoice::Windows(Release::Win10));
+        assert_eq!(dl.selection().len(), 3);
+        assert!(!dl.can_start(), "Windows needs a language first");
+        dl.set_languages(vec![sku("English")]);
+        assert!(dl.can_start());
+        // Clicking the focused entry again unticks it; clicking another only focuses it first.
+        dl.focus(OsChoice::Windows(Release::Win10));
+        assert!(!dl.is_picked(OsChoice::Windows(Release::Win10)));
+        dl.focus(OsChoice::Linux("arch"));
+        assert!(dl.is_picked(OsChoice::Linux("arch")));
+        assert_eq!(dl.jobs().len(), 2);
+        dl.start();
+        assert!(dl.for_ventoy);
+        dl.finish(None);
+        assert!(!dl.modal_open && dl.picked.is_empty());
     }
 
     #[test]
     fn download_ui_start_cancel_finish() {
         let mut dl = DownloadUi::default();
+        dl.open(false);
+        dl.focus(OsChoice::Windows(Release::Win11));
         dl.set_languages(vec![sku("English")]);
-        dl.modal_open = true;
         let flag = dl.start();
         assert!(dl.running && !dl.can_start());
         dl.request_cancel();
@@ -2080,7 +2279,10 @@ mod tests {
         dl.start();
         dl.finish(None);
         assert!(!dl.modal_open);
-        assert_eq!(dl.request().unwrap().language.as_deref(), Some("English"));
+        match &dl.jobs()[0] {
+            DownloadJob::Windows(r) => assert_eq!(r.language.as_deref(), Some("English")),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]
@@ -2137,6 +2339,10 @@ mod tests {
         assert!(state.is_ventoy());
         assert_eq!(state.config.file_system, FileSystem::Exfat);
         assert_eq!(state.config.target_system, TargetSystem::BiosOrUefi);
+        assert_eq!(state.config.volume_label, "Ventoy");
+        state.set_boot_selection(BootSelection::DiskOrIsoImage);
+        assert_eq!(state.config.volume_label, "USB_KEY");
+        state.set_boot_selection(BootSelection::Ventoy);
         assert_eq!(state.config.volume_label, "Ventoy");
 
         state.add_ventoy_images(vec![iso.clone(), bad]);
