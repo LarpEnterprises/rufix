@@ -505,6 +505,15 @@ pub struct WindowsUserExperience {
     /// above (which must then be off).
     #[serde(default)]
     pub custom_unattend: Option<PathBuf>,
+    /// Name the installed PC (specialize pass). `None` lets Windows pick one.
+    #[serde(default)]
+    pub computer_name: Option<String>,
+    /// Commands run as SYSTEM during the specialize pass, in order.
+    #[serde(default)]
+    pub setup_commands: Vec<String>,
+    /// Commands run at the first sign-in, after Rufix's own, in order.
+    #[serde(default)]
+    pub first_logon_commands: Vec<String>,
 }
 
 fn default_edition_index() -> u32 {
@@ -532,6 +541,9 @@ impl Default for WindowsUserExperience {
             offline_internal_drives: false,
             force_s_mode: false,
             custom_unattend: None,
+            computer_name: None,
+            setup_commands: Vec::new(),
+            first_logon_commands: Vec::new(),
         }
     }
 }
@@ -552,6 +564,9 @@ impl WindowsUserExperience {
             || self.offline_internal_drives
             || self.force_s_mode
             || self.custom_unattend.is_some()
+            || self.computer_name.as_deref().is_some_and(|n| !n.trim().is_empty())
+            || !self.setup_commands.is_empty()
+            || !self.first_logon_commands.is_empty()
     }
 
     /// True when any built-in option (everything except a custom answer

@@ -51,6 +51,7 @@ pub struct RufixApp {
     state: GuiState,
     volume_focus: FocusHandle,
     wue_username_focus: FocusHandle,
+    wue_computer_focus: FocusHandle,
     wue_timezone_focus: FocusHandle,
     wue_locale_focus: FocusHandle,
     wue_keyboard_focus: FocusHandle,
@@ -73,6 +74,7 @@ impl RufixApp {
             state: GuiState::new(),
             volume_focus: cx.focus_handle(),
             wue_username_focus: cx.focus_handle(),
+            wue_computer_focus: cx.focus_handle(),
             wue_timezone_focus: cx.focus_handle(),
             wue_locale_focus: cx.focus_handle(),
             wue_keyboard_focus: cx.focus_handle(),
@@ -911,6 +913,19 @@ impl RufixApp {
     ) {
         if let Some(next) = handle_text_key(&self.state.config.wue.local_username, event) {
             self.state.set_local_username(&next);
+            cx.notify();
+        }
+    }
+
+    fn on_wue_computer_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.state.config.wue.computer_name.clone().unwrap_or_default();
+        if let Some(next) = handle_text_key(&current, event) {
+            self.state.set_computer_name(&next);
             cx.notify();
         }
     }
@@ -2143,6 +2158,33 @@ impl RufixApp {
                         this.child(components::error_line(message))
                     }),
             );
+        }
+
+        let computer_error = self.state.computer_name_error();
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(theme::SPACE_1))
+                .child(components::muted_line("Computer name (optional):"))
+                .child(text_input(
+                    SharedString::new(format!("{prefix}-computer-name")),
+                    &self.wue_computer_focus,
+                    self.wue_computer_focus.is_focused(window),
+                    wue.computer_name.as_deref().unwrap_or(""),
+                    "Let Windows choose (max 15: letters, digits, hyphens)",
+                    computer_error.is_some(),
+                    cx.listener(Self::on_wue_computer_key),
+                ))
+                .when_some(computer_error, |this, message| {
+                    this.child(components::error_line(message))
+                }),
+        );
+        for cmd in &wue.setup_commands {
+            body = body.child(components::muted_line(format!("Runs during setup: {cmd}")));
+        }
+        for cmd in &wue.first_logon_commands {
+            body = body.child(components::muted_line(format!("Runs at first sign-in: {cmd}")));
         }
 
         body = body.child(flag_row(
