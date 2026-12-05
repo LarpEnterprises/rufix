@@ -64,6 +64,8 @@ pub struct RufixApp {
     body_scroll: ScrollHandle,
     scrollbar_drag: Option<(f32, f32)>,
     _device_monitor: Option<BlockDeviceMonitor>,
+    /// A newer release, found by the startup update check.
+    update: Option<rufix::update::Update>,
 }
 
 impl RufixApp {
@@ -87,14 +89,40 @@ impl RufixApp {
             body_scroll: ScrollHandle::new(),
             scrollbar_drag: None,
             _device_monitor: None,
+            update: None,
         };
         if app.demo_mode {
             app.seed_demo(variant.as_deref());
         } else {
             app.spawn_device_scan(cx);
             app.start_usb_hotplug_monitor(cx);
+            app.spawn_update_check(cx);
         }
         app
+    }
+
+    /// Ask GitHub once, in the background, whether a newer release exists.
+    /// Only shows a notice; nothing is downloaded. Failures are just logged.
+    fn spawn_update_check(&mut self, cx: &mut Context<Self>) {
+        if rufix::update::disabled() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { rufix::update::check() }).await;
+            this.update(cx, |view, cx| {
+                match result {
+                    Ok(Some(update)) => {
+                        view.state.push_log(format!("Rufix {} is available: {}", update.version, update.url));
+                        view.update = Some(update);
+                    }
+                    Ok(None) => {}
+                    Err(error) => view.state.push_log(format!("Update check failed: {error:#}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn run() {
@@ -1268,6 +1296,13 @@ impl RufixApp {
             self.state.set_qol_enhancements(true);
         }
 
+        if variant == Some("update") {
+            self.update = Some(rufix::update::Update {
+                version: "0.4.0".into(),
+                url: format!("{}/tag/v0.4.0", rufix::update::RELEASES_URL),
+            });
+        }
+
         if variant == Some("download") {
             self.state.download.open(false);
             self.state.download.focus(OsChoice::Linux("debian"));
@@ -1320,7 +1355,44 @@ impl RufixApp {
                     .line_height(px(12.0))
                     .text_color(theme::muted())
                     .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+            )
+            .child(
+                div()
+                    .id("project-link")
+                    .flex_none()
+                    .font_family(theme::FONT_SANS)
+                    .text_size(px(10.0))
+                    .line_height(px(12.0))
+                    .text_color(theme::muted())
+                    .underline()
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(theme::text()))
+                    .on_click(|_, _, cx| cx.open_url(rufix::update::PROJECT_URL))
+                    .child(rufix::update::PROJECT_HOST),
             );
+        let brand = match &self.update {
+            Some(update) => {
+                let url = update.url.clone();
+                brand.child(
+                    div()
+                        .id("update-notice")
+                        .flex_none()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .bg(theme::text())
+                        .font_family(theme::FONT_SANS)
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(10.0))
+                        .line_height(px(12.0))
+                        .text_color(theme::inverse())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::primary_hover()))
+                        .on_click(move |_, _, cx| cx.open_url(&url))
+                        .child(format!("Update available: v{} →", update.version)),
+                )
+            }
+            None => brand,
+        };
 
         let controls = div()
             .flex()

@@ -306,6 +306,15 @@ a sunken white list and a black selection bar, like the app. It uses only the fo
 Ventoy already loads. Untick *Rufix boot menu theme* (or pass `rufix ventoy --no-theme`)
 to keep Ventoy's own look.
 
+### Update Check
+
+When the app starts it asks GitHub once, in the background, for the latest Rufix
+release. If it's newer than the running build, the top bar shows *Update available*,
+which opens the release page. Nothing is downloaded or installed. `rufix check-update`
+does the same from a terminal. Set `RUFIX_NO_UPDATE_CHECK=1` to turn the check off.
+The top bar and Rufix's Ventoy theme also show the project site,
+[larpenterprises.github.io](https://larpenterprises.github.io).
+
 ### Build an AppImage Locally
 
 Requires `appimagetool` (in `PATH` or via `APPIMAGETOOL=/path/to/appimagetool`):

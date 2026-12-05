@@ -21,6 +21,7 @@ pub mod payload;
 pub mod rules;
 pub mod standalone_boot;
 pub mod uefi_ntfs;
+pub mod update;
 pub mod ventoy;
 pub mod verify;
 pub mod wizard;

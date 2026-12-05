@@ -517,6 +517,8 @@ enum Commands {
         #[command(subcommand)]
         action: BootFilesAction,
     },
+    /// Check whether a newer Rufix release exists (never downloads or installs anything)
+    CheckUpdate,
 }
 
 #[derive(Subcommand)]
@@ -1207,6 +1209,20 @@ fn main() -> Result<()> {
         Commands::BootFiles { action } => run_boot_files(action)?,
 
         Commands::Download { what } => run_download(what)?,
+
+        Commands::CheckUpdate => {
+            use rufix::update;
+            println!("Rufix {}", update::CURRENT_VERSION);
+            if update::disabled() {
+                println!("Update checks are turned off (RUFIX_NO_UPDATE_CHECK).");
+            } else {
+                match update::check()? {
+                    Some(u) => println!("Rufix {} is available: {}", u.version, u.url),
+                    None => println!("You have the latest release."),
+                }
+            }
+            println!("Project: {}", update::PROJECT_URL);
+        }
     }
 
     Ok(())

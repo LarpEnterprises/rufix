@@ -27,6 +27,16 @@ message-bg-color: "#f0f0f0"
   text = "Pick an image and press Enter."
 }
 
++ label {
+  left = 15%
+  top = 9%
+  width = 70%
+  height = 24
+  align = "right"
+  color = "#555555"
+  text = "larpenterprises.github.io"
+}
+
 + boot_menu {
   left = 15%
   top = 18%
