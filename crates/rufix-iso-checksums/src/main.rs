@@ -127,7 +127,7 @@ fn run() -> Result<(), String> {
         _comment: "Official SHA-256 values Microsoft publishes under 'Verify your download' on \
                    https://www.microsoft.com/en-us/software-download/windows11 and /windows11arm64. \
                    Languages use the download API's LocalizedLanguage names. \
-                   Regenerate with `cargo run -p rufix-iso-checksums`; see README \
+                   Regenerate with `cargo run -p rufix-iso-checksums`; see docs/downloads.md \
                    'Updating the checksum database'.",
         entries,
     };
