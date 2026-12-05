@@ -198,6 +198,54 @@ pub fn generate_unattend_xml(
     wue: &WindowsUserExperience,
     arch: Architecture,
 ) -> Result<Option<String>> {
+    generate(wue, arch, false)
+}
+
+/// WUE options that cannot be applied to an image booted through Ventoy:
+/// - the CA 2023 bootloader swap edits files on the install media, and Ventoy
+///   boots the ISO untouched;
+/// - silent install renames Disk 1 partition 2, which on a Ventoy drive is
+///   the VTOYEFI partition, and wipes Disk 0.
+pub fn ventoy_unsupported_options(wue: &WindowsUserExperience) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if wue.use_ms2023_bootloaders {
+        out.push("Use 'Windows CA 2023' signed bootloaders");
+    }
+    if wue.silent_install {
+        out.push("Silently erase disk and install Windows");
+    }
+    out
+}
+
+/// Generate the answer file for Ventoy's `auto_install` plugin.
+///
+/// Ventoy hands the file to Windows Setup through
+/// `HKLM\System\Setup\UnattendFile`. Setup only accepts that file during
+/// WinPE if it has a `windowsPE` pass, and drops it entirely otherwise
+/// (setupact.log: "does not meet criteria"), taking the specialize and
+/// oobeSystem settings with it. So a `windowsPE` pass is always emitted here;
+/// when no option needs one, it holds only an empty product key, which Setup
+/// requires once it reads a `windowsPE` pass. Verified in a VM with
+/// Ventoy 1.1.19 and Windows 10 22H2.
+pub fn generate_ventoy_unattend_xml(
+    wue: &WindowsUserExperience,
+    arch: Architecture,
+) -> Result<Option<String>> {
+    let unsupported = ventoy_unsupported_options(wue);
+    if !unsupported.is_empty() {
+        anyhow::bail!(
+            "Not available in Ventoy mode: {}.",
+            unsupported.join(", ")
+        );
+    }
+    generate(wue, arch, true)
+}
+
+fn generate(
+    wue: &WindowsUserExperience,
+    arch: Architecture,
+    always_winpe: bool,
+) -> Result<Option<String>> {
     if !wue.any_active() {
         return Ok(None);
     }
@@ -347,6 +395,16 @@ pub fn generate_unattend_xml(
             let _ = writeln!(winpe, "      <UserLocale>{}</UserLocale>", escape_xml(&locale));
             winpe.push_str(COMPONENT_CLOSE);
         }
+    } else if always_winpe {
+        push_component_open(&mut winpe, "Microsoft-Windows-Setup", arch_name);
+        winpe.push_str(
+            "      <UserData>\n\
+             \x20       <ProductKey>\n\
+             \x20         <Key />\n\
+             \x20       </ProductKey>\n\
+             \x20     </UserData>\n",
+        );
+        winpe.push_str(COMPONENT_CLOSE);
     }
 
     // ---- specialize ------------------------------------------------------
@@ -597,6 +655,79 @@ mod tests {
         assert!(validate_and_sanitize_username("Administrator").is_err());
         assert!(validate_and_sanitize_username("ADMINISTRATEUR").is_err());
         assert!(validate_and_sanitize_username("   ").is_err());
+    }
+
+    /// The `windowsPE` pass of `xml`, or "" when there is none.
+    fn winpe_pass(xml: &str) -> &str {
+        let Some(start) = xml.find("<settings pass=\"windowsPE\">") else {
+            return "";
+        };
+        let end = xml[start..].find("</settings>").unwrap() + start;
+        &xml[start..end]
+    }
+
+    #[test]
+    fn ventoy_xml_always_has_one_winpe_setup_component_with_product_key() {
+        let mut local_only = WindowsUserExperience::default();
+        local_only.bypass_online_account = true;
+        local_only.create_local_account = true;
+        local_only.local_username = "gatetest".into();
+        local_only.disable_data_collection = true;
+        assert!(!needs_winpe_pass(&local_only));
+
+        let mut with_bypass = local_only.clone();
+        with_bypass.bypass_tpm_secureboot_ram = true;
+
+        for (wue, arch) in [
+            (&local_only, Architecture::Amd64),
+            (&local_only, Architecture::Arm64),
+            (&with_bypass, Architecture::Amd64),
+        ] {
+            let xml = generate_ventoy_unattend_xml(wue, arch).unwrap().unwrap();
+            let pe = winpe_pass(&xml);
+            assert_eq!(
+                pe.matches("name=\"Microsoft-Windows-Setup\"").count(),
+                1,
+                "{xml}"
+            );
+            assert_eq!(pe.matches("<ProductKey>").count(), 1, "{xml}");
+            assert!(pe.contains("<Key />"), "{xml}");
+            assert!(pe.contains(&format!("processorArchitecture=\"{}\"", arch.xml_name())));
+            // The rest of the answer file is the same as for a normal write.
+            assert!(xml.contains("<Name>gatetest</Name>"));
+            assert!(xml.contains("BypassNRO"));
+        }
+
+        // The minimal pass adds nothing beyond the product key.
+        let minimal = generate_ventoy_unattend_xml(&local_only, Architecture::Amd64)
+            .unwrap()
+            .unwrap();
+        assert!(!winpe_pass(&minimal).contains("AcceptEula"));
+        assert!(!winpe_pass(&minimal).contains("RunSynchronous"));
+    }
+
+    #[test]
+    fn normal_xml_keeps_winpe_pass_optional() {
+        let mut wue = WindowsUserExperience::default();
+        wue.create_local_account = true;
+        wue.local_username = "user".into();
+        let xml = generate_unattend_xml(&wue, Architecture::Amd64).unwrap().unwrap();
+        assert_eq!(winpe_pass(&xml), "");
+    }
+
+    #[test]
+    fn ventoy_xml_refuses_options_that_need_the_media_or_vtoyefi() {
+        let mut wue = WindowsUserExperience::default();
+        wue.use_ms2023_bootloaders = true;
+        assert!(generate_ventoy_unattend_xml(&wue, Architecture::Amd64).is_err());
+        let mut wue = WindowsUserExperience::default();
+        wue.silent_install = true;
+        assert!(generate_ventoy_unattend_xml(&wue, Architecture::Amd64).is_err());
+        assert_eq!(
+            generate_ventoy_unattend_xml(&WindowsUserExperience::default(), Architecture::Amd64)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

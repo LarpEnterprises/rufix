@@ -1615,6 +1615,7 @@ fn ramdisk_ventoy_flashes_and_verifies_random_iso() {
         label: "VENTOY_TST".into(),
         secure_boot: true,
         images: vec![iso_path.clone()],
+        wue: None,
         dry_run: false,
     };
 
@@ -1631,6 +1632,98 @@ fn ramdisk_ventoy_flashes_and_verifies_random_iso() {
     // Verify partition 2 (VTOYEFI) exists and is a valid FAT16 EFI partition.
     let part2 = disk.part(2);
     check_fs(&part2, FileSystem::Fat16);
+}
+
+fn local_account_wue() -> rufix::options::WindowsUserExperience {
+    let mut wue = rufix::options::WindowsUserExperience::default();
+    wue.bypass_online_account = true;
+    wue.create_local_account = true;
+    wue.local_username = "gatetest".into();
+    wue.disable_data_collection = true;
+    wue
+}
+
+/// Ventoy + a Windows ISO + Windows setup options: the answer file and
+/// ventoy.json land on partition 1, list only the Windows ISO, and carry the
+/// windowsPE pass that Windows Setup needs to accept the file under Ventoy.
+#[test]
+#[ignore]
+fn ramdisk_ventoy_writes_windows_answer_file() {
+    require_root!();
+    let work = RamDir::new();
+    let (win_iso, _) = make_windows_iso(&work.path);
+    let other_iso = work.path.join("random-live.iso");
+    std::fs::write(&other_iso, noise(MIB as usize, 41)).unwrap();
+
+    let disk = RamDisk::new(256 * MIB);
+    let opts = rufix::ventoy::VentoyOptions {
+        device: disk.device(),
+        scheme: PartitionScheme::Mbr,
+        filesystem: FileSystem::Exfat,
+        label: "VENTOY_TST".into(),
+        secure_boot: true,
+        images: vec![win_iso.clone(), other_iso.clone()],
+        wue: Some(local_account_wue()),
+        dry_run: false,
+    };
+    rufix::ventoy::execute_ventoy(&opts).expect("Ventoy flash with answer file failed");
+
+    let part1 = disk.part(1);
+    check_fs(&part1, FileSystem::Exfat);
+    let mounted = Mounted::new(&part1, FileSystem::Exfat, &work.path);
+    let json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(mounted.path.join("ventoy/ventoy.json")).unwrap(),
+    )
+    .expect("ventoy.json is not valid JSON");
+    let entries = json["auto_install"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "only the Windows ISO gets a template: {json}");
+    assert_eq!(entries[0]["image"], "/mock-windows.iso");
+    assert_eq!(entries[0]["template"][0], "/ventoy/script/rufix-amd64.xml");
+    assert_eq!(entries[0]["autosel"], 1);
+
+    let xml = std::fs::read_to_string(mounted.path.join("ventoy/script/rufix-amd64.xml")).unwrap();
+    assert!(xml.contains("<settings pass=\"windowsPE\">"), "{xml}");
+    assert!(xml.contains("<Key />"), "{xml}");
+    assert!(xml.contains("<Name>gatetest</Name>"), "{xml}");
+    assert!(xml.contains("BypassNRO"), "{xml}");
+    assert!(mounted.path.join("mock-windows.iso").is_file());
+    assert!(mounted.path.join("random-live.iso").is_file());
+    drop(mounted);
+    check_fs(&disk.part(2), FileSystem::Fat16);
+}
+
+/// Options Ventoy cannot apply, or WUE options with no Windows ISO queued,
+/// are refused before the disk is touched.
+#[test]
+#[ignore]
+fn ramdisk_ventoy_refuses_bad_windows_options_before_touching_disk() {
+    require_root!();
+    let work = RamDir::new();
+    let (win_iso, _) = make_windows_iso(&work.path);
+    let other_iso = work.path.join("random-live.iso");
+    std::fs::write(&other_iso, noise(MIB as usize, 42)).unwrap();
+    let disk = RamDisk::new(128 * MIB);
+    let marker = fill_marker(&disk);
+
+    let mut silent = local_account_wue();
+    silent.silent_install = true;
+    for (images, wue) in [
+        (vec![win_iso.clone()], silent),
+        (vec![other_iso.clone()], local_account_wue()),
+    ] {
+        let opts = rufix::ventoy::VentoyOptions {
+            device: disk.device(),
+            scheme: PartitionScheme::Mbr,
+            filesystem: FileSystem::Exfat,
+            label: "VENTOY_TST".into(),
+            secure_boot: true,
+            images,
+            wue: Some(wue),
+            dry_run: false,
+        };
+        assert!(rufix::ventoy::execute_ventoy(&opts).is_err());
+        assert_marker_intact(&disk, &marker);
+    }
 }
 
 #[test]
@@ -1677,6 +1770,7 @@ fn ramdisk_oversize_image_refused_before_touching_disk() {
         label: "Ventoy".into(),
         secure_boot: true,
         images: vec![big_iso],
+        wue: None,
         dry_run: false,
     };
     let v_err = rufix::ventoy::execute_ventoy(&ventoy_opts).unwrap_err();

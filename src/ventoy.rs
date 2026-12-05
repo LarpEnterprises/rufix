@@ -18,9 +18,13 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::devices::{format_bytes, refuse_system_device, BlockDevice};
-use crate::options::{ClusterSize, FileSystem, PartitionScheme};
+use crate::iso::inspect_iso;
+use crate::options::{
+    Architecture, ClusterSize, FileSystem, PartitionScheme, WindowsUserExperience,
+};
 use crate::rules::check_ventoy_images_fit_device;
 use crate::verify::verify_partition_fs;
+use crate::wue::generate_ventoy_unattend_xml;
 use crate::writer::{
     ensure_root, find_binary, format_partition, mount_partition, mount_with_cleanup,
     mounted_devices, partition_path, sanitize_volume_label, unmount_child_partitions,
@@ -46,7 +50,107 @@ pub struct VentoyOptions {
     pub secure_boot: bool,
     /// Bootable images to copy to the Ventoy data partition after installation.
     pub images: Vec<PathBuf>,
+    /// Windows setup options applied to every Windows ISO in `images` through
+    /// Ventoy's `auto_install` plugin. `None` (or no active option) writes no
+    /// answer file.
+    pub wue: Option<WindowsUserExperience>,
     pub dry_run: bool,
+}
+
+/// Seconds Ventoy's boot-time template menu waits before picking the Rufix
+/// answer file. The menu always offers "Boot without auto installation
+/// template", so the drive can still boot Windows Setup untouched (for
+/// "Repair your computer", say).
+pub const AUTO_INSTALL_TIMEOUT_SECS: u32 = 10;
+
+/// A queued image that Windows Setup will boot from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsImage {
+    /// File name at the root of the Ventoy partition.
+    pub file_name: String,
+    pub arch: Architecture,
+}
+
+/// Inspect the queued images and return the Windows ISOs with their
+/// architecture. Only `.iso` files are considered: Ventoy's `auto_install`
+/// plugin applies to ISOs.
+pub fn detect_windows_images(images: &[(PathBuf, String, u64)]) -> Vec<WindowsImage> {
+    images
+        .iter()
+        .filter(|(path, _, _)| {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("iso"))
+        })
+        .filter_map(|(path, name, _)| {
+            let report = inspect_iso(path, false).ok()?;
+            (report.is_windows_iso || report.has_wintogo).then(|| WindowsImage {
+                file_name: name.clone(),
+                arch: report.detected_arch,
+            })
+        })
+        .collect()
+}
+
+/// Path of the answer file for `arch`, relative to the Ventoy partition root.
+pub fn template_rel_path(arch: Architecture) -> String {
+    format!("ventoy/script/rufix-{}.xml", arch.xml_name())
+}
+
+/// Path of Ventoy's plugin configuration, relative to the partition root.
+pub const VENTOY_JSON_REL_PATH: &str = "ventoy/ventoy.json";
+
+/// Build `ventoy/ventoy.json`: one `auto_install` entry per Windows image,
+/// pointing at the answer file for its architecture. Paths are absolute from
+/// the partition root and case-sensitive, as Ventoy requires.
+pub fn build_ventoy_json(images: &[WindowsImage]) -> String {
+    let entries: Vec<serde_json::Value> = images
+        .iter()
+        .map(|img| {
+            serde_json::json!({
+                "image": format!("/{}", img.file_name),
+                "template": [format!("/{}", template_rel_path(img.arch))],
+                "autosel": 1,
+                "timeout": AUTO_INSTALL_TIMEOUT_SECS,
+            })
+        })
+        .collect();
+    let mut out = serde_json::to_string_pretty(&serde_json::json!({ "auto_install": entries }))
+        .expect("ventoy.json is plain JSON");
+    out.push('\n');
+    out
+}
+
+/// The files to write onto the Ventoy partition for `wue`: one answer file per
+/// architecture among `images`, plus `ventoy/ventoy.json`. Empty when no WUE
+/// option is active. Errors when an option is active but no queued image is a
+/// Windows ISO, or when an option cannot work under Ventoy.
+pub fn build_unattend_files(
+    wue: Option<&WindowsUserExperience>,
+    images: &[WindowsImage],
+) -> Result<Vec<(String, String)>> {
+    let Some(wue) = wue.filter(|w| w.any_active()) else {
+        return Ok(Vec::new());
+    };
+    if images.is_empty() {
+        bail!(
+            "Windows setup options are selected, but none of the queued images is a Windows ISO."
+        );
+    }
+    let mut files = Vec::new();
+    let mut arches: Vec<Architecture> = Vec::new();
+    for img in images {
+        if !arches.contains(&img.arch) {
+            arches.push(img.arch);
+        }
+    }
+    for arch in arches {
+        let xml = generate_ventoy_unattend_xml(wue, arch)?
+            .context("no answer file generated for the selected Windows setup options")?;
+        files.push((template_rel_path(arch), xml));
+    }
+    files.push((VENTOY_JSON_REL_PATH.to_string(), build_ventoy_json(images)));
+    Ok(files)
 }
 
 /// Extracted Ventoy release directory (cleaned up on drop when temporary).
@@ -425,6 +529,14 @@ pub fn build_ventoy_plan(opts: &VentoyOptions) -> Vec<WriteStep> {
             ),
         });
     }
+    if opts.wue.as_ref().is_some_and(|w| w.any_active()) {
+        steps.push(WriteStep {
+            title: "Write Windows answer file".into(),
+            detail: format!(
+                "Write ventoy/ventoy.json and ventoy/script/rufix-<arch>.xml so Windows ISOs offer the Rufix setup options at boot (default after {AUTO_INSTALL_TIMEOUT_SECS} s)"
+            ),
+        });
+    }
     steps.push(WriteStep {
         title: "Verify filesystem integrity".into(),
         detail: format!(
@@ -524,6 +636,16 @@ pub fn execute_ventoy_with_progress(
         .collect();
     check_ventoy_images_fit_device(&size_pairs, opts.device.size_bytes, opts.filesystem)?;
 
+    // Build the answer files before touching the disk, so a bad option or a
+    // queue with no Windows ISO fails without a write.
+    let unattend_files = if opts.wue.as_ref().is_some_and(|w| w.any_active()) {
+        progress(WriteProgress::Phase("Inspecting images for Windows ISOs".into()));
+        let windows_images = detect_windows_images(&validated_images);
+        build_unattend_files(opts.wue.as_ref(), &windows_images)?
+    } else {
+        Vec::new()
+    };
+
     let plan = build_ventoy_plan(opts);
     if opts.dry_run {
         println!("[DRY RUN] Planned Ventoy operations (no disk writes performed):");
@@ -597,7 +719,7 @@ pub fn execute_ventoy_with_progress(
         )?;
     }
 
-    if !validated_images.is_empty() {
+    if !validated_images.is_empty() || !unattend_files.is_empty() {
         let total_bytes: u64 = validated_images.iter().map(|(_, _, s)| *s).sum();
         let mut expected_hashes: Vec<(String, String)> = Vec::with_capacity(validated_images.len());
 
@@ -613,6 +735,25 @@ pub fn execute_ventoy_with_progress(
                     copy_and_hash(src_path, &dst, done, total_bytes, file_name, progress)?;
                 done += *size;
                 expected_hashes.push((file_name.clone(), digest));
+            }
+            if !unattend_files.is_empty() {
+                progress(WriteProgress::Phase("Writing Windows answer file".into()));
+            }
+            for (rel, contents) in &unattend_files {
+                let dst = mount_dir.join(rel);
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("failed to create {}", parent.display()))?;
+                }
+                let mut f = File::create(&dst)
+                    .with_context(|| format!("cannot create {}", dst.display()))?;
+                f.write_all(contents.as_bytes())?;
+                f.sync_all()?;
+                let digest: String = Sha256::digest(contents.as_bytes())
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                expected_hashes.push((rel.clone(), digest));
             }
             let _ = Command::new(find_binary("sync")).status();
             Ok(())
@@ -757,12 +898,112 @@ mod tests {
             label: "MY_VENTOY".into(),
             secure_boot: true,
             images: Vec::new(),
+            wue: None,
             dry_run: true,
         };
         assert_eq!(
             ventoy2disk_args(&opts),
             vec!["-I", "-g", "-s", "-L", "MY_VENTOY", "/dev/sdb"]
         );
+    }
+
+    fn local_account_wue() -> WindowsUserExperience {
+        let mut wue = WindowsUserExperience::default();
+        wue.bypass_online_account = true;
+        wue.create_local_account = true;
+        wue.local_username = "user".into();
+        wue
+    }
+
+    #[test]
+    fn ventoy_json_points_each_windows_iso_at_its_arch_template() {
+        let images = vec![
+            WindowsImage { file_name: "Win11_24H2.iso".into(), arch: Architecture::Amd64 },
+            WindowsImage { file_name: "Win11 ARM \"test\".iso".into(), arch: Architecture::Arm64 },
+        ];
+        let json: serde_json::Value = serde_json::from_str(&build_ventoy_json(&images)).unwrap();
+        let entries = json["auto_install"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["image"], "/Win11_24H2.iso");
+        assert_eq!(entries[0]["template"][0], "/ventoy/script/rufix-amd64.xml");
+        assert_eq!(entries[1]["image"], "/Win11 ARM \"test\".iso");
+        assert_eq!(entries[1]["template"][0], "/ventoy/script/rufix-arm64.xml");
+        for e in entries {
+            // autosel with a timeout keeps "boot without template" selectable.
+            assert_eq!(e["autosel"], 1);
+            assert_eq!(e["timeout"], AUTO_INSTALL_TIMEOUT_SECS);
+        }
+    }
+
+    #[test]
+    fn unattend_files_one_xml_per_arch_plus_ventoy_json() {
+        let wue = local_account_wue();
+        let images = vec![
+            WindowsImage { file_name: "a.iso".into(), arch: Architecture::Amd64 },
+            WindowsImage { file_name: "b.iso".into(), arch: Architecture::Amd64 },
+            WindowsImage { file_name: "c.iso".into(), arch: Architecture::Arm64 },
+        ];
+        let files = build_unattend_files(Some(&wue), &images).unwrap();
+        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "ventoy/script/rufix-amd64.xml",
+                "ventoy/script/rufix-arm64.xml",
+                "ventoy/ventoy.json"
+            ]
+        );
+        assert!(files[0].1.contains("processorArchitecture=\"amd64\""));
+        assert!(files[1].1.contains("processorArchitecture=\"arm64\""));
+        assert!(files[0].1.contains("<settings pass=\"windowsPE\">"));
+    }
+
+    #[test]
+    fn unattend_files_empty_without_options_and_errors_without_windows_iso() {
+        let images = vec![WindowsImage { file_name: "a.iso".into(), arch: Architecture::Amd64 }];
+        assert!(build_unattend_files(None, &images).unwrap().is_empty());
+        assert!(build_unattend_files(Some(&WindowsUserExperience::default()), &images)
+            .unwrap()
+            .is_empty());
+        assert!(build_unattend_files(Some(&local_account_wue()), &[]).is_err());
+        let mut silent = local_account_wue();
+        silent.silent_install = true;
+        assert!(build_unattend_files(Some(&silent), &images).is_err());
+    }
+
+    #[test]
+    fn plan_lists_answer_file_step_only_with_options() {
+        let dev = BlockDevice {
+            name: "sdb".into(),
+            path: "/dev/sdb".into(),
+            size_bytes: 32 * crate::options::GIB,
+            model: "USB".into(),
+            vendor: "Test".into(),
+            transport: "usb".into(),
+            removable: true,
+            is_usb: true,
+            sector_size: 512,
+            label: None,
+            read_only: false,
+            has_system_mount: false,
+            partitions: Vec::new(),
+        };
+        let mut opts = VentoyOptions {
+            device: dev,
+            scheme: PartitionScheme::Mbr,
+            filesystem: FileSystem::Exfat,
+            label: "Ventoy".into(),
+            secure_boot: true,
+            images: Vec::new(),
+            wue: None,
+            dry_run: true,
+        };
+        let has_step = |o: &VentoyOptions| {
+            build_ventoy_plan(o).iter().any(|s| s.title == "Write Windows answer file")
+        };
+        assert!(!has_step(&opts));
+        opts.wue = Some(local_account_wue());
+        assert!(has_step(&opts));
     }
 
     #[test]
