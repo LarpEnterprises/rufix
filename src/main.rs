@@ -217,6 +217,15 @@ struct WueArgs {
     /// autounattend.xml if it has a windowsPE pass, else in $OEM$\Panther)
     #[arg(long)]
     unattend_file: Option<PathBuf>,
+    /// Name the installed PC (15 characters max: letters, digits, hyphens)
+    #[arg(long)]
+    computer_name: Option<String>,
+    /// Command run as SYSTEM during setup (specialize pass); repeatable
+    #[arg(long = "setup-command")]
+    setup_commands: Vec<String>,
+    /// Command run at the first sign-in; repeatable
+    #[arg(long = "first-logon-command")]
+    first_logon_commands: Vec<String>,
 }
 
 impl WueArgs {
@@ -240,6 +249,9 @@ impl WueArgs {
             offline_internal_drives: self.offline_internal_drives,
             force_s_mode: self.force_s_mode,
             custom_unattend: self.unattend_file,
+            computer_name: self.computer_name,
+            setup_commands: self.setup_commands,
+            first_logon_commands: self.first_logon_commands,
         }
     }
 }

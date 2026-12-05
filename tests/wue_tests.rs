@@ -36,6 +36,9 @@ fn all_flags() -> WindowsUserExperience {
         offline_internal_drives: true,
         force_s_mode: true,
         custom_unattend: None,
+        computer_name: None,
+        setup_commands: Vec::new(),
+        first_logon_commands: Vec::new(),
     }
 }
 

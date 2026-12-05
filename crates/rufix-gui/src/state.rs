@@ -793,6 +793,15 @@ impl GuiState {
         self.reconcile();
     }
 
+    pub fn set_computer_name(&mut self, name: &str) {
+        self.config.wue.computer_name = (!name.is_empty()).then(|| name.to_string());
+    }
+
+    pub fn computer_name_error(&self) -> Option<String> {
+        let name = self.config.wue.computer_name.as_deref()?;
+        rufix::wue::validate_computer_name(name).err().map(|e| e.to_string())
+    }
+
     pub fn set_local_username(&mut self, username: &str) {
         self.config.wue.local_username = username.to_string();
         self.reconcile();
@@ -1043,6 +1052,9 @@ impl GuiState {
         }
         if let Some(err) = self.username_error() {
             return Some(format!("WUE local account error: {err}"));
+        }
+        if let Some(err) = self.computer_name_error() {
+            return Some(format!("Computer name: {err}"));
         }
         if self.config.wue.silent_install && !self.silent_ack_complete() {
             return Some(
@@ -1542,6 +1554,15 @@ fn append_wue_args(cfg: &RufusJobConfig, args: &mut Vec<String>) {
     if let Some(path) = &w.custom_unattend {
         args.extend(["--unattend-file".into(), path.display().to_string()]);
     }
+    if let Some(name) = w.computer_name.as_deref().filter(|n| !n.trim().is_empty()) {
+        args.extend(["--computer-name".into(), name.trim().to_string()]);
+    }
+    for cmd in &w.setup_commands {
+        args.extend(["--setup-command".into(), cmd.clone()]);
+    }
+    for cmd in &w.first_logon_commands {
+        args.extend(["--first-logon-command".into(), cmd.clone()]);
+    }
     if w.bypass_tpm_secureboot_ram {
         args.push("--bypass-tpm-secureboot-ram".into());
     }
@@ -1928,6 +1949,21 @@ mod tests {
         state.set_boot_selection(BootSelection::MsDos);
         assert!(state.start_block_reason().unwrap().contains("MS-DOS"));
         assert!(state.write_command_args("rufix").is_none());
+    }
+
+    #[test]
+    fn computer_name_is_checked_and_passed_to_the_cli() {
+        let mut state = GuiState::new();
+        state.refresh_devices(vec![usb_dev("/dev/sda", 32)]);
+        state.apply_iso_report(windows_iso(false, true));
+        state.set_computer_name("WORK-PC");
+        assert!(state.can_start(), "{:?}", state.start_block_reason());
+        let args = state.write_command_args("rufix").unwrap();
+        assert!(args.windows(2).any(|w| w == ["--computer-name", "WORK-PC"]));
+        state.set_computer_name("work pc");
+        assert!(state.start_block_reason().unwrap().starts_with("Computer name"));
+        state.set_computer_name("");
+        assert_eq!(state.config.wue.computer_name, None);
     }
 
     #[test]

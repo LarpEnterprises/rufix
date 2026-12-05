@@ -54,6 +54,25 @@ pub fn escape_xml(input: &str) -> String {
     out
 }
 
+/// Check a computer name against Windows' rules: at most 15 characters,
+/// letters, digits and hyphens only, not only digits. Returns it trimmed.
+pub fn validate_computer_name(raw: &str) -> Result<String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        anyhow::bail!("the computer name is empty");
+    }
+    if name.len() > 15 {
+        anyhow::bail!("the computer name '{name}' is longer than 15 characters");
+    }
+    if let Some(bad) = name.chars().find(|c| !(c.is_ascii_alphanumeric() || *c == '-')) {
+        anyhow::bail!("the computer name '{name}' contains '{bad}'; use letters, digits and hyphens");
+    }
+    if name.chars().all(|c| c.is_ascii_digit()) {
+        anyhow::bail!("the computer name '{name}' can't be only digits");
+    }
+    Ok(name.to_string())
+}
+
 /// Trim, reject reserved names and replace characters Windows forbids in a
 /// local account name with `_`.
 pub fn validate_and_sanitize_username(raw: &str) -> Result<String> {
@@ -509,6 +528,18 @@ fn generate(
                 .to_string(),
         );
     }
+    specialize_commands.extend(
+        wue.setup_commands
+            .iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty()),
+    );
+    if let Some(name) = wue.computer_name.as_deref().filter(|n| !n.trim().is_empty()) {
+        let name = validate_computer_name(name)?;
+        push_component_open(&mut specialize, "Microsoft-Windows-Shell-Setup", arch_name);
+        let _ = writeln!(specialize, "      <ComputerName>{}</ComputerName>", escape_xml(&name));
+        specialize.push_str(COMPONENT_CLOSE);
+    }
     if !specialize_commands.is_empty() {
         push_component_open(&mut specialize, "Microsoft-Windows-Deployment", arch_name);
         push_run_sync(&mut specialize, &specialize_commands);
@@ -565,6 +596,12 @@ fn generate(
                 .to_string(),
         );
     }
+    first_commands.extend(
+        wue.first_logon_commands
+            .iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty()),
+    );
     push_first_logon(&mut shell_body, &first_commands);
     if !shell_body.is_empty() {
         push_component_open(&mut oobe, "Microsoft-Windows-Shell-Setup", arch_name);
@@ -655,6 +692,15 @@ pub fn wue_summary(wue: &WindowsUserExperience) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(path) = &wue.custom_unattend {
         lines.push(format!("Use your own answer file: {}", path.display()));
+    }
+    if let Some(name) = wue.computer_name.as_deref().filter(|n| !n.trim().is_empty()) {
+        lines.push(format!("Name the PC '{}'", name.trim()));
+    }
+    for cmd in &wue.setup_commands {
+        lines.push(format!("Run during setup (as SYSTEM): {cmd}"));
+    }
+    for cmd in &wue.first_logon_commands {
+        lines.push(format!("Run at first sign-in: {cmd}"));
     }
     if wue.bypass_tpm_secureboot_ram {
         lines.push("Remove 4 GB+ RAM, Secure Boot and TPM 2.0 requirements".into());
@@ -875,6 +921,36 @@ mod tests {
         assert!(generate_unattend_xml(&wue, Architecture::Amd64).is_err());
         wue.custom_unattend = Some(std::path::PathBuf::from("/nonexistent/unattend.xml"));
         wue.create_local_account = false;
+        assert!(generate_unattend_xml(&wue, Architecture::Amd64).is_err());
+    }
+
+    #[test]
+    fn computer_name_rules() {
+        assert_eq!(validate_computer_name("  WORK-PC-01 ").unwrap(), "WORK-PC-01");
+        assert!(validate_computer_name("").is_err());
+        assert!(validate_computer_name("A-NAME-THAT-IS-TOO-LONG").is_err());
+        assert!(validate_computer_name("my pc").is_err());
+        assert!(validate_computer_name("pc_1").is_err());
+        assert!(validate_computer_name("12345").is_err());
+    }
+
+    #[test]
+    fn computer_name_and_custom_commands_land_in_the_right_passes() {
+        let mut wue = WindowsUserExperience::default();
+        wue.computer_name = Some("WORK-PC".into());
+        wue.setup_commands = vec!["reg add HKLM\\Software\\Test /v A /t REG_DWORD /d 1 /f".into()];
+        wue.first_logon_commands = vec!["cmd /c echo a&b > %TEMP%\\x.txt".into(), "   ".into()];
+        assert!(wue.any_active());
+        let xml = generate_unattend_xml(&wue, Architecture::Amd64).unwrap().unwrap();
+        assert!(check_custom_unattend(&xml).is_ok(), "generated XML must parse: {xml}");
+        let specialize = &xml[xml.find("pass=\"specialize\"").unwrap()..xml.find("pass=\"oobeSystem\"").unwrap()];
+        assert!(specialize.contains("<ComputerName>WORK-PC</ComputerName>"));
+        assert!(specialize.contains("Software\\Test"));
+        let oobe = &xml[xml.find("pass=\"oobeSystem\"").unwrap()..];
+        assert!(oobe.contains("echo a&amp;b"), "commands are XML-escaped: {oobe}");
+        assert_eq!(oobe.matches("<SynchronousCommand").count(), 1, "blank commands are dropped");
+
+        wue.computer_name = Some("bad name".into());
         assert!(generate_unattend_xml(&wue, Architecture::Amd64).is_err());
     }
 

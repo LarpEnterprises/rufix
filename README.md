@@ -187,6 +187,8 @@ cargo run -- download windows --url '<link copied from Microsoft's page>' --out 
 #    answer file you made elsewhere instead, pass --unattend-file my.xml to write,
 #    ventoy or wue: it is checked, then placed as autounattend.xml when it has a
 #    windowsPE pass and in sources/$OEM$/$$/Panther/ otherwise.
+#    --computer-name NAME, --setup-command CMD (as SYSTEM, during setup) and
+#    --first-logon-command CMD (at the first sign-in) can be combined with the flags below.
 cargo run -- wue \
   --bypass-tpm-secureboot-ram \
   --bypass-online-account \
