@@ -8,6 +8,7 @@ pub mod bios_boot;
 pub mod ca2023;
 pub mod config_file;
 pub mod devices;
+pub mod distros;
 pub mod download;
 pub mod fat12;
 pub mod hash;

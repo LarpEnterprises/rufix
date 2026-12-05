@@ -499,7 +499,7 @@ enum Commands {
         #[arg(long)]
         yes: bool,
     },
-    /// Download an official ISO from Microsoft and check it against the bundled checksums
+    /// Download an official Windows ISO from Microsoft, or a Linux ISO from its project, and verify it
     Download {
         #[command(subcommand)]
         what: DownloadWhat,
@@ -576,6 +576,23 @@ enum DownloadWhat {
         /// Download this link (copied from Microsoft's page) instead of asking the API
         #[arg(long)]
         url: Option<String>,
+    },
+    /// Latest ISO of a Linux distribution, checked against the project's published checksum
+    Linux {
+        /// Distro id (see --list), e.g. fedora, ubuntu, debian, arch, cachyos, pikaos, mint, opensuse
+        distro: Option<String>,
+        /// Edition id (default: the distro's first edition)
+        #[arg(long)]
+        edition: Option<String>,
+        /// List distros and editions instead of downloading
+        #[arg(long)]
+        list: bool,
+        /// Only look up the ISO's link and checksum
+        #[arg(long)]
+        resolve: bool,
+        /// Download directory (default: current directory)
+        #[arg(long, default_value = ".")]
+        out: PathBuf,
     },
 }
 
@@ -1189,10 +1206,63 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn cli_progress() -> impl FnMut(rufix::writer::WriteProgress) {
+    use rufix::writer::WriteProgress;
+    let mut last_len = 0;
+    move |event| match event {
+        WriteProgress::Phase(msg) => {
+            if last_len > 0 {
+                eprintln!();
+                last_len = 0;
+            }
+            eprintln!("{msg}");
+        }
+        WriteProgress::Progress { detail, fraction } => {
+            eprint!("\r  {detail:<8}");
+            last_len = detail.len();
+            if fraction >= 1.0 {
+                eprintln!();
+                last_len = 0;
+            }
+        }
+    }
+}
+
+fn run_linux_download(distro: Option<String>, edition: Option<String>, list: bool, resolve: bool, out: PathBuf) -> Result<()> {
+    use rufix::distros;
+    if list || distro.is_none() {
+        for d in distros::catalog() {
+            let editions: Vec<String> = d.editions.iter().map(|e| format!("{} ({})", e.id, e.name)).collect();
+            println!("{:<10} {:<20} {}", d.id, d.name, editions.join(", "));
+        }
+        return Ok(());
+    }
+    let distro = distro.unwrap_or_default();
+    let d = distros::find(&distro).with_context(|| format!("unknown distro `{distro}`; see `rufix download linux --list`"))?;
+    let edition = edition.unwrap_or_else(|| d.editions[0].id.to_string());
+    if resolve {
+        let r = distros::resolve(d.id, &edition)?;
+        println!("File:     {}", r.file_name);
+        println!("URL:      {}", r.url);
+        println!("{:<9} {}", format!("{}:", r.checksum.algorithm()), r.checksum.hex());
+        return Ok(());
+    }
+    let mut progress = cli_progress();
+    let done = distros::download_linux(d.id, &edition, &out, None, &mut progress)?;
+    println!("Saved:    {}", done.path.display());
+    println!("Verified: {} {} matches the published value", done.checksum.algorithm(), done.checksum.hex());
+    Ok(())
+}
+
 fn run_download(what: DownloadWhat) -> Result<()> {
     use rufix::download::{self, Arch, DownloadRequest, Release};
     use rufix::writer::WriteProgress;
-    let DownloadWhat::Windows { release, lang, arch, list, out, url } = what;
+    let (release, lang, arch, list, out, url) = match what {
+        DownloadWhat::Windows { release, lang, arch, list, out, url } => (release, lang, arch, list, out, url),
+        DownloadWhat::Linux { distro, edition, list, resolve, out } => {
+            return run_linux_download(distro, edition, list, resolve, out)
+        }
+    };
     let release = Release::parse(&release)?;
     let arch = Arch::parse(&arch)?;
     if list {
