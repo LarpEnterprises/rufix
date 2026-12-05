@@ -72,8 +72,9 @@ pub struct GuiState {
     pub logs: Vec<String>,
     pub download: DownloadUi,
     pub ventoy_image_error: Option<String>,
-    /// Queued Ventoy images detected as Windows ISOs (inspected when added).
-    pub ventoy_windows_images: Vec<PathBuf>,
+    /// Queued Ventoy images detected as Windows ISOs (inspected when added),
+    /// with the ISO's own answer file if it ships one.
+    pub ventoy_windows_images: Vec<(PathBuf, Option<&'static str>)>,
 }
 
 impl Default for GuiState {
@@ -350,8 +351,10 @@ impl GuiState {
                 continue;
             }
             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            if !detect_windows_images(&[(path.clone(), file_name.to_string(), size)]).is_empty() {
-                self.ventoy_windows_images.push(path.clone());
+            if let Some(img) =
+                detect_windows_images(&[(path.clone(), file_name.to_string(), size)]).pop()
+            {
+                self.ventoy_windows_images.push((path.clone(), img.own_answer_file));
             }
             self.config.ventoy_images.push(path);
             added += 1;
@@ -383,7 +386,7 @@ impl GuiState {
     pub fn remove_ventoy_image(&mut self, index: usize) {
         if index < self.config.ventoy_images.len() {
             let removed = self.config.ventoy_images.remove(index);
-            self.ventoy_windows_images.retain(|p| p != &removed);
+            self.ventoy_windows_images.retain(|(p, _)| p != &removed);
             self.ventoy_image_error = None;
             self.reconcile();
         }
@@ -405,8 +408,29 @@ impl GuiState {
     pub fn ventoy_windows_names(&self) -> Vec<String> {
         self.ventoy_windows_images
             .iter()
-            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
+            .filter_map(|(p, _)| p.file_name().and_then(|n| n.to_str()).map(String::from))
             .collect()
+    }
+
+    /// One note per queued Windows ISO that ships its own answer file.
+    pub fn ventoy_own_answer_notes(&self) -> Vec<String> {
+        self.ventoy_windows_images
+            .iter()
+            .filter_map(|(p, own)| {
+                let own = (*own)?;
+                let name = p.file_name()?.to_str()?;
+                Some(format!(
+                    "{name} has its own {own}; Windows Setup may also apply its settings."
+                ))
+            })
+            .collect()
+    }
+
+    /// The drivers folder passed to a Ventoy job, if any applies.
+    fn ventoy_drivers_dir(&self) -> Option<PathBuf> {
+        self.ventoy_has_windows_iso()
+            .then(|| self.config.drivers_dir.clone())
+            .flatten()
     }
 
     /// True when the Windows setup options will be written: a Windows ISO in
@@ -547,6 +571,44 @@ impl GuiState {
         self.iso_report = Some(report);
         self.reconcile();
         self.status_message = format!("Loaded {name}");
+    }
+
+    /// Replace every setting with one loaded from a `.rufix.json` file. The
+    /// selected drive stays selected (config files never name one). Returns
+    /// the image to inspect, if the file names one; attach the result with
+    /// [`Self::attach_loaded_iso_report`] so the loaded layout is kept.
+    pub fn apply_loaded_config(
+        &mut self,
+        mut cfg: rufix::options::RufusJobConfig,
+        source: &Path,
+    ) -> Option<PathBuf> {
+        cfg.device_path = self.config.device_path.clone();
+        let images = std::mem::take(&mut cfg.ventoy_images);
+        self.config = cfg;
+        self.iso_report = None;
+        self.iso_error = None;
+        self.checksums = None;
+        self.silent_ack = [false; 3];
+        self.ventoy_windows_images.clear();
+        self.add_ventoy_images(images);
+        self.reconcile();
+        self.push_log(format!("Loaded settings from {}", source.display()));
+        self.status_message = format!(
+            "Loaded settings from {}",
+            source.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+        );
+        (self.config.boot_selection == BootSelection::DiskOrIsoImage)
+            .then(|| self.config.iso_path.clone())
+            .flatten()
+    }
+
+    /// Attach the inspection of a loaded config's image without replacing the
+    /// loaded layout by the image's recommendations.
+    pub fn attach_loaded_iso_report(&mut self, report: IsoReport) {
+        self.xml_arch = report.detected_arch;
+        self.checksums = report.checksums.clone();
+        self.iso_report = Some(report);
+        self.reconcile();
     }
 
     pub fn set_iso_error(&mut self, message: impl Into<String>) {
@@ -1039,6 +1101,7 @@ impl GuiState {
                     secure_boot: self.config.ventoy_secure_boot,
                     images: self.config.ventoy_images.clone(),
                     wue: self.ventoy_wue(),
+                    drivers_dir: self.ventoy_drivers_dir(),
                     dry_run: true,
                 };
                 build_ventoy_plan(&opts)
@@ -1119,6 +1182,12 @@ impl GuiState {
                     for line in wue_summary(&self.config.wue) {
                         bullets.push(format!("WUE: {line}"));
                     }
+                    for note in self.ventoy_own_answer_notes() {
+                        bullets.push(format!("Note: {note}"));
+                    }
+                }
+                if let Some(dir) = self.ventoy_drivers_dir() {
+                    bullets.push(format!("Drivers: {} -> $WinPEDriver$", dir.display()));
                 }
             }
             other => {
@@ -1272,6 +1341,9 @@ impl GuiState {
             }
             if self.ventoy_wue().is_some() {
                 append_wue_args(&self.config, &mut args);
+            }
+            if let Some(dir) = self.ventoy_drivers_dir() {
+                args.extend(["--drivers".into(), dir.display().to_string()]);
             }
             args.push("--yes".into());
             return Some(args);
@@ -1718,6 +1790,7 @@ mod tests {
             has_efi_boot: true,
             has_bios_boot: false,
             has_panther_unattend: false,
+            has_root_autounattend: false,
             has_wintogo: true,
             has_persistence: false,
             uses_casper: false,
@@ -2082,6 +2155,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn loading_a_config_keeps_the_selected_drive() {
+        let mut state = GuiState::new();
+        state.refresh_devices(vec![usb_dev("/dev/sdb", 32)]);
+        let selected = state.config.device_path.clone();
+        assert!(!selected.is_empty());
+        let mut cfg = rufix::options::RufusJobConfig {
+            device_path: "/dev/sda".into(),
+            boot_selection: BootSelection::Ventoy,
+            volume_label: "FROMFILE".into(),
+            ..Default::default()
+        };
+        cfg.wue.create_local_account = true;
+        cfg.wue.local_username = "user".into();
+        state.silent_ack = [true; 3];
+        let to_inspect = state.apply_loaded_config(cfg, Path::new("/tmp/job.rufix.json"));
+        assert_eq!(to_inspect, None);
+        assert_eq!(state.config.device_path, selected);
+        assert!(state.is_ventoy());
+        assert!(state.config.wue.create_local_account);
+        assert_eq!(state.silent_ack, [false; 3]);
+    }
+
     fn ventoy_state_with_iso(tag: &str, windows: bool) -> (GuiState, PathBuf) {
         let dir = std::env::temp_dir().join(format!("rufix-gui-vwue-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2093,7 +2189,7 @@ mod tests {
         state.add_ventoy_images(vec![iso.clone()]);
         if windows {
             // The fixture is not a real ISO; mark it as detected Windows.
-            state.ventoy_windows_images = vec![iso.clone()];
+            state.ventoy_windows_images = vec![(iso.clone(), None)];
         }
         (state, dir)
     }
@@ -2116,6 +2212,13 @@ mod tests {
         assert!(state.review_bullets().iter().any(|b| b.contains("applies to: Win11.iso")));
         assert!(state.preview_unattend_xml().contains("<settings pass=\"windowsPE\">"));
 
+        state.set_drivers_dir(Some(PathBuf::from("/tmp/drivers")));
+        let args = state.write_command_args("rufix").unwrap();
+        assert!(args.windows(2).any(|w| w == ["--drivers", "/tmp/drivers"]));
+        state.ventoy_windows_images[0].1 = Some("autounattend.xml");
+        assert_eq!(state.ventoy_own_answer_notes().len(), 1);
+        assert!(state.review_bullets().iter().any(|b| b.starts_with("Note: Win11.iso has its own")));
+
         // Removing the Windows ISO drops the options from the job.
         state.remove_ventoy_image(0);
         assert!(!state.wue_applies());
@@ -2136,10 +2239,13 @@ mod tests {
         state.set_silent_install(true);
         state.set_create_local_account(true);
         state.set_local_username("Administrator");
+        state.set_drivers_dir(Some(PathBuf::from("/tmp/drivers")));
         assert!(!state.wue_applies());
         assert!(state.can_start(), "{:?}", state.start_block_reason());
         let args = state.write_command_args("rufix").unwrap();
-        assert!(!args.iter().any(|a| a == "--create-local-account" || a == "--silent-install"));
+        assert!(!args
+            .iter()
+            .any(|a| a == "--create-local-account" || a == "--silent-install" || a == "--drivers"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

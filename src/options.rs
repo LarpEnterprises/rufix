@@ -352,7 +352,7 @@ impl BadBlocksPasses {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", default)]
 pub struct AdvancedDriveProperties {
     pub list_usb_hard_drives: bool,
     pub add_old_bios_fixes: bool,
@@ -374,7 +374,7 @@ impl Default for AdvancedDriveProperties {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", default)]
 pub struct AdvancedFormatOptions {
     pub quick_format: bool,
     pub create_extended_label_and_icon: bool,
@@ -591,7 +591,7 @@ impl WindowsUserExperience {
 /// All main-window options for one Rufus job. Serialisable so the GUI and CLI
 /// can share exactly the same configuration with no synthetic presets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", default)]
 pub struct RufusJobConfig {
     pub device_path: String,
     pub boot_selection: BootSelection,
