@@ -561,6 +561,15 @@ pub fn reconcile_config(cfg: &mut RufusJobConfig, device: Option<&BlockDevice>, 
         cfg.cluster_size = default_cluster;
     }
 
+    // Leaving Ventoy mode: drop the automatic "Ventoy" label so the image,
+    // drive or default label takes its place again.
+    if cfg.boot_selection != BootSelection::Ventoy
+        && !cfg.user_edited_label
+        && cfg.volume_label == "Ventoy"
+    {
+        cfg.volume_label.clear();
+    }
+
     // Image option: clamp choices that do not fit the loaded image.
     if let Some(r) = iso {
         if cfg.image_option.is_windows_to_go() && !r.has_wintogo {
@@ -581,6 +590,12 @@ pub fn reconcile_config(cfg: &mut RufusJobConfig, device: Option<&BlockDevice>, 
         if let Some(label) = device.and_then(|d| d.label.clone()) {
             cfg.volume_label = label.chars().take(cfg.file_system.max_label_len()).collect();
         }
+    }
+    if !cfg.user_edited_label
+        && cfg.volume_label.is_empty()
+        && cfg.boot_selection != BootSelection::Ventoy
+    {
+        cfg.volume_label = "RUFIX".to_string();
     }
 
     // Advanced checkboxes disabled by the current layout.
@@ -609,11 +624,7 @@ pub fn reconcile_config(cfg: &mut RufusJobConfig, device: Option<&BlockDevice>, 
     // Ventoy manages its own volume label ("Ventoy" by default) and does not
     // use Rufus-only advanced drive/format options.
     if cfg.boot_selection == BootSelection::Ventoy {
-        if !cfg.user_edited_label
-            && (cfg.volume_label.is_empty()
-                || cfg.volume_label == "RUFIX"
-                || cfg.volume_label == "RUFIX_WIN")
-        {
+        if !cfg.user_edited_label {
             cfg.volume_label = "Ventoy".to_string();
         }
         cfg.advanced_drive.add_old_bios_fixes = false;

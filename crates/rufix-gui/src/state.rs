@@ -2138,6 +2138,10 @@ mod tests {
         assert_eq!(state.config.file_system, FileSystem::Exfat);
         assert_eq!(state.config.target_system, TargetSystem::BiosOrUefi);
         assert_eq!(state.config.volume_label, "Ventoy");
+        state.set_boot_selection(BootSelection::DiskOrIsoImage);
+        assert_eq!(state.config.volume_label, "USB_KEY");
+        state.set_boot_selection(BootSelection::Ventoy);
+        assert_eq!(state.config.volume_label, "Ventoy");
 
         state.add_ventoy_images(vec![iso.clone(), bad]);
         assert_eq!(state.config.ventoy_images, vec![iso.clone()]);
