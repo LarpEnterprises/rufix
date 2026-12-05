@@ -134,8 +134,8 @@ fn theme_json() -> serde_json::Value {
     serde_json::json!({
         "file": format!("/{THEME_REL_DIR}/theme.txt"),
         "display_mode": "GUI",
-        "ventoy_left": "85%",
-        "ventoy_top": "95%",
+        "ventoy_left": "70%",
+        "ventoy_top": "3%",
         "ventoy_color": "#808080",
     })
 }
