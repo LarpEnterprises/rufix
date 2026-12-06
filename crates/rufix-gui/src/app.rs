@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     actions, div, point, prelude::*, px, relative, size, App, Application, Bounds, ClickEvent,
-    Context, CursorStyle, Div, ElementId, FocusHandle, FontWeight, Hsla, KeyDownEvent,
+    Context, CursorStyle, Decorations, Div, ElementId, FocusHandle, FontWeight, Hsla, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Render,
-    ScrollHandle, SharedString, Timer, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    ResizeEdge, ScrollHandle, SharedString, Tiling, Timer, TitlebarOptions, Window, WindowBounds,
+    WindowControlArea, WindowControls, WindowDecorations, WindowOptions,
 };
 use rufix::devices::{format_bytes, list_devices, BlockDevice, BlockDeviceMonitor};
 use rufix::download::{self as dl, Arch as DlArch, Release};
@@ -27,7 +28,7 @@ use rufix::options::{
 };
 use rufix::ventoy::supported_extensions_display;
 
-use crate::components::{self, ButtonKind};
+use crate::components::{self, ButtonKind, WindowControlKind};
 use crate::state::{DownloadJob, DownloadUi, GuiState, OsChoice, WueOpenOrigin, SILENT_ACK_LABELS};
 use crate::theme;
 
@@ -128,18 +129,34 @@ impl RufixApp {
     pub fn run() {
         Application::new().run(|cx: &mut App| {
             let bounds = Bounds::centered(None, size(px(900.0), px(740.0)), cx);
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Rufix".into()),
+                        appears_transparent: true,
                         ..Default::default()
                     }),
+                    window_decorations: Some(WindowDecorations::Client),
                     app_id: Some("rufix".to_string()),
                     window_min_size: Some(size(px(380.0), px(460.0))),
                     ..Default::default()
                 },
-                |_, cx| cx.new(Self::new),
+                |window, cx| {
+                    cx.new(|cx| {
+                        cx.observe_window_appearance(window, |_, window, _| {
+                            window.refresh();
+                        })
+                        .detach();
+                        Self::new(cx)
+                    })
+                },
             )
             .expect("failed to open the Rufix window");
             cx.activate(true);
@@ -1331,7 +1348,13 @@ impl RufixApp {
     // Render — top bar
     // -----------------------------------------------------------------
 
-    fn render_topbar(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_topbar(
+        &self,
+        narrow: bool,
+        chrome: WindowChrome,
+        window_controls: WindowControls,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let advanced = self.state.show_advanced_drive || self.state.show_advanced_format;
 
         let brand = div()
@@ -1368,6 +1391,7 @@ impl RufixApp {
                     .underline()
                     .cursor_pointer()
                     .hover(|style| style.text_color(theme::text()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.open_url(rufix::update::PROJECT_URL))
                     .child(rufix::update::PROJECT_HOST),
             );
@@ -1388,6 +1412,7 @@ impl RufixApp {
                         .text_color(theme::inverse())
                         .cursor_pointer()
                         .hover(|style| style.bg(theme::primary_hover()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, _, cx| cx.open_url(&url))
                         .child(format!("Update available: v{} →", update.version)),
                 )
@@ -1395,10 +1420,11 @@ impl RufixApp {
             None => brand,
         };
 
-        let controls = div()
+        let mode_controls = div()
             .flex()
             .items_center()
             .gap(px(theme::SPACE_2))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(components::segmented(
                 "mode-simple",
                 "Simple",
@@ -1418,7 +1444,29 @@ impl RufixApp {
                 }),
             ));
 
-        let mut bar = div()
+        let window_buttons = chrome.show_controls.then(|| {
+            let mut group = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(theme::SPACE_1))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            if chrome.show_minimize {
+                group = group.child(components::window_control_button(
+                    "window-minimize",
+                    WindowControlKind::Minimize,
+                    |_, window, _| window.minimize_window(),
+                ));
+            }
+            group.child(components::window_control_button(
+                "window-close",
+                WindowControlKind::Close,
+                |_, window, _| window.remove_window(),
+            ))
+        });
+
+        let bar = div()
+            .id("topbar")
             .flex_none()
             .min_h(px(theme::TOPBAR_H))
             .bg(theme::panel())
@@ -1426,16 +1474,53 @@ impl RufixApp {
             .border_color(theme::line())
             .px(px(theme::GUTTER))
             .py(px(theme::SPACE_2))
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, move |event, window, _| {
+                if event.click_count == 2 && window_controls.maximize {
+                    window.zoom_window();
+                } else {
+                    window.start_window_move();
+                }
+            })
+            .on_mouse_down(MouseButton::Right, move |event, window, _| {
+                if window_controls.window_menu {
+                    window.show_window_menu(event.position);
+                }
+            })
             .flex()
-            .items_center()
-            .justify_between()
             .gap(px(theme::SPACE_2));
 
         if narrow {
-            bar = bar.flex_col().items_start().gap(px(theme::SPACE_2));
+            let mut top_row = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(theme::SPACE_2))
+                .child(brand);
+            if let Some(buttons) = window_buttons {
+                top_row = top_row.child(buttons);
+            }
+            bar.flex_col()
+                .items_start()
+                .child(top_row)
+                .child(mode_controls)
+        } else {
+            let mut right = div()
+                .flex()
+                .items_center()
+                .gap(px(theme::SPACE_2))
+                .child(mode_controls);
+            if let Some(buttons) = window_buttons {
+                right = right
+                    .child(div().flex_none().w(px(1.0)).h(px(18.0)).bg(theme::rule()))
+                    .child(buttons);
+            }
+            bar.items_center()
+                .justify_between()
+                .child(brand)
+                .child(right)
         }
-
-        bar.child(brand).child(controls)
     }
 
     // -----------------------------------------------------------------
@@ -3678,6 +3763,8 @@ impl RufixApp {
 impl Render for RufixApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = window.viewport_size().width < px(560.0);
+        let window_controls = window.window_controls();
+        let chrome = resolve_window_chrome(window.window_decorations(), window_controls);
 
         let mut body = div()
             .w_full()
@@ -3748,9 +3835,21 @@ impl Render for RufixApp {
                     }
                 }),
             )
-            .child(self.render_topbar(narrow, cx))
+            .child(self.render_topbar(narrow, chrome, window_controls, cx))
             .child(scroll_area)
             .child(self.render_footer(narrow, cx));
+
+        if let Some(tiling) = chrome.client_tiling {
+            if !window.is_maximized() && !window.is_fullscreen() {
+                root = root
+                    .border_color(theme::line())
+                    .when(!tiling.top, |el| el.border_t_1())
+                    .when(!tiling.bottom, |el| el.border_b_1())
+                    .when(!tiling.left, |el| el.border_l_1())
+                    .when(!tiling.right, |el| el.border_r_1())
+                    .children(render_resize_handles(tiling));
+            }
+        }
 
         if self.state.wue_modal_open {
             root = root.child(self.render_wue_modal(window, cx));
@@ -4299,9 +4398,145 @@ fn rufix_bin() -> String {
     resolve_rufix_bin(env_override.as_deref(), current_exe.as_deref())
 }
 
+/// Resolved client-side chrome behaviour for the current window configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowChrome {
+    /// Whether the app renders its own minimize/close caption buttons.
+    show_controls: bool,
+    /// Whether the minimize button is shown (requires compositor support).
+    show_minimize: bool,
+    /// Active edge tiling when rendering client-side decorations.
+    client_tiling: Option<Tiling>,
+}
+
+fn resolve_window_chrome(decorations: Decorations, controls: WindowControls) -> WindowChrome {
+    match decorations {
+        Decorations::Server => WindowChrome {
+            show_controls: false,
+            show_minimize: false,
+            client_tiling: None,
+        },
+        Decorations::Client { tiling } => WindowChrome {
+            show_controls: true,
+            show_minimize: controls.minimize,
+            client_tiling: Some(tiling),
+        },
+    }
+}
+
+/// Active resize edges for a client-decorated window, ordered edges first and
+/// corners last so corner hitboxes sit above edge hitboxes.
+fn resize_edges_for_tiling(tiling: Tiling) -> Vec<ResizeEdge> {
+    let mut edges = Vec::with_capacity(8);
+    if !tiling.top {
+        edges.push(ResizeEdge::Top);
+    }
+    if !tiling.bottom {
+        edges.push(ResizeEdge::Bottom);
+    }
+    if !tiling.left {
+        edges.push(ResizeEdge::Left);
+    }
+    if !tiling.right {
+        edges.push(ResizeEdge::Right);
+    }
+    if !tiling.top && !tiling.left {
+        edges.push(ResizeEdge::TopLeft);
+    }
+    if !tiling.top && !tiling.right {
+        edges.push(ResizeEdge::TopRight);
+    }
+    if !tiling.bottom && !tiling.left {
+        edges.push(ResizeEdge::BottomLeft);
+    }
+    if !tiling.bottom && !tiling.right {
+        edges.push(ResizeEdge::BottomRight);
+    }
+    edges
+}
+
+/// Invisible hit strips along untiled window edges and corners so floating
+/// client-decorated windows (e.g. GNOME Wayland) can be resized with the mouse.
+fn render_resize_handles(tiling: Tiling) -> Vec<Div> {
+    const EDGE: f32 = 4.0;
+    const CORNER: f32 = 8.0;
+
+    let top_inset = if tiling.top { 0.0 } else { CORNER };
+    let bottom_inset = if tiling.bottom { 0.0 } else { CORNER };
+    let left_inset = if tiling.left { 0.0 } else { CORNER };
+    let right_inset = if tiling.right { 0.0 } else { CORNER };
+
+    resize_edges_for_tiling(tiling)
+        .into_iter()
+        .map(|edge| {
+            let (strip, cursor) = match edge {
+                ResizeEdge::Top => (
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(left_inset))
+                        .right(px(right_inset))
+                        .h(px(EDGE)),
+                    CursorStyle::ResizeUpDown,
+                ),
+                ResizeEdge::Bottom => (
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left(px(left_inset))
+                        .right(px(right_inset))
+                        .h(px(EDGE)),
+                    CursorStyle::ResizeUpDown,
+                ),
+                ResizeEdge::Left => (
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(top_inset))
+                        .bottom(px(bottom_inset))
+                        .w(px(EDGE)),
+                    CursorStyle::ResizeLeftRight,
+                ),
+                ResizeEdge::Right => (
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top(px(top_inset))
+                        .bottom(px(bottom_inset))
+                        .w(px(EDGE)),
+                    CursorStyle::ResizeLeftRight,
+                ),
+                ResizeEdge::TopLeft => (
+                    div().absolute().top_0().left_0().size(px(CORNER)),
+                    CursorStyle::ResizeUpLeftDownRight,
+                ),
+                ResizeEdge::TopRight => (
+                    div().absolute().top_0().right_0().size(px(CORNER)),
+                    CursorStyle::ResizeUpRightDownLeft,
+                ),
+                ResizeEdge::BottomLeft => (
+                    div().absolute().bottom_0().left_0().size(px(CORNER)),
+                    CursorStyle::ResizeUpRightDownLeft,
+                ),
+                ResizeEdge::BottomRight => (
+                    div().absolute().bottom_0().right_0().size(px(CORNER)),
+                    CursorStyle::ResizeUpLeftDownRight,
+                ),
+            };
+            strip
+                .cursor(cursor)
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    window.start_window_resize(edge);
+                })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::resolve_rufix_bin;
+    use super::{resize_edges_for_tiling, resolve_rufix_bin, resolve_window_chrome, WindowChrome};
+    use gpui::{Decorations, ResizeEdge, Tiling, WindowControls};
     use std::path::Path;
 
     #[test]
@@ -4318,5 +4553,69 @@ mod tests {
             "/usr/local/bin/rufix"
         );
         assert_eq!(resolve_rufix_bin(None, None), "rufix");
+    }
+
+    #[test]
+    fn window_chrome_shows_controls_only_for_client_decorations() {
+        let full_controls = WindowControls::default();
+        assert_eq!(
+            resolve_window_chrome(Decorations::Server, full_controls),
+            WindowChrome {
+                show_controls: false,
+                show_minimize: false,
+                client_tiling: None,
+            }
+        );
+
+        let floating = Tiling::default();
+        assert_eq!(
+            resolve_window_chrome(Decorations::Client { tiling: floating }, full_controls),
+            WindowChrome {
+                show_controls: true,
+                show_minimize: true,
+                client_tiling: Some(floating),
+            }
+        );
+
+        let no_minimize = WindowControls {
+            minimize: false,
+            ..full_controls
+        };
+        assert_eq!(
+            resolve_window_chrome(Decorations::Client { tiling: floating }, no_minimize),
+            WindowChrome {
+                show_controls: true,
+                show_minimize: false,
+                client_tiling: Some(floating),
+            }
+        );
+    }
+
+    #[test]
+    fn resize_edges_omit_tiled_sides_and_place_corners_after_edges() {
+        let floating = resize_edges_for_tiling(Tiling::default());
+        assert_eq!(
+            floating,
+            vec![
+                ResizeEdge::Top,
+                ResizeEdge::Bottom,
+                ResizeEdge::Left,
+                ResizeEdge::Right,
+                ResizeEdge::TopLeft,
+                ResizeEdge::TopRight,
+                ResizeEdge::BottomLeft,
+                ResizeEdge::BottomRight,
+            ]
+        );
+
+        assert!(resize_edges_for_tiling(Tiling::tiled()).is_empty());
+
+        let left_snapped = resize_edges_for_tiling(Tiling {
+            top: true,
+            bottom: true,
+            left: true,
+            right: false,
+        });
+        assert_eq!(left_snapped, vec![ResizeEdge::Right]);
     }
 }
