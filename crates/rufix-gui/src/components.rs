@@ -6,7 +6,7 @@
 
 use gpui::{
     div, prelude::*, px, transparent_black, App, ClickEvent, Div, ElementId, FontWeight, Hsla,
-    SharedString, Window,
+    MouseButton, SharedString, Window, WindowControlArea,
 };
 use rufix::devices::{format_bytes, BlockDevice};
 
@@ -161,6 +161,69 @@ pub fn button(
             .text_color(theme::muted())
             .opacity(0.75)
     }
+}
+
+/// Caption button role in the client-side top bar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WindowControlKind {
+    Minimize,
+    Close,
+}
+
+/// A square 28px Win32-beveled caption button (minimize or close).
+///
+/// Stops left-button `MouseDownEvent` propagation so clicks inside the button
+/// never trigger the parent top bar's interactive window drag.
+pub fn window_control_button(
+    id: impl Into<ElementId>,
+    kind: WindowControlKind,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<Div> {
+    let (glyph, area) = match kind {
+        WindowControlKind::Minimize => (
+            div()
+                .w(px(10.0))
+                .h(px(10.0))
+                .flex()
+                .items_end()
+                .justify_center()
+                .pb(px(1.0))
+                .child(div().w(px(9.0)).h(px(2.0)).bg(theme::text())),
+            WindowControlArea::Min,
+        ),
+        WindowControlKind::Close => (
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(theme::FONT_SANS)
+                .font_weight(FontWeight::BOLD)
+                .text_size(px(14.0))
+                .line_height(px(14.0))
+                .child("×"),
+            WindowControlArea::Close,
+        ),
+    };
+
+    let content = div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(glyph);
+
+    beveled(content, Bevel::Raised, 2.0)
+        .size(px(theme::SEGMENT_H))
+        .id(id)
+        .flex_none()
+        .bg(theme::canvas())
+        .text_color(theme::text())
+        .cursor_pointer()
+        .window_control_area(area)
+        .hover(|style| style.bg(theme::hover()))
+        .active(|style| style.bg(theme::pressed()))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_click)
 }
 
 /// An exclusive choice control. Active is a pressed (sunken) button.
