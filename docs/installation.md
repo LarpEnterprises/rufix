@@ -65,6 +65,21 @@ chmod +x Rufix-*.AppImage
 The AppImage also bundles `ms-sys`, Syslinux and GRUB for BIOS, so legacy-BIOS sticks work
 without installing anything else.
 
+## Arch Linux (AUR)
+
+Community members maintain [`rufix`](https://aur.archlinux.org/packages/rufix),
+[`rufix-bin`](https://aur.archlinux.org/packages/rufix-bin) and
+[`rufix-git`](https://aur.archlinux.org/packages/rufix-git).
+
+## Checking a download
+
+Each release file has a `.sha256` next to it. Releases after 0.3.1 also carry a signed build
+record, which the GitHub CLI can check:
+
+```bash
+gh attestation verify Rufix-*.AppImage --repo LarpEnterprises/rufix
+```
+
 ## Install from a checkout
 
 Builds Rufix in release mode and installs it for your user, without `sudo`:

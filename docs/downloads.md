@@ -37,6 +37,9 @@ The Windows 10 page no longer publishes hashes, so Windows 10 downloads report
 
 ### Updating the checksum database
 
+A weekly workflow (`.github/workflows/upkeep.yml`) does this and proposes the change. To do it by
+hand:
+
 The table is Microsoft's own *Verify your download* list from the
 [Windows 11](https://www.microsoft.com/en-us/software-download/windows11) and
 [Windows 11 Arm64](https://www.microsoft.com/en-us/software-download/windows11arm64) pages. When
