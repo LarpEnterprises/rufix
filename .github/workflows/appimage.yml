@@ -4,13 +4,11 @@ on:
   push:
     branches:
       - main
-      - dev
     tags:
       - "v*"
   pull_request:
     branches:
       - main
-      - dev
   workflow_dispatch:
   # The Release workflow calls this to build and publish a tag it just pushed.
   workflow_call:
@@ -76,9 +74,9 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          # Only main/dev save caches; PRs and tags restore them. Keeps PR copies
+          # Only main saves caches; PRs and tags restore them. Keeps PR copies
           # from evicting branch caches (GitHub allows 10 GB per repo).
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run workspace test suite
         run: cargo test --workspace
@@ -132,9 +130,9 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          # Only main/dev save caches; PRs and tags restore them. Keeps PR copies
+          # Only main saves caches; PRs and tags restore them. Keeps PR copies
           # from evicting branch caches (GitHub allows 10 GB per repo).
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check the tag matches Cargo.toml
         if: env.RELEASE_TAG != ''

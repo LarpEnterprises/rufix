@@ -19,5 +19,3 @@ jobs:
         run: |
           nix build --print-build-logs
           ./result/bin/rufix --version
-      - name: Show the lock file
-        run: cat flake.lock

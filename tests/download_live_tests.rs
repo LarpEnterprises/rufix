@@ -55,7 +55,7 @@ fn live_download_starts_then_cancels() {
 }
 
 /// Every distro still publishes a release and checksum where Rufix looks, and
-/// the ISO link answers. Fetches one byte of each ISO at most.
+/// the ISO link answers. Asks for headers only, never the ISO itself.
 #[test]
 #[ignore]
 fn live_distro_lookups() {
@@ -68,8 +68,8 @@ fn live_distro_lookups() {
             match rufix::distros::resolve(distro.id, edition.id) {
                 Ok(iso) => {
                     let reachable = std::process::Command::new("curl")
-                        .args(["--silent", "--fail", "--location", "--range", "0-0"])
-                        .args(["--max-time", "60", "--retry", "2", "--max-filesize", "1048576"])
+                        .args(["--silent", "--fail", "--location", "--head"])
+                        .args(["--max-time", "60", "--retry", "2"])
                         .args(["--output", "/dev/null", &iso.url])
                         .status()
                         .is_ok_and(|s| s.success());
