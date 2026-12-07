@@ -46,10 +46,44 @@ fn live_download_starts_then_cancels() {
     });
     let message = format!("{:#}", result.unwrap_err());
     let _ = std::fs::remove_dir_all(&dir);
-    // Either we got far enough to cancel, or Microsoft refused with the
-    // actionable browser fallback message.
+    // Either we got far enough to cancel, or Microsoft's bot screening refused
+    // this network (common on CI runners). Anything else is breakage.
     assert!(
-        message.contains("cancelled") || message.contains("in a web browser"),
+        message.contains("cancelled") || message.contains("bot screening"),
         "{message}"
     );
+}
+
+/// Every distro still publishes a release and checksum where Rufix looks, and
+/// the ISO link answers. Asks for headers only, never the ISO itself.
+#[test]
+#[ignore]
+fn live_distro_lookups() {
+    let mut failures = Vec::new();
+    for distro in rufix::distros::catalog() {
+        // PikaOS's CDN refuses a client after a few lookups, so check one.
+        let editions = if distro.id == "pikaos" { 1 } else { distro.editions.len() };
+        for edition in &distro.editions[..editions] {
+            let name = format!("{} / {}", distro.id, edition.id);
+            match rufix::distros::resolve(distro.id, edition.id) {
+                Ok(iso) => {
+                    let reachable = std::process::Command::new("curl")
+                        .args(["--silent", "--fail", "--location", "--head"])
+                        .args(["--max-time", "60", "--retry", "2"])
+                        .args(["--output", "/dev/null", &iso.url])
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if !reachable {
+                        failures.push(format!("{name}: {} does not answer", iso.url));
+                    }
+                }
+                // PikaOS's CDN also answers 403 to clients it doesn't like.
+                Err(error) if distro.id == "pikaos" && format!("{error:#}").contains("error: 403") => {
+                    println!("::warning::{name}: refused with 403, not checked");
+                }
+                Err(error) => failures.push(format!("{name}: {error:#}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

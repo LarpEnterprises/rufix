@@ -91,7 +91,7 @@ Or let `sudo rufix wizard` walk you through every step. See the [command-line gu
 
 ## Status
 
-> **Current status (`v0.3.1`):** Rufus 4.17 drive and format options, Windows and Linux
+> **Current status (`v0.4.0-dev.1`):** Rufus 4.17 drive and format options, Windows and Linux
 > writes that boot on UEFI and BIOS, built-in ISO downloads, Ventoy mode, Windows setup options,
 > and the desktop app all work today. Next up: more Windows setup customization.
 
