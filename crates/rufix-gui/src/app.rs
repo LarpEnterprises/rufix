@@ -11,6 +11,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui::{
+    ClipboardItem,
     actions, div, point, prelude::*, px, relative, size, App, Application, Bounds, ClickEvent,
     Context, CursorStyle, Decorations, Div, ElementId, FocusHandle, FontWeight, Hsla, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Render,
@@ -29,7 +30,7 @@ use rufix::options::{
 use rufix::ventoy::supported_extensions_display;
 
 use crate::components::{self, ButtonKind, WindowControlKind};
-use crate::state::{DownloadJob, DownloadUi, GuiState, OsChoice, WueOpenOrigin, SILENT_ACK_LABELS};
+use crate::state::{bug_report_url, system_summary, DownloadJob, DownloadUi, GuiState, OsChoice, WueOpenOrigin, SILENT_ACK_LABELS};
 use crate::theme;
 
 actions!(rufix_gui, [Quit]);
@@ -53,6 +54,8 @@ pub struct RufixApp {
     volume_focus: FocusHandle,
     wue_username_focus: FocusHandle,
     wue_computer_focus: FocusHandle,
+    wue_setup_cmd_focus: FocusHandle,
+    wue_logon_cmd_focus: FocusHandle,
     wue_timezone_focus: FocusHandle,
     wue_locale_focus: FocusHandle,
     wue_keyboard_focus: FocusHandle,
@@ -78,6 +81,8 @@ impl RufixApp {
             volume_focus: cx.focus_handle(),
             wue_username_focus: cx.focus_handle(),
             wue_computer_focus: cx.focus_handle(),
+            wue_setup_cmd_focus: cx.focus_handle(),
+            wue_logon_cmd_focus: cx.focus_handle(),
             wue_timezone_focus: cx.focus_handle(),
             wue_locale_focus: cx.focus_handle(),
             wue_keyboard_focus: cx.focus_handle(),
@@ -1145,6 +1150,32 @@ impl RufixApp {
         let current = self.state.config.wue.computer_name.clone().unwrap_or_default();
         if let Some(next) = handle_text_key(&current, event) {
             self.state.set_computer_name(&next);
+            cx.notify();
+        }
+    }
+
+    fn on_wue_setup_cmd_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.state.config.wue.setup_commands.first().cloned().unwrap_or_default();
+        if let Some(next) = handle_text_key(&current, event) {
+            self.state.set_setup_command(&next);
+            cx.notify();
+        }
+    }
+
+    fn on_wue_logon_cmd_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.state.config.wue.first_logon_commands.first().cloned().unwrap_or_default();
+        if let Some(next) = handle_text_key(&current, event) {
+            self.state.set_first_logon_command(&next);
             cx.notify();
         }
     }
@@ -2565,11 +2596,51 @@ impl RufixApp {
                     this.child(components::error_line(message))
                 }),
         );
-        for cmd in &wue.setup_commands {
-            body = body.child(components::muted_line(format!("Runs during setup: {cmd}")));
+        // Several commands can only come from a settings file; list those
+        // read-only so typing can't drop any.
+        if wue.setup_commands.len() > 1 {
+            for cmd in &wue.setup_commands {
+                body = body.child(components::muted_line(format!("Runs during setup: {cmd}")));
+            }
+        } else {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::SPACE_1))
+                    .child(components::muted_line("Command to run during setup (optional):"))
+                    .child(text_input(
+                        SharedString::new(format!("{prefix}-setup-command")),
+                        &self.wue_setup_cmd_focus,
+                        self.wue_setup_cmd_focus.is_focused(window),
+                        wue.setup_commands.first().map_or("", String::as_str),
+                        "Runs as SYSTEM",
+                        false,
+                        cx.listener(Self::on_wue_setup_cmd_key),
+                    )),
+            );
         }
-        for cmd in &wue.first_logon_commands {
-            body = body.child(components::muted_line(format!("Runs at first sign-in: {cmd}")));
+        if wue.first_logon_commands.len() > 1 {
+            for cmd in &wue.first_logon_commands {
+                body = body.child(components::muted_line(format!("Runs at first sign-in: {cmd}")));
+            }
+        } else {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::SPACE_1))
+                    .child(components::muted_line("Command to run at first sign-in (optional):"))
+                    .child(text_input(
+                        SharedString::new(format!("{prefix}-logon-command")),
+                        &self.wue_logon_cmd_focus,
+                        self.wue_logon_cmd_focus.is_focused(window),
+                        wue.first_logon_commands.first().map_or("", String::as_str),
+                        "Runs as the new user",
+                        false,
+                        cx.listener(Self::on_wue_logon_cmd_key),
+                    )),
+            );
         }
 
         body = body.child(flag_row(
@@ -2993,20 +3064,55 @@ impl RufixApp {
                     theme::muted(),
                 ));
             }
-            section =
-                section
-                    .child(log)
-                    .child(div().flex().justify_end().child(components::button(
-                        "clear-log",
-                        "Clear Log",
-                        ButtonKind::Ghost,
-                        !self.state.logs.is_empty(),
-                        cx.listener(|view: &mut Self, _, _, cx| {
-                            view.state.clear_logs();
-                            cx.notify();
-                        }),
-                    )));
+            let copy = components::button(
+                "copy-log",
+                "Copy log",
+                ButtonKind::Ghost,
+                !self.state.logs.is_empty(),
+                cx.listener(|view: &mut Self, _, _, cx| {
+                    let home = std::env::var("HOME").ok();
+                    let text = view.state.log_text(home.as_deref());
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    view.state.status_message = "Log copied.".to_string();
+                    cx.notify();
+                }),
+            );
+            let clear = components::button(
+                "clear-log",
+                "Clear Log",
+                ButtonKind::Ghost,
+                !self.state.logs.is_empty(),
+                cx.listener(|view: &mut Self, _, _, cx| {
+                    view.state.clear_logs();
+                    cx.notify();
+                }),
+            );
+            section = section.child(log).child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(theme::SPACE_2))
+                    .child(copy)
+                    .child(clear),
+            );
         }
+
+        // Always visible, so it can be found without opening the log.
+        section = section.child(div().flex().justify_end().child(components::button(
+            "report-bug",
+            "Report a bug",
+            ButtonKind::Ghost,
+            true,
+            |_, _, cx| {
+                let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+                let system = system_summary(
+                    &os_release,
+                    std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+                    std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+                );
+                cx.open_url(&bug_report_url(env!("CARGO_PKG_VERSION"), &system));
+            },
+        )));
 
         section
     }
