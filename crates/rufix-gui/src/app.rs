@@ -31,6 +31,7 @@ use rufix::ventoy::supported_extensions_display;
 
 use crate::components::{self, ButtonKind, WindowControlKind};
 use crate::state::{bug_report_url, system_summary, DownloadJob, DownloadUi, GuiState, OsChoice, WueOpenOrigin, SILENT_ACK_LABELS};
+use crate::i18n::tr;
 use crate::theme;
 
 actions!(rufix_gui, [Quit]);
@@ -3996,6 +3997,7 @@ fn section_base(title: &str) -> Div {
 }
 
 fn field_label(label: &str) -> Div {
+    let label = tr(label.to_string());
     div()
         .font_family(theme::FONT_SANS)
         .text_size(px(theme::TEXT_LABEL))
@@ -4026,6 +4028,7 @@ fn clipped_line(
     size: f32,
     color: Hsla,
 ) -> Div {
+    let text = tr(text);
     div().w_full().flex().child(
         div()
             .flex_1()
@@ -4040,11 +4043,12 @@ fn clipped_line(
             .text_size(px(size))
             .line_height(px(size + 4.0))
             .text_color(color)
-            .child(text.into()),
+            .child(text),
     )
 }
 
 fn body_line(text: impl Into<SharedString>) -> Div {
+    let text = tr(text);
     clipped_line(text, false, false, theme::TEXT_BODY, theme::text())
 }
 
@@ -4146,6 +4150,7 @@ fn text_input(
     error: bool,
     on_key: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let placeholder = tr(placeholder.to_string());
     let display = if value.is_empty() && !focused {
         placeholder.to_string()
     } else if focused {
@@ -4191,6 +4196,8 @@ fn flag_row(
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
+    let label = tr(label);
+    let note = note.map(|n| tr(n.to_string()));
     let mut row = div().w_full().flex().flex_col();
     if enabled {
         row = row.child(components::check_row(id, label, checked, on_click));
@@ -4221,6 +4228,7 @@ fn path_override_row(
     on_choose: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_clear: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
+    let label = tr(label.to_string());
     div()
         .w_full()
         .flex()
