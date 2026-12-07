@@ -39,6 +39,11 @@ if command -v strip >/dev/null 2>&1; then
     strip --strip-unneeded "$STAGE_DIR/usr/bin/rufix" "$STAGE_DIR/usr/bin/rufix-gui" || true
 fi
 
+# MIT requires the notice to travel with binaries. Under usr/share/rufix, every
+# package format picks it up.
+mkdir -p "$STAGE_DIR/usr/share/rufix"
+cp "$REPO_ROOT/LICENSE" "$STAGE_DIR/usr/share/rufix/LICENSE"
+
 # BIOS boot: Windows boot records (ms-sys) and Syslinux/GRUB for Linux ISOs,
 # all built from pinned, hash-checked upstream source with GPL notices/sources.
 "$APPIMAGE_DIR/build-ms-sys.sh" "$STAGE_DIR"

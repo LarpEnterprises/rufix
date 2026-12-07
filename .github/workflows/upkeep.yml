@@ -7,6 +7,10 @@ on:
   schedule:
     - cron: "17 6 * * 1"
   workflow_dispatch:
+  # Changes to these checks are tried on the PR, without filing or pushing.
+  pull_request:
+    branches: [main]
+    paths: [.github/workflows/upkeep.yml, tests/download_live_tests.rs]
 
 permissions:
   contents: read
@@ -28,7 +32,7 @@ jobs:
           cargo test -p rufix --test download_live_tests -- --ignored --nocapture --test-threads=1 2>&1 \
             | tee live.log
       - name: Open or update an issue
-        if: failure()
+        if: failure() && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -71,7 +75,7 @@ jobs:
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Test and propose the change
-        if: steps.table.outputs.changed == 'true'
+        if: steps.table.outputs.changed == 'true' && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
