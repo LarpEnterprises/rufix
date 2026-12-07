@@ -1,0 +1,23 @@
+name: Nix flake
+
+on:
+  pull_request:
+    branches: [main]
+    paths: [flake.nix, flake.lock, Cargo.lock, .github/workflows/nix.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@v16
+      - name: Build
+        run: |
+          nix build --print-build-logs
+          ./result/bin/rufix --version
+      - name: Show the lock file
+        run: cat flake.lock

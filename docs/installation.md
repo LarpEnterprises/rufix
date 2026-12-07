@@ -71,6 +71,15 @@ Community members maintain [`rufix`](https://aur.archlinux.org/packages/rufix),
 [`rufix-bin`](https://aur.archlinux.org/packages/rufix-bin) and
 [`rufix-git`](https://aur.archlinux.org/packages/rufix-git).
 
+## Nix
+
+```bash
+nix run github:LarpEnterprises/rufix
+```
+
+The flake doesn't include the BIOS boot tools (`ms-sys`, Syslinux, GRUB); add them to your system
+if you need legacy-BIOS sticks.
+
 ## Checking a download
 
 Each release file has a `.sha256` next to it. Releases after 0.3.1 also carry a signed build
