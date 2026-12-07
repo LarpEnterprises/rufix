@@ -123,3 +123,16 @@ When the app starts it asks GitHub once, in the background, for the latest relea
 the top bar shows *Update available*, linking to the release page. Nothing is downloaded or
 installed. `rufix check-update` does the same from a terminal; `RUFIX_NO_UPDATE_CHECK=1` turns it
 off.
+
+## Translations
+
+The app's fixed labels are translated in `crates/rufix-gui/locales/`: German, Spanish, French,
+Italian, Japanese, Portuguese (Brazil), Russian and Chinese (Simplified). The language follows
+`LANG`; set `RUFIX_LANG=de` (or `en`) to override it. Messages containing names or numbers, logs,
+engine errors and the CLI stay in English.
+
+The translations are machine-made. Corrections from native speakers are welcome, above all for the
+warnings about erasing disks.
+
+To change a label, update it in `keys.json` and in every language file; `cargo test` fails if they
+disagree. A new label not listed in `keys.json` is shown in English.

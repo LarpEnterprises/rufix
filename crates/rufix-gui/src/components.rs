@@ -10,6 +10,7 @@ use gpui::{
 };
 use rufix::devices::{format_bytes, BlockDevice};
 
+use crate::i18n::tr;
 use crate::theme;
 
 /// Raised (button) or sunken (well) bevel.
@@ -111,6 +112,7 @@ pub fn button(
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<Div> {
+    let label = tr(label);
     let (bg, fg, hover_bg) = match kind {
         ButtonKind::Primary => (theme::text(), theme::inverse(), theme::primary_hover()),
         ButtonKind::Secondary => (theme::canvas(), theme::text(), theme::hover()),
@@ -119,7 +121,7 @@ pub fn button(
     };
     let fg = if enabled { fg } else { theme::muted() };
 
-    let label = div().min_w_0().truncate().child(label.into());
+    let label = div().min_w_0().truncate().child(label);
 
     let content = div()
         .h_full()
@@ -233,6 +235,7 @@ pub fn segmented(
     active: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let label = tr(label);
     let content = div()
         .h_full()
         .px(px(10.0))
@@ -243,7 +246,7 @@ pub fn segmented(
         .text_size(px(theme::TEXT_BODY))
         .line_height(px(14.0))
         .text_color(theme::text())
-        .child(div().min_w_0().truncate().child(label.into()));
+        .child(div().min_w_0().truncate().child(label));
 
     let element = beveled(
         content,
@@ -276,6 +279,7 @@ pub fn check_row(
     checked: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let label = tr(label);
     let mut box_inner = div()
         .size(px(11.0))
         .flex()
@@ -313,7 +317,7 @@ pub fn check_row(
         .cursor_pointer()
         .hover(|style| style.bg(theme::hover()))
         .on_click(on_click)
-        .child(div().flex_1().min_w_0().truncate().child(label.into()))
+        .child(div().flex_1().min_w_0().truncate().child(label))
         .child(
             div()
                 .flex_none()
@@ -327,6 +331,7 @@ pub fn check_row(
 
 /// A section header followed by a hairline rule.
 pub fn section_header(title: &str) -> impl IntoElement {
+    let title = tr(title.to_string());
     div()
         .flex()
         .items_center()
@@ -346,6 +351,7 @@ pub fn section_header(title: &str) -> impl IntoElement {
 
 /// A label/value line. The label column is fixed; the value truncates.
 pub fn kv_row(label: &str, value: impl Into<SharedString>, mono: bool) -> impl IntoElement {
+    let label = tr(label.to_string());
     div()
         .flex()
         .items_center()
@@ -531,6 +537,7 @@ pub fn input_shell(id: impl Into<ElementId>, focused: bool) -> Div {
 
 /// An empty-state placeholder: a flat sunken well with muted copy.
 pub fn empty_box(text: impl Into<SharedString>) -> impl IntoElement {
+    let text = tr(text);
     let inner = div()
         .w_full()
         .flex_1()
@@ -541,7 +548,7 @@ pub fn empty_box(text: impl Into<SharedString>) -> impl IntoElement {
         .text_size(px(theme::TEXT_LABEL))
         .line_height(px(14.0))
         .text_color(theme::muted())
-        .child(text.into());
+        .child(text);
     beveled(inner, Bevel::Sunken, 1.0)
         .w_full()
         .flex()
@@ -550,29 +557,32 @@ pub fn empty_box(text: impl Into<SharedString>) -> impl IntoElement {
 
 /// Small muted helper copy.
 pub fn muted_line(text: impl Into<SharedString>) -> impl IntoElement {
+    let text = tr(text);
     div()
         .w_full()
         .font_family(theme::FONT_SANS)
         .text_size(px(theme::TEXT_LABEL))
         .line_height(px(14.0))
         .text_color(theme::muted())
-        .child(text.into())
+        .child(text)
 }
 
 /// Small destructive helper copy.
 pub fn error_line(text: impl Into<SharedString>) -> impl IntoElement {
+    let text = tr(text);
     div()
         .w_full()
         .font_family(theme::FONT_SANS)
         .text_size(px(theme::TEXT_LABEL))
         .line_height(px(14.0))
         .text_color(theme::danger())
-        .child(text.into())
+        .child(text)
 }
 
 /// A 10px uppercase status readout, used for row state and activity.
 pub fn status_text(text: impl Into<SharedString>, danger: bool) -> impl IntoElement {
-    let text = text.into();
+    let text = tr(text);
+    let text: SharedString = text;
     div()
         .flex_none()
         .font_family(theme::FONT_MONO)
@@ -634,6 +644,8 @@ pub fn os_row(
     check: Option<bool>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let name = tr(name);
+    let note = tr(note);
     let (background, name_color, note_color) = if focused {
         (theme::selected_bg(), theme::selected_text(), theme::faded(theme::selected_text(), 0.72))
     } else {
@@ -670,7 +682,7 @@ pub fn os_row(
                             .text_size(px(theme::TEXT_BODY))
                             .line_height(px(14.0))
                             .text_color(name_color)
-                            .child(name.into()),
+                            .child(name),
                     ),
                 )
                 .child(
@@ -683,7 +695,7 @@ pub fn os_row(
                             .text_size(px(theme::TEXT_LABEL))
                             .line_height(px(13.0))
                             .text_color(note_color)
-                            .child(note.into()),
+                            .child(note),
                     ),
                 ),
         );
@@ -713,6 +725,7 @@ pub fn os_row(
 
 /// A small muted group title inside a list well.
 pub fn list_group(title: &str) -> impl IntoElement {
+    let title = tr(title.to_string());
     div()
         .w_full()
         .px(px(10.0))

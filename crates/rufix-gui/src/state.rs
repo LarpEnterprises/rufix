@@ -127,6 +127,15 @@ impl GuiState {
         }
     }
 
+    /// The log as pasted into a bug report: oldest first, home folder hidden.
+    pub fn log_text(&self, home: Option<&str>) -> String {
+        let text = self.logs.join("\n");
+        match home.filter(|h| h.len() > 1) {
+            Some(home) => text.replace(home, "~"),
+            None => text,
+        }
+    }
+
     pub fn clear_logs(&mut self) {
         self.logs.clear();
         self.push_log("Log cleared.");
@@ -817,6 +826,15 @@ impl GuiState {
     pub fn set_duplicate_regional_options(&mut self, enabled: bool) {
         self.config.wue.duplicate_regional_options = enabled;
         self.reconcile();
+    }
+
+    /// The app edits one command per stage; a settings file may hold more.
+    pub fn set_setup_command(&mut self, cmd: &str) {
+        self.config.wue.setup_commands = (!cmd.is_empty()).then(|| cmd.to_string()).into_iter().collect();
+    }
+
+    pub fn set_first_logon_command(&mut self, cmd: &str) {
+        self.config.wue.first_logon_commands = (!cmd.is_empty()).then(|| cmd.to_string()).into_iter().collect();
     }
 
     pub fn set_timezone_override(&mut self, val: &str) {
@@ -1585,6 +1603,41 @@ fn append_format_args(cfg: &RufusJobConfig, args: &mut Vec<String>) {
     }
 }
 
+/// A new-issue link with the bug form's fields filled in. The log is left out:
+/// it is long and can name drives and files, so the user pastes it.
+pub fn bug_report_url(version: &str, system: &str) -> String {
+    fn encode(value: &str) -> String {
+        value
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+    format!(
+        "https://github.com/LarpEnterprises/rufix/issues/new?template=bug.yml&version={}&distro={}&interface={}",
+        encode(version),
+        encode(system),
+        encode("Desktop app"),
+    )
+}
+
+/// "Fedora Linux 43, GNOME, wayland", from whatever the system reports.
+pub fn system_summary(os_release: &str, desktop: Option<&str>, session: Option<&str>) -> String {
+    let name = os_release
+        .lines()
+        .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+        .map(|v| v.trim_matches('"'))
+        .unwrap_or("Linux");
+    [Some(name), desktop, session]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn append_wue_args(cfg: &RufusJobConfig, args: &mut Vec<String>) {
     let w = &cfg.wue;
     if let Some(path) = &w.custom_unattend {
@@ -2140,6 +2193,18 @@ mod tests {
         state.set_boot_selection(BootSelection::MsDos);
         assert!(state.start_block_reason().unwrap().contains("MS-DOS"));
         assert!(state.write_command_args("rufix").is_none());
+    }
+
+    #[test]
+    fn bug_report_link_is_prefilled_and_log_hides_home() {
+        let system = system_summary("NAME=x\nPRETTY_NAME=\"Fedora Linux 43\"\n", Some("GNOME"), None);
+        assert_eq!(system, "Fedora Linux 43, GNOME");
+        let url = bug_report_url("1.0.0", &system);
+        assert!(url.contains("template=bug.yml&version=1.0.0&distro=Fedora%20Linux%2043%2C%20GNOME"), "{url}");
+
+        let mut state = GuiState::new();
+        state.logs = vec!["Saved /home/me/a.iso".into(), "done".into()];
+        assert_eq!(state.log_text(Some("/home/me")), "Saved ~/a.iso\ndone");
     }
 
     #[test]
