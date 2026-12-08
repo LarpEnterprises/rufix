@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # Empty outside a release call, which keeps checkout's default.
           ref: ${{ inputs.release_tag }}
@@ -86,7 +86,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # Empty outside a release call, which keeps checkout's default.
           ref: ${{ inputs.release_tag }}
@@ -254,7 +254,7 @@ jobs:
 
       - name: Upload drive images that failed to boot
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: failed-boot-images
           path: /tmp/rufix-failed-boots/
@@ -262,7 +262,7 @@ jobs:
           retention-days: 7
 
       - name: Upload release package artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rufix-linux-x86_64-packages
           path: |
@@ -285,7 +285,7 @@ jobs:
       attestations: write
     steps:
       - name: Download release package artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: rufix-linux-x86_64-packages
           path: dist
@@ -293,7 +293,7 @@ jobs:
       # Signed record that these files were built by this workflow, checked with
       # `gh attestation verify <file> --repo LarpEnterprises/rufix`.
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/*.AppImage
@@ -302,7 +302,7 @@ jobs:
             dist/*.rpm
 
       - name: Publish GitHub Release assets
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           files: |
